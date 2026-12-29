@@ -1643,3 +1643,136 @@ test "RiffCaptureSession enforces 40 to 240 BPM octave boundaries on pending loc
     assert slow_session.can_apply_octave(.Double)
     assert slow_session.apply_octave_correction(.Double) is .Some(.Arm(_))
 }
+
+// ============================================================================
+// ADR 0002 Phase 3: Offline Two-Bar Riff Take Analysis Tests
+// ============================================================================
+
+priv fn add_synth_pluck(
+    mut buf: Vec<f32>,
+    start_sample: u64,
+    amp: f32,
+    f1: f32,
+    f2: f32,
+    decay_sec: f32,
+) {
+    let dur_samples = (decay_sec * 4.5 * DSP_SAMPLE_RATE_F32).round().to_u64()
+    let end = std.num.min(start_sample + dur_samples, buf.len())
+    for i in start_sample..end {
+        let t = (i - start_sample).to_f32() / DSP_SAMPLE_RATE_F32
+        let attack = if t < 0.002 { t / 0.002 } else { 1.0 }
+        let env = attack * std.f32.exp(-t / decay_sec)
+        let s = amp * env * (0.65 * std.f32.sin(std.f32.TAU * f1 * t) + 0.35 * std.f32.sin(std.f32.TAU * f2 * t))
+        buf[i] = audio.clamp_f32(buf[i] + s, -0.95, 0.95)
+    }
+}
+
+priv fn make_test_take(
+    meter: bloodykit.music.TimeSignature,
+    bpm: f32,
+    move samples: Vec<f32>,
+) -> RiffTake {
+    let period = (DSP_SAMPLE_RATE_F64 * 60.0) / bpm.to_f64()
+    let bar1_len = samples.len() / 2
+    RiffTake {
+        request_id: 42,
+        meter,
+        bpm,
+        beat_period_samples: period,
+        fixed_grid_origin: 48000,
+        bar1_capture_sample: 48640,
+        bar3_capture_sample: 48640 + samples.len(),
+        bar1_len,
+        sample_rate: DSP_SAMPLE_RATE,
+        samples,
+    }
+}
+
+test "analyze_riff_take distinguishes straight vs swung takes and preserves separate Bar 1 and Bar 2 accent grids" {
+    // 1. Straight 4/4 at 120 BPM (period = 24000, bar = 96000, 2 bars = 192000)
+    //    Bar 1 accents on beats 0.0 and 2.5 (slot 10); Bar 2 accents on beats 0.0 and 3.5 (slot 14).
+    let straight_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    // Straight 8th-note pulse + strong distinct accents in Bar 1 (2.5) vs Bar 2 (3.5)
+    for b in 0u64..8 {
+        add_synth_pluck(mut straight_buf, b * 24000, 0.28, 165.0, 495.0, 0.05)
+        add_synth_pluck(mut straight_buf, b * 24000 + 12000, 0.22, 165.0, 495.0, 0.04)
+    }
+    add_synth_pluck(mut straight_buf, 0, 0.85, 110.0, 660.0, 0.07)
+    add_synth_pluck(mut straight_buf, 60000, 0.85, 110.0, 660.0, 0.07)         // Bar 1 beat 2.5 -> slot 10
+    add_synth_pluck(mut straight_buf, 96000, 0.85, 110.0, 660.0, 0.07)         // Bar 2 beat 0.0 -> slot 0
+    add_synth_pluck(mut straight_buf, 96000 + 84000, 0.85, 110.0, 660.0, 0.07) // Bar 2 beat 3.5 -> slot 14
+
+    let straight_analysis = analyze_riff_take(make_test_take(.FourFour, 120.0, move straight_buf))
+    assert straight_analysis.feel == .Straight
+    assert straight_analysis.swing_ratio == 0.50
+    assert straight_analysis.slots_per_bar == 16
+    assert straight_analysis.bar1_accents.len() == 16
+    assert straight_analysis.bar2_accents.len() == 16
+    // Bar 1 has strong accent at slot 10 (beat 2.5) while Bar 2 is weaker there;
+    // Bar 2 has strong accent at slot 14 (beat 3.5) while Bar 1 is weaker there.
+    assert straight_analysis.bar1_accents[10] > straight_analysis.bar2_accents[10] + 0.15
+    assert straight_analysis.bar2_accents[14] > straight_analysis.bar1_accents[14] + 0.15
+
+    // 2. Swung 4/4 at 100 BPM (period = 28800, bar = 115200, 2 bars = 230400)
+    //    Hits on beat and triplet skip (0.667 of beat).
+    let swung_buf: Vec<f32> = Vec.filled(230400, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut swung_buf, b * 28800, 0.60, 146.8, 440.0, 0.05)
+        add_synth_pluck(mut swung_buf, b * 28800 + 19200, 0.50, 146.8, 440.0, 0.04)
+    }
+    let swung_analysis = analyze_riff_take(make_test_take(.FourFour, 100.0, move swung_buf))
+    assert swung_analysis.feel == .Shuffle
+    assert swung_analysis.swing_ratio >= 0.60 && swung_analysis.swing_ratio <= 0.68
+    assert swung_analysis.slots_per_bar == 12
+    assert swung_analysis.bar1_accents.len() == 12
+
+    // 3. Compound 6/8 at 90 BPM dotted-quarter (period = 32000, bar = 64000, 2 bars = 128000)
+    let compound_buf: Vec<f32> = Vec.filled(128000, 0.0f32)
+    for p in 0u64..12 {
+        let pos = (p.to_f64() * (32000.0 / 3.0)).round().to_u64()
+        let amp: f32 = if p % 3 == 0 { 0.70 } else { 0.30 }
+        add_synth_pluck(mut compound_buf, pos, amp, 130.8, 392.0, 0.05)
+    }
+    let compound_analysis = analyze_riff_take(make_test_take(.SixEight, 90.0, move compound_buf))
+    assert compound_analysis.feel == .Straight
+    assert compound_analysis.slots_per_bar == 12
+    assert compound_analysis.bar1_accents[0] > 0.5
+    assert compound_analysis.bar1_accents[6] > 0.5
+}
+
+test "analyze_riff_take measures RMS energy, spectral brightness, and palm-mute density" {
+    // Energy: quiet vs loud take
+    let quiet_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    let loud_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut quiet_buf, b * 24000, 0.04, 165.0, 495.0, 0.12)
+        add_synth_pluck(mut loud_buf, b * 24000, 0.75, 165.0, 495.0, 0.12)
+    }
+    let q_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move quiet_buf))
+    let l_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move loud_buf))
+    assert l_an.energy > q_an.energy + 0.25
+
+    // Brightness: dark warm low-freq vs bright high-harmonic take
+    let dark_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    let bright_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut dark_buf, b * 24000, 0.55, 110.0, 220.0, 0.12)
+        add_synth_pluck(mut bright_buf, b * 24000, 0.55, 2400.0, 4800.0, 0.12)
+    }
+    let d_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move dark_buf))
+    let b_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move bright_buf))
+    assert b_an.brightness > d_an.brightness + 0.30
+
+    // Palm-mute density: short rapid-decay low-band chugs vs open sustained ringing chords
+    let chug_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    let open_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for p in 0u64..16 {
+        add_synth_pluck(mut chug_buf, p * 12000, 0.65, 82.4, 164.8, 0.022)
+    }
+    for b in 0u64..4 {
+        add_synth_pluck(mut open_buf, b * 48000, 0.55, 220.0, 880.0, 0.40)
+    }
+    let pm_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move chug_buf))
+    let op_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move open_buf))
+    assert pm_an.palm_mute_density > op_an.palm_mute_density + 0.40
+}

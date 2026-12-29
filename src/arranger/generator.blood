@@ -713,3 +713,256 @@ pub fn generate_bar_pattern(spec: BarGenSpec) -> BarPattern {
     pat.sort_hits()
     pat
 }
+
+// ============================================================================
+// ADR 0002 Phase 3: Immutable Phrase Composer (4 or 8 Bars)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn riff_base_intensity(energy: f32, brightness: f32) -> SectionIntensity {
+    let e = audio.clamp_f32(if energy.is_finite() { energy } else { 0.5 }, 0.0, 1.0)
+    let br = audio.clamp_f32(if brightness.is_finite() { brightness } else { 0.5 }, 0.0, 1.0)
+    if e >= 0.70 || (e >= 0.62 && br >= 0.68) {
+        .High
+    } else if e < 0.36 {
+        .Low
+    } else {
+        .Medium
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lift_intensity(lvl: SectionIntensity) -> SectionIntensity {
+    match lvl {
+        .Low => .Medium
+        .Medium => .High
+        .High => .High
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_tail_start(time_sig: bloodykit.music.TimeSignature, major: bool) -> f32 {
+    match time_sig {
+        .FourFour => if major { 2.0 } else { 3.0 }
+        .ThreeFour => if major { 1.0 } else { 2.0 }
+        .SixEight => if major { 3.0 } else { 4.0 }
+    }
+}
+
+/// Shapes cymbal choice from riff spectral brightness so bright takes favor open/bell/bright
+/// cymbals and dark/warm takes favor tighter closed hats and warmer ride bow.
+priv fn apply_brightness_cymbals(
+    mut hits: Vec<PatternHit>,
+    brightness: f32,
+    is_lift_bar: bool,
+) {
+    let br = audio.clamp_f32(if brightness.is_finite() { brightness } else { 0.5 }, 0.0, 1.0)
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        let next_piece: bloodykit.kit.DrumPiece = if br >= 0.65 {
+            match h.piece {
+                .HhClosed => if is_lift_bar { .HhOpen } else { .HhHalfOpen }
+                .RideBow => .RideBell
+                .Crash1 => .Crash2
+                _ => h.piece
+            }
+        } else if br <= 0.35 {
+            match h.piece {
+                .HhOpen => .HhHalfOpen
+                .HhHalfOpen => .HhClosed
+                .RideBell => .RideBow
+                .China => .Crash1
+                _ => h.piece
+            }
+        } else {
+            h.piece
+        }
+        if next_piece != h.piece {
+            h.piece = next_piece
+            hits[i] = h
+        }
+    }
+}
+
+/// Aligns kick accents toward strong riff accent slots from Bar 1 / Bar 2 and uses
+/// `palm_mute_density` to shape kick density without crowding primary snare backbeats
+/// or intruding into fill tails.
+priv fn apply_riff_kick_shaping(
+    mut hits: Vec<PatternHit>,
+    accents: [f32],
+    bar_beats: f32,
+    palm_mute_density: f32,
+    energy_scale: f32,
+    fill_limit: f32,
+) {
+    let slots = accents.len()
+    if slots == 0 {
+        return
+    }
+    let pm = audio.clamp_f32(if palm_mute_density.is_finite() { palm_mute_density } else { 0.0 }, 0.0, 1.0)
+    // Higher palm-mute density lowers the accent threshold and increases the extra kick budget.
+    let threshold = 0.62 - 0.24 * pm
+    let max_added: u64 = 2 + (pm * 4.0).round().to_u64()
+    let added: u64 = 0
+    let slot_beats = bar_beats / slots.to_f32()
+
+    for s in 0u64..slots {
+        let strength = accents[s]
+        if strength < threshold {
+            continue
+        }
+        let pos = s.to_f32() * slot_beats
+        if pos >= fill_limit - 0.01 {
+            continue
+        }
+
+        // Check whether a kick or primary snare already sits near this slot.
+        let kick_idx: Option<u64> = .None
+        let has_snare = false
+        for i in 0u64..hits.len() {
+            let h = hits[i]
+            if (h.beat_pos - pos).abs() <= 0.09 {
+                if h.piece == .Kick {
+                    kick_idx = .Some(i)
+                } else if h.piece == .SnareCenter || h.piece == .SnareRimshot {
+                    has_snare = true
+                }
+            }
+        }
+
+        if kick_idx is .Some(ki) {
+            let h = hits[ki]
+            h.velocity = audio.clamp_f32(h.velocity + 0.08 * strength, MIN_HIT_VELOCITY, MAX_HIT_VELOCITY)
+            h.accent = true
+            hits[ki] = h
+        } else if !has_snare && added < max_added {
+            let raw_v = 0.72 + 0.24 * strength
+            push_hit_ex(mut hits, bar_beats, pos, .Kick, raw_v, energy_scale, strength >= 0.72, false)
+            added += 1
+        }
+    }
+}
+
+/// Composes a complete, immutable 4- or 8-bar `ComposedPhrase` from a completed 2-bar `RiffTake`
+/// and its `RiffAnalysis` summary, reusing genre scoring, pattern generation, and deterministic
+/// pre-baked humanization so every loop iteration repeats identically.
+pub fn compose_phrase(
+    take: bloodykit.dsp.RiffTake,
+    analysis: bloodykit.dsp.RiffAnalysis,
+    length: PhraseLength,
+    override_style: bloodykit.music.StyleOverride,
+    humanizer: Humanizer,
+) -> ComposedPhrase {
+    let bar_count = length.bars()
+    let style = classify_riff_style(analysis, override_style)
+    let base_intensity = riff_base_intensity(analysis.energy, analysis.brightness)
+    let bar_beats = take.meter.beats_per_bar().to_f32()
+    let pulse_period = if take.meter == .SixEight {
+        take.beat_period_samples / 3.0
+    } else {
+        take.beat_period_samples
+    }
+    let bar_samples = (take.meter.beats_per_bar().to_f64() * pulse_period).round().to_i64()
+    let energy_scale = 0.78 + 0.30 * audio.clamp_f32(analysis.energy, 0.0, 1.0)
+    let sr = if take.sample_rate > 0 { take.sample_rate.to_f64() } else { bloodykit.dsp.DSP_SAMPLE_RATE_F64 }
+
+    let phrase_hits: Vec<PhraseHit> = Vec.with_capacity(bar_count * 24)
+
+    for b in 0u64..bar_count {
+        let is_last_bar = b + 1 == bar_count
+        let is_lift_start = (bar_count == 4 && b == 2) || (bar_count == 8 && b == 4)
+        let is_lift_section = (bar_count == 4 && b >= 2) || (bar_count == 8 && b >= 4)
+        let bar_intensity = if is_lift_section { lift_intensity(base_intensity) } else { base_intensity }
+        let is_fill = is_last_bar
+        let major_fill = is_fill && is_major_fill_bar(b)
+        let fill_start = if is_fill { fill_tail_start(take.meter, major_fill) } else { bar_beats }
+
+        let spec = BarGenSpec {
+            style,
+            time_sig: take.meter,
+            feel: analysis.feel,
+            swing_ratio: analysis.swing_ratio,
+            intensity: bar_intensity,
+            bar_index: b,
+            is_fill,
+            is_section_lift: is_lift_start,
+            after_fill: false,
+        }
+        let pat = generate_bar_pattern(spec)
+
+        // Shape cymbals from brightness and kicks from alternating Bar 1 / Bar 2 riff accents + palm-mute density.
+        apply_brightness_cymbals(mut pat.hits, analysis.brightness, is_lift_section)
+        let accents = if b % 2 == 0 {
+            analysis.bar1_accents.view_of()
+        } else {
+            analysis.bar2_accents.view_of()
+        }
+        apply_riff_kick_shaping(
+            mut pat.hits,
+            accents,
+            bar_beats,
+            analysis.palm_mute_density,
+            energy_scale,
+            fill_start,
+        )
+
+        // Apply continuous energy dynamic contour across all hits in the bar.
+        for i in 0u64..pat.hits.len() {
+            let h = pat.hits[i]
+            h.velocity = audio.clamp_f32(h.velocity * energy_scale, MIN_HIT_VELOCITY, MAX_HIT_VELOCITY)
+            pat.hits[i] = h
+        }
+        pat.sort_hits()
+
+        // Pre-bake deterministic humanization per hit so every loop wrap repeats identically.
+        for hit_idx in 0u64..pat.hits.len() {
+            let h = pat.hits[hit_idx]
+            let hum = humanizer.apply(b, hit_idx, h, sr)
+            let nominal = (h.beat_pos.to_f64() * pulse_period).round().to_i64()
+            let off = hum.timing_offset_samples
+            // Keep humanized timestamp strictly inside `[0, bar_samples)` for this bar.
+            if nominal + off < 0 {
+                off = -nominal
+            }
+            if bar_samples > 0 && nominal + off >= bar_samples {
+                off = (bar_samples - 1) - nominal
+            }
+            let hit_is_fill = is_fill && h.beat_pos >= fill_start - 0.001
+            phrase_hits.push(PhraseHit {
+                bar_index: b,
+                beat_pos: h.beat_pos,
+                timing_offset_samples: off,
+                piece: h.piece,
+                velocity: hum.velocity,
+                accent: h.accent,
+                ghost: h.ghost,
+                is_fill: hit_is_fill,
+            })
+        }
+    }
+
+    ComposedPhrase {
+        request_id: take.request_id,
+        meter: take.meter,
+        bpm: take.bpm,
+        beat_period_samples: take.beat_period_samples,
+        fixed_grid_origin: take.fixed_grid_origin,
+        bar_count,
+        style,
+        feel: analysis.feel,
+        swing_ratio: analysis.swing_ratio,
+        base_intensity,
+        hits: phrase_hits,
+    }
+}
+
+/// Convenience entry point: analyzes `take` with `analyze_riff_take` and composes an immutable
+/// 4- or 8-bar `ComposedPhrase` with the default deterministic humanizer.
+pub fn compose_phrase_from_take(
+    take: bloodykit.dsp.RiffTake,
+    length: PhraseLength,
+    override_style: bloodykit.music.StyleOverride,
+) -> ComposedPhrase {
+    let analysis = bloodykit.dsp.analyze_riff_take(take)
+    compose_phrase(take, analysis, length, override_style, Humanizer.new())
+}

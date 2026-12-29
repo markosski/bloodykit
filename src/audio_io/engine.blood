@@ -699,12 +699,14 @@ pub fn run_audio_render_loop_with_riff(
             && AudioBackend.playback_buffered_frames() < clamped_target
         {
             let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
+            let active = riff_link.stream_active.load(.Acquire)
+            let duplex_latency = riff_link.duplex_latency_frames.load(.Acquire)
             let timing = DuplexTiming {
                 capture_head,
                 playback_queued: AudioBackend.playback_buffered_frames(),
-                duplex_latency: riff_link.duplex_latency_frames.load(.Acquire),
+                duplex_latency,
                 capture_overruns: last_backend_overruns,
-                active: riff_link.stream_active.load(.Acquire),
+                active,
             }
             click.sync_link(riff_link, sampler.sample_clock, arranger_events.render_frontier(), timing)
             let click_gain = riff_link.metronome_gain()

@@ -304,3 +304,152 @@ pub fn poll_latest_refinement(
     }
     latest
 }
+
+// ============================================================================
+// ADR 0002 Phase 3: Immutable Composed Phrase Types
+// ============================================================================
+
+/// Supported riff-lock phrase loop lengths (ADR 0002 Decision 7: 4 or 8 bars, default 4).
+@derive(Copy, Eq, Hash, Show)
+pub enum PhraseLength {
+    FourBars
+    EightBars
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PhraseLength.default() -> PhraseLength {
+    .FourBars
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PhraseLength.bars(len: PhraseLength) -> u64 {
+    match len {
+        .FourBars => 4
+        .EightBars => 8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PhraseLength.from_bars(bars: u64) -> PhraseLength {
+    if bars >= 8 { .EightBars } else { .FourBars }
+}
+
+pub fn PhraseLength.label(len: PhraseLength) -> str {
+    match len {
+        .FourBars => "4 Bars"
+        .EightBars => "8 Bars"
+    }
+}
+
+/// Pre-humanized drum hit inside an immutable `ComposedPhrase`.
+/// Every loop wrap replays these exact offsets and velocities identically.
+@derive(Copy, Eq, Show)
+pub struct PhraseHit {
+    pub bar_index: u64
+    /// Musical position within the bar `[0.0, time_sig.beats_per_bar())`.
+    pub beat_pos: f32
+    /// Deterministic pre-baked humanization offset in engine samples (48 kHz).
+    pub timing_offset_samples: i64
+    pub piece: bloodykit.kit.DrumPiece
+    pub velocity: f32
+    pub accent: bool = false
+    pub ghost: bool = false
+    pub is_fill: bool = false
+}
+
+/// Complete immutable 4- or 8-bar drum phrase composed from a 2-bar `RiffTake` and `RiffAnalysis`.
+/// Ready for Phase 4's fixed-tempo loop scheduler.
+@derive(Eq, Show)
+pub struct ComposedPhrase {
+    pub request_id: u64
+    pub meter: bloodykit.music.TimeSignature
+    /// Locked BPM (quarter notes in 4/4 & 3/4, dotted quarters in 6/8).
+    pub bpm: f32
+    pub beat_period_samples: f64
+    pub fixed_grid_origin: u64
+    pub bar_count: u64
+    pub style: GenreStyle
+    pub feel: bloodykit.music.FeelKind
+    pub swing_ratio: f32
+    pub base_intensity: SectionIntensity
+    pub hits: Vec<PhraseHit>
+}
+
+/// Engine samples per `beat_pos` unit (`beat_period_samples / 3.0` in `6/8`, else `beat_period_samples`).
+@budget(max_heap_allocs: 0)
+pub fn ComposedPhrase.pulse_period_samples(p: ComposedPhrase) -> f64 {
+    if p.meter == .SixEight {
+        p.beat_period_samples / 3.0
+    } else {
+        p.beat_period_samples
+    }
+}
+
+/// Exact engine-sample length of one bar on this phrase's fixed grid.
+@budget(max_heap_allocs: 0)
+pub fn ComposedPhrase.bar_samples(p: ComposedPhrase) -> u64 {
+    (p.meter.beats_per_bar().to_f64() * p.pulse_period_samples()).round().to_u64()
+}
+
+/// Exact phrase-relative sample offset for `hit` on this phrase's fixed grid.
+@budget(max_heap_allocs: 0)
+pub fn ComposedPhrase.hit_sample_offset(p: ComposedPhrase, hit: PhraseHit) -> i64 {
+    let pulse_period = p.pulse_period_samples()
+    let bar_pulses = p.meter.beats_per_bar().to_f64()
+    let base_pulses = hit.bar_index.to_f64() * bar_pulses + hit.beat_pos.to_f64()
+    (base_pulses * pulse_period).round().to_i64() + hit.timing_offset_samples
+}
+
+/// Validates that `p` has a supported bar count (4 or 8), valid BPM/period, non-empty hits
+/// sorted in chronological musical order, every hit strictly within `[0, bar_count)` bars and
+/// `[0, beats_per_bar)`, velocities in `[0.05, 1.0]`, and humanized sample offsets strictly
+/// inside `[0, total_phrase_samples)`.
+pub fn ComposedPhrase.validate(p: ComposedPhrase) -> bool {
+    if (p.bar_count != 4 && p.bar_count != 8) || p.hits.is_empty() {
+        return false
+    }
+    if !p.bpm.is_finite() || p.bpm < 40.0 || p.bpm > 240.0 {
+        return false
+    }
+    if !p.beat_period_samples.is_finite() || p.beat_period_samples <= 0.0 {
+        return false
+    }
+    let bar_beats = p.meter.beats_per_bar().to_f32()
+    let total_samples = (p.bar_count.to_f64() * p.meter.beats_per_bar().to_f64() * p.pulse_period_samples()).round().to_i64()
+    if total_samples <= 0 {
+        return false
+    }
+
+    let has_prev = false
+    let prev_bar: u64 = 0
+    let prev_beat: f32 = 0.0
+    let prev_piece: u64 = 0
+    for h in p.hits {
+        if h.bar_index >= p.bar_count {
+            return false
+        }
+        if !h.beat_pos.is_finite() || h.beat_pos < 0.0 || h.beat_pos >= bar_beats {
+            return false
+        }
+        if !h.velocity.is_finite() || h.velocity < MIN_HIT_VELOCITY || h.velocity > MAX_HIT_VELOCITY {
+            return false
+        }
+        let sample_off = p.hit_sample_offset(h)
+        if sample_off < 0 || sample_off >= total_samples {
+            return false
+        }
+        if has_prev {
+            let ordered = h.bar_index > prev_bar
+                || (h.bar_index == prev_bar && h.beat_pos > prev_beat)
+                || (h.bar_index == prev_bar && h.beat_pos == prev_beat && h.piece.index() >= prev_piece)
+            if !ordered {
+                return false
+            }
+        }
+        has_prev = true
+        prev_bar = h.bar_index
+        prev_beat = h.beat_pos
+        prev_piece = h.piece.index()
+    }
+    true
+}

@@ -325,3 +325,34 @@ priv fn StyleClassifier.resolve_override(
 pub fn StyleClassifier.score_of(c: StyleClassifier, genre: GenreStyle) -> f32 {
     c.scores[genre.index()]
 }
+
+/// Classifies the musical `GenreStyle` for a fixed 2-bar `RiffAnalysis` (ADR 0002 Phase 3),
+/// reusing `score_genres` and honoring any manual `StyleOverride` pill.
+@budget(max_heap_allocs: 0)
+pub fn classify_riff_style(
+    analysis: bloodykit.dsp.RiffAnalysis,
+    override_style: bloodykit.music.StyleOverride,
+) -> GenreStyle {
+    if GenreStyle.from_override(override_style) is .Some(forced) {
+        return forced
+    }
+    let scores = score_genres(
+        analysis.bpm,
+        analysis.feel,
+        analysis.swing_ratio,
+        analysis.energy,
+        analysis.brightness,
+        analysis.meter,
+    )
+    let pm = audio.clamp_f32(
+        if analysis.palm_mute_density.is_finite() { analysis.palm_mute_density } else { 0.0 },
+        0.0,
+        1.0,
+    )
+    // Heavy palm-muted chugs reinforce Rock/Metal scores slightly when energy is active.
+    if pm > 0.15 && analysis.energy >= 0.45 {
+        scores[GenreStyle.Metal.index()] += 0.10 * pm
+        scores[GenreStyle.Rock.index()] += 0.05 * pm
+    }
+    argmax_genre(scores)
+}
