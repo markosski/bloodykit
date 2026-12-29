@@ -757,7 +757,7 @@ test "Should-Fix 2 & 3 & 6: DC-bias silence stays Idle, post-dropout sustain emi
 
 /// A continuously ringing clipped chord with gradual reattacks and shorter
 /// palm-muted subdivisions. The meter controls both subdivision and bar accents.
-priv fn render_distorted_riff(bpm: f32, meter: bloodykit.music.TimeSignature) -> Vec<f32> {
+priv fn render_distorted_riff(bpm: f32, meter: bloodykit.music.TimeSignature, skip_accent: bool = false) -> Vec<f32> {
     let beats = if meter == .SixEight { 2u64 } else { meter.beats_per_bar().to_u64() }
     let pulses = if meter == .SixEight { 3u64 } else { 2u64 }
     let pulse_samples = 60.0 * DSP_SAMPLE_RATE_F64 / (bpm.to_f64() * pulses.to_f64())
@@ -771,7 +771,7 @@ priv fn render_distorted_riff(bpm: f32, meter: bloodykit.music.TimeSignature) ->
         let beat = (pulse / pulses) % beats
         let main_pulse = pulse % pulses == 0
         let downbeat = main_pulse && beat == 0
-        let amp: f32 = if downbeat { 1.45 } else if main_pulse { 0.92 } else { 0.48 }
+        let amp: f32 = if skip_accent && pulse / pulses % 7 == 2 && main_pulse { 0.0 } else if downbeat { 1.45 } else if main_pulse { 0.92 } else { 0.48 }
         let attack: f32 = if main_pulse { 0.038 } else { 0.012 }
         let decay: f32 = if main_pulse { 0.16 } else { 0.033 }
         let swell = (1.0 - std.f32.exp(-pulse_age / attack)) * std.f32.exp(-pulse_age / decay)
@@ -814,15 +814,6 @@ priv fn assert_distorted_riff_lock(bpm: f32, meter: bloodykit.music.TimeSignatur
     let bar_samples = beats * 60.0 * DSP_SAMPLE_RATE_F64 / bpm.to_f64()
     let phase = (lock.downbeat_sample.to_f64() - 6000.0) / bar_samples
     assert ((phase - phase.round()) * bar_samples).abs() < 7200.0
-
-    let half = lock.corrected(.Half)
-    let double = lock.corrected(.Double)
-    assert half.bpm == 0.5 * lock.bpm
-    assert double.bpm == 2.0 * lock.bpm
-    assert half.beat_period_samples == 2.0 * lock.beat_period_samples
-    assert double.beat_period_samples == 0.5 * lock.beat_period_samples
-    assert half.downbeat_sample == lock.downbeat_sample
-    assert double.downbeat_sample == lock.downbeat_sample
 
     let silence: [f32; 1024] = [0.0; 1024]
     let .Locked(unchanged) = estimator.process_block(silence[0..1024]) else {
@@ -891,4 +882,130 @@ test "riff tempo rejects audible noise and nonperiodic saturated bursts" {
     }
     estimator.reset(.FourFour)
     assert feed_riff_chunks(mut estimator, bursts.view_of(), 256) is .TimedOut
+}
+
+priv fn clipped_review_chord(t: f32) -> f32 {
+    std.f32.sin(517.7 * t) + 0.62 * std.f32.sin(776.5 * t) + 0.30 * std.f32.sin(1552.3 * t)
+}
+
+test "riff tempo times out after two clipped bursts followed by silence" {
+    let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+    for start in [4800u64, 31800] {
+        for i in 0u64..3840 {
+            let t = i.to_f32() / DSP_SAMPLE_RATE_F32
+            let envelope = std.f32.exp(-t / 0.020) * (1.0 - std.f32.exp(-t / 0.004))
+            fixture[start + i] = audio.clamp_f32(2.0 * envelope * clipped_review_chord(t), -0.65, 0.65)
+        }
+    }
+    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+        let estimator = RiffTempoEstimator.new(meter)
+        assert feed_riff_chunks(mut estimator, fixture.view_of(), 128) is .TimedOut
+    }
+}
+
+test "riff tempo times out on a held hard-clipped chord in all meters" {
+    let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+    for i in 4800u64..fixture.len() {
+        let t = (i - 4800).to_f32() / DSP_SAMPLE_RATE_F32
+        fixture[i] = audio.clamp_f32(1.5 * clipped_review_chord(t), -0.65, 0.65)
+    }
+    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+        let estimator = RiffTempoEstimator.new(meter)
+        assert feed_riff_chunks(mut estimator, fixture.view_of(), 251) is .TimedOut
+    }
+}
+
+test "riff tempo locks a distorted riff with missing main-beat attacks" {
+    let fixture = render_distorted_riff(104.0, .FourFour, true)
+    let estimator = RiffTempoEstimator.new(.FourFour)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 197) else {
+        assert false
+        return
+    }
+    assert (lock.bpm - 104.0).abs() < 2.0
+    assert lock.locked_at_sample <= 8 * DSP_SAMPLE_RATE.to_u64()
+}
+
+test "riff recurrence requires attacks in more than two cycles" {
+    let attacks: [bool; 375] = [false; 375]
+    attacks[20] = true
+    attacks[70] = true
+    assert !riff_has_recurrence(attacks[0..375], 50.0)
+    attacks[120] = true
+    assert riff_has_recurrence(attacks[0..375], 50.0)
+}
+
+test "riff tempo meter scoring selects competing octaves from identical novelty" {
+    let curve: [f32; 563] = [0.0; 563]
+    // Alternate weak and strong pulses, with a stronger accent every eight.
+    // This supports both 216 BPM and 108 BPM given different bar groupings.
+    for i in 0u64..curve.len() {
+        let phase = i % 26
+        let beat = i / 26 % 8
+        let amplitude = if beat == 0 { 1.7f32 } else if beat % 2 == 0 { 1.0 } else { 0.6 }
+        if phase <= 6 {
+            curve[i] = amplitude * (1.0 - (phase.to_f32() - 3.0).abs() / 4.0)
+        }
+    }
+    let .Some(four) = riff_candidate(curve[0..563], .FourFour) else { assert false; return }
+    let .Some(three) = riff_candidate(curve[0..563], .ThreeFour) else { assert false; return }
+    assert (four.period - 52.0).abs() < 0.5
+    assert (three.period - 26.0).abs() < 0.5
+}
+
+priv fn correction_fixture(bpm: f32) -> RiffTempoLock {
+    RiffTempoLock {
+        bpm,
+        beat_period_samples: 60.0 * DSP_SAMPLE_RATE_F64 / bpm.to_f64(),
+        downbeat_sample: 8123,
+        locked_at_sample: 240128,
+    }
+}
+
+test "riff octave correction disables out-of-range buttons and allows inclusive endpoints" {
+    let fast = correction_fixture(173.0).correction()
+    assert fast.can_apply(.Half)
+    assert !fast.can_apply(.Double)
+    assert !fast.apply(.Double)
+    assert fast.lock().bpm == 173.0
+
+    let slow = correction_fixture(77.0).correction()
+    assert !slow.can_apply(.Half)
+    assert slow.can_apply(.Double)
+    assert !slow.apply(.Half)
+    assert slow.lock().bpm == 77.0
+
+    let at_min = correction_fixture(80.0).correction()
+    assert at_min.apply(.Half)
+    assert at_min.lock().bpm == 40.0
+    let at_max = correction_fixture(120.0).correction()
+    assert at_max.apply(.Double)
+    assert at_max.lock().bpm == 240.0
+}
+
+test "riff octave correction cannot compound and the opposite button restores the exact lock" {
+    let original = correction_fixture(103.7)
+    let correction = original.correction()
+    assert correction.apply(.Double)
+    assert correction.lock().bpm == 2.0 * original.bpm
+    assert correction.lock().beat_period_samples == 0.5 * original.beat_period_samples
+    assert correction.lock().downbeat_sample == original.downbeat_sample
+    assert !correction.can_apply(.Double)
+    assert !correction.apply(.Double)
+    assert correction.can_apply(.Half)
+    assert correction.apply(.Half)
+    assert correction.lock().bpm == original.bpm
+    assert correction.lock().beat_period_samples == original.beat_period_samples
+    assert correction.apply(.Half)
+    assert correction.lock().bpm == 0.5 * original.bpm
+    assert correction.lock().beat_period_samples == 2.0 * original.beat_period_samples
+    assert !correction.can_apply(.Half)
+    assert !correction.apply(.Half)
+    assert correction.can_apply(.Double)
+    assert correction.apply(.Double)
+    let restored = correction.lock()
+    assert restored.bpm == original.bpm
+    assert restored.beat_period_samples == original.beat_period_samples
+    assert restored.downbeat_sample == original.downbeat_sample
+    assert restored.locked_at_sample == original.locked_at_sample
 }
