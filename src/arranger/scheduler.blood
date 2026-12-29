@@ -39,6 +39,7 @@ priv struct SubmittedHit {
 /// Metadata for the single bar previewed ahead of the capture transport.
 @derive(Copy)
 priv struct BarPreview {
+    priv meter: bloodykit.music.TimeSignature
     priv is_fill: bool
     priv using_refinement: bool
     priv spend_refinement: bool
@@ -125,8 +126,7 @@ pub struct LiveArranger {
     priv submitted: Vec<Option<SubmittedHit>> = []
     priv next_timing_slot: u64 = 1
     priv tempo_pivot_sample: Option<u64> = .None
-    priv cancelled_preview: Option<(u64, u64)> = .None
-    priv replacement_floor: Option<(u64, u64, bool)> = .None
+    priv deferred_meter_bar: Option<u64> = .None
     priv last_sample_clock: Option<u64> = .None
     priv phase_origin_beats: f64 = 0.0
     priv pending_section_lift: bool = false
@@ -186,8 +186,7 @@ pub fn LiveArranger.reset(
     a.phase_origin_beats = 0.0
     a.preview = .None
     a.tempo_pivot_sample = .None
-    a.cancelled_preview = .None
-    a.replacement_floor = .None
+    a.deferred_meter_bar = .None
     a.current_bar_index = 0
     a.current_bar_is_fill = false
     a.pending_section_lift = false
@@ -201,19 +200,18 @@ pub fn LiveArranger.reset(
     }
 }
 
-/// Replans a future bar for a style override or refinement while allowing the
-/// current bar to finish. A meter change can also replace the unrendered part
-/// of an already submitted preview.
-priv fn LiveArranger.drop_future_lookahead_bars(mut a: LiveArranger, replace_committed: bool = false) {
-    if a.machine.state != .PlayingAlong {
+/// Discards unsent preview hits when the bar can still be replanned.
+priv fn LiveArranger.drop_future_lookahead_bars(mut a: LiveArranger) {
+    if a.machine.state != .PlayingAlong || a.deferred_meter_bar == .Some(a.anchor_bar_index) {
         return
     }
     if a.preview is .Some(preview) && preview.committed {
-        if !replace_committed {
-            return
-        }
-        a.cancelled_preview = .Some((a.anchor_bar_index + 1, preview.revision))
+        return
     }
+    a.clear_preview()
+}
+
+priv fn LiveArranger.clear_preview(mut a: LiveArranger) {
     let kept: u64 = 0
     for i in 0u64..a.queue.len() {
         let hit = a.queue[i]
@@ -232,8 +230,7 @@ pub fn LiveArranger.set_enabled(mut a: LiveArranger, enabled: bool) {
     if tr == .ReturnedToIdle {
         a.queue.clear()
         a.preview = .None
-        a.cancelled_preview = .None
-        a.replacement_floor = .None
+        a.deferred_meter_bar = .None
         a.active_bpm = 0.0
         a.current_bar_is_fill = false
         a.using_refinement = false
@@ -269,7 +266,40 @@ pub fn LiveArranger.set_time_signature(mut a: LiveArranger, ts: bloodykit.music.
     if a.staged_refinement is .Some(sr) && !sr.validate(ts) {
         a.staged_refinement = .None
     }
-    a.drop_future_lookahead_bars(true)
+}
+
+/// Resolve a meter request against the audio reservation before advancing the bar.
+/// A deferred preview retains both its downbeat and its original full bar length.
+pub fn LiveArranger.prepare_meter_change(
+    mut a: LiveArranger,
+    render_sample: u64,
+    bridge: RenderClockBridge,
+    events: bloodykit.audio_io.HitEventRing,
+) {
+    if a.deferred_meter_bar == .Some(a.anchor_bar_index) {
+        return
+    }
+    if a.preview is .Some(preview) && preview.meter != a.time_sig {
+        let downbeat = bridge.target(std.f64.round(std.num.max(0.0, a.current_bar_end_f)).to_u64())
+        // The replacement must fit beyond the reservation, and any existing
+        // downbeat must still be replaceable if a tempo edit moved it earlier.
+        let deadline = downbeat
+        for submitted in a.submitted {
+            if submitted is .Some(previous) && previous.hit.bar_revision == preview.revision && previous.hit.beat_pos == 0.0 {
+                deadline = std.num.min(deadline, previous.target)
+            }
+        }
+        if render_sample > deadline || events.try_cancel_bar_revision(preview.revision, deadline).is_none() {
+            a.deferred_meter_bar = .Some(a.anchor_bar_index)
+            return
+        }
+        for i in 0u64..a.submitted.len() {
+            if a.submitted[i] is .Some(previous) && previous.hit.bar_revision == preview.revision {
+                a.submitted[i] = .None
+            }
+        }
+        a.clear_preview()
+    }
 }
 
 priv fn LiveArranger.activate_meter(mut a: LiveArranger, meter: bloodykit.music.TimeSignature) {
@@ -437,7 +467,7 @@ priv fn LiveArranger.schedule_bar(
         })
     }
     sort_scheduled_hits(mut a.queue)
-    BarPreview { is_fill, using_refinement, spend_refinement, section_lift: is_lift, revision }
+    BarPreview { meter: time_sig, is_fill, using_refinement, spend_refinement, section_lift: is_lift, revision }
 }
 
 priv fn LiveArranger.promote_refinement(mut a: LiveArranger) {
@@ -506,20 +536,6 @@ pub fn LiveArranger.dispatch_due_hits(
         return 0
     }
     let generation = arranger_events.generation()
-    if a.cancelled_preview.take() is .Some(cancelled) {
-        let (index, revision) = cancelled
-        let frontier = std.num.max(render_sample, arranger_events.cancel_bar_revision(revision))
-        let downbeat_owned = false
-        for i in 0u64..a.submitted.len() {
-            if a.submitted[i] is .Some(previous) && previous.hit.bar_revision == revision {
-                if previous.generation == generation && previous.hit.beat_pos == 0.0 && previous.target < frontier {
-                    downbeat_owned = true
-                }
-                a.submitted[i] = .None
-            }
-        }
-        a.replacement_floor = .Some((index, frontier, downbeat_owned))
-    }
     if a.tempo_pivot_sample.take() is .Some(pivot) {
         let frontier = std.num.max(render_sample, arranger_events.render_frontier())
         for i in 0u64..a.submitted.len() {
@@ -546,13 +562,7 @@ pub fn LiveArranger.dispatch_due_hits(
     for i in 0u64..a.queue.len() {
         let h = a.queue[i]
         let target = bridge.target(h.sample_time)
-        let replaced_behind_frontier = if a.replacement_floor is .Some(floor) {
-            let (index, frontier, downbeat_owned) = floor
-            h.bar_index == index && (target < frontier || (downbeat_owned && h.beat_pos == 0.0))
-        } else {
-            false
-        }
-        if replaced_behind_frontier || (target < render_sample && render_sample - target > tolerance) {
+        if target < render_sample && render_sample - target > tolerance {
             consumed += 1
             continue
         }
@@ -630,26 +640,32 @@ priv fn LiveArranger.settle_bar_boundary(mut a: LiveArranger, snap: bloodykit.ds
     let after_fill = a.current_bar_is_fill
     a.anchor_bar_index += 1
     a.anchor_bar_start_f = a.current_bar_end_f
-    let meter = a.time_sig
+    let meter = if preview is .Some(bar) { bar.meter } else { a.time_sig }
     a.phase_origin_beats = 0.0
     a.activate_meter(meter)
     a.update_bar_end()
 
     let skipped_preview = now >= a.current_bar_end_f
     if skipped_preview {
+        a.anchor_bar_index += 1
+        a.anchor_bar_start_f = a.current_bar_end_f
+        let requested = a.time_sig
+        a.activate_meter(requested)
         let len = a.current_bar_beats * a.beat_period_samples
         let skipped = std.f64.floor((now - a.anchor_bar_start_f) / len)
         a.anchor_bar_index += skipped.to_u64()
         a.anchor_bar_start_f += skipped * len
         a.update_bar_end()
     }
+    a.deferred_meter_bar = .None
     a.current_bar_index = a.anchor_bar_index
     if preview is .Some(bar) && !skipped_preview {
         a.begin_bar(bar)
     } else {
         a.promote_refinement()
         let index = a.anchor_bar_index
-        let bar = a.schedule_bar(index, meter, after_fill && !skipped_preview, snap, 0.0, 0)
+        let active_meter = a.current_time_sig
+        let bar = a.schedule_bar(index, active_meter, after_fill && !skipped_preview, snap, 0.0, 0)
         a.begin_bar(bar)
     }
 }
@@ -686,8 +702,7 @@ pub fn LiveArranger.advance(mut a: LiveArranger, snap: bloodykit.dsp.DspSnapshot
         .ReturnedToIdle | .EnteredAutoStop | .EnteredListening => {
             a.queue.clear()
             a.preview = .None
-            a.cancelled_preview = .None
-            a.replacement_floor = .None
+            a.deferred_meter_bar = .None
             a.active_bpm = 0.0
             a.current_bar_is_fill = false
             a.using_refinement = false
@@ -722,6 +737,7 @@ pub fn LiveArranger.advance(mut a: LiveArranger, snap: bloodykit.dsp.DspSnapshot
     }
 
     let previous_meter = a.current_time_sig
+    let deferred_boundary = a.deferred_meter_bar == .Some(a.anchor_bar_index)
     let crossed_boundary = now >= a.current_bar_end_f
     if crossed_boundary {
         a.settle_bar_boundary(snap)
@@ -744,7 +760,7 @@ pub fn LiveArranger.advance(mut a: LiveArranger, snap: bloodykit.dsp.DspSnapshot
         // The DSP may already have relabeled its beats under the new meter.
         // Start this bar on the preserved arranger boundary before following phase.
         if previous_meter == a.current_time_sig {
-            a.slew_phase(snap, dt, crossed_boundary)
+            a.slew_phase(snap, dt, crossed_boundary && !deferred_boundary)
         }
         if a.anchor_bar_start_f != old_start || a.beat_period_samples != old_period {
             a.reproject_queue(snap.sample_clock)
@@ -774,6 +790,7 @@ pub fn LiveArranger.step(
     window_samples: u64 = DISPATCH_WINDOW_SAMPLES,
 ) -> u64 {
     let was_playing = a.machine.state == .PlayingAlong
+    a.prepare_meter_change(arranger_events.render_frontier(), RenderClockBridge {}, arranger_events)
     a.advance(snap)
     if was_playing && a.machine.state != .PlayingAlong {
         arranger_events.invalidate()

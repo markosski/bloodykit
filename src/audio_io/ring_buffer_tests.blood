@@ -545,7 +545,7 @@ test "A render reservation made before meter cancellation owns its old downbeat"
     assert ring.try_push_timed(old)
     let reserved_epoch = ring.reserve_render_block(128)
     // The producer replaces the preview after reservation, before any event check.
-    let frontier = ring.cancel_bar_revision(1)
+    let .Some(frontier) = ring.try_cancel_bar_revision(1, 144) else { assert false; return }
     assert frontier == 128
     assert ring.try_push(DrumHitEvent { piece: .China, velocity: 0.8, sample_offset: 144, bar_revision: 2 })
     assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 0, 128, reserved_epoch) == 1
@@ -558,5 +558,52 @@ test "A render reservation made before meter cancellation owns its old downbeat"
     assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 128, 256, next_epoch) == 1
     let .Some(following) = telemetry.try_pop() else { assert false; return }
     assert following.sample_time == 144 && following.piece == .China
+    assert telemetry.try_pop() is .None
+}
+
+test "An in-flight render claim survives a tempo pivot while an unclaimed hit retimes" {
+    let arr = bloodykit.arranger.LiveArranger.new()
+    let bridge = bloodykit.arranger.RenderClockBridge.align(0, 0)
+    let ring = HitEventRing.new(16)
+    let ui_ring = HitEventRing.new(4)
+    let telemetry = TelemetryRing.new(16)
+    let pending = ArrangerRenderQueue.new()
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+    let initial = bloodykit.dsp.DspSnapshot { locked: true, lock_confidence: 0.95, bpm: .Some(120.0) }
+    arr.set_enabled(true)
+    arr.advance(initial)
+    arr.queue.clear()
+    for delay in [100u64, 600u64] {
+        arr.queue.push(bloodykit.arranger.ScheduledHit {
+            bar_index: 0, beat_pos: 2.0 + delay.to_f32() / 24000.0,
+            timing_offset_samples: 0, sample_time: 48000 + delay,
+            piece: .Kick, velocity: 0.8, is_fill: false,
+        })
+    }
+    sampler.sample_clock = 48000
+    assert arr.dispatch_due_hits(48000, bridge, ring, 1024) == 2
+    let _ = ring.reserve_render_block(48128)
+    let .Some(claimed) = ring.try_peek() else { assert false; return }
+    assert claimed.sample_offset == 48100 && ring.claim_timing(claimed)
+    assert ring.try_pop_pending().is_some()
+    // Pause between claiming the first event and submitting it to the sampler.
+    arr.advance(bloodykit.dsp.DspSnapshot {
+        locked: true, lock_confidence: 0.95, bpm: .Some(140.0),
+        sample_clock: 48000, last_onset_sample: 48000, beat_index: 2,
+    })
+    assert arr.dispatch_due_hits(48000, bridge, ring, 1024) == 0
+    let .Some(unclaimed) = ring.try_peek() else { assert false; return }
+    assert ring.resolve_timing(unclaimed) == 48514
+    assert trigger_arranger_hit(mut sampler, telemetry, claimed, 48000) == 1
+    sampler.render_block(mut mix, 128)
+    let following: u64 = 0
+    for _ in 0u64..6 {
+        following += render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
+    }
+    assert following == 1
+    let .Some(first) = telemetry.try_pop() else { assert false; return }
+    let .Some(second) = telemetry.try_pop() else { assert false; return }
+    assert first.sample_time == 48100 && second.sample_time == 48514
     assert telemetry.try_pop() is .None
 }

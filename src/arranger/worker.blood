@@ -212,8 +212,11 @@ pub fn run_arranger_worker(
             last_dsp_clock = .None
         }
         arranger.set_enabled(enabled)
-        arranger.set_style_override(style)
         arranger.set_time_signature(meter)
+        if bridge is .Some(alignment) {
+            arranger.prepare_meter_change(render_sample_clock.load(.Acquire), alignment, arranger_events)
+        }
+        arranger.set_style_override(style)
 
         if poll_latest_refinement(refinements) is .Some(ref_pat) {
             let _ = arranger.stage_refinement(move ref_pat)

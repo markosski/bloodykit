@@ -237,14 +237,27 @@ pub fn HitEventRing.generation(r: HitEventRing) -> u64 {
     r.generation.load(.Acquire)
 }
 
-/// Publish a cancellation and return the frontier it inherited. Reservations
-/// before publication keep the old revision for their entire block.
+/// Publish a cancellation only while its replacement downbeat is still unreserved.
+/// The producer retries if a reservation wins the race, without blocking the consumer.
 @budget(max_heap_allocs: 0)
-pub fn HitEventRing.cancel_bar_revision(r: HitEventRing, revision: u64) -> u64 {
-    let epoch = (r.render_cursor.load(.SeqCst) & METER_EPOCH_MASK) + 1
-    r.cancelled_revisions[revision % BAR_REVISION_BUCKETS].store((revision << METER_EPOCH_BITS) | epoch, .SeqCst)
-    let cursor = r.render_cursor.fetch_add(1, .SeqCst)
-    cursor >> METER_EPOCH_BITS
+pub fn HitEventRing.try_cancel_bar_revision(r: HitEventRing, revision: u64, downbeat: u64) -> Option<u64> {
+    let bucket = revision % BAR_REVISION_BUCKETS
+    let previous = r.cancelled_revisions[bucket].load(.SeqCst)
+    while true {
+        let cursor = r.render_cursor.load(.SeqCst)
+        let frontier = cursor >> METER_EPOCH_BITS
+        if frontier > downbeat {
+            return .None
+        }
+        let epoch = (cursor & METER_EPOCH_MASK) + 1
+        r.cancelled_revisions[bucket].store((revision << METER_EPOCH_BITS) | epoch, .SeqCst)
+        let (_, published) = r.render_cursor.compare_exchange(cursor, cursor + 1, .SeqCst, .SeqCst)
+        if published {
+            return .Some(frontier)
+        }
+        r.cancelled_revisions[bucket].store(previous, .SeqCst)
+    }
+    .None
 }
 
 /// Exclusive end of the most recently reserved render block.
