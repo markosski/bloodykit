@@ -163,6 +163,7 @@ pub struct HitEventRing {
     priv cancelled_revisions: Vec<Atomic<u64>>
     priv render_cursor: Atomic<u64>
     priv timing_slots: Vec<Atomic<u64>>
+    priv timing_candidates: Vec<Atomic<u64>>
     priv event_timing_slots: Vec<Atomic<u64>>
     priv generation: Atomic<u64>
 }
@@ -174,8 +175,10 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
     let generation_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let bar_revision_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let timing_slots: Vec<Atomic<u64>> = Vec.with_capacity(ARRANGER_TIMING_SLOTS)
+    let timing_candidates: Vec<Atomic<u64>> = Vec.with_capacity(ARRANGER_TIMING_SLOTS)
     for _ in 0u64..ARRANGER_TIMING_SLOTS {
         timing_slots.push(Atomic.new(0u64))
+        timing_candidates.push(Atomic.new(0u64))
     }
     let event_timing_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let cancelled_revisions: Vec<Atomic<u64>> = Vec.with_capacity(BAR_REVISION_BUCKETS)
@@ -201,6 +204,7 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
         cancelled_revisions,
         render_cursor: Atomic.new(0u64),
         timing_slots,
+        timing_candidates,
         event_timing_slots,
         generation: Atomic.new(0u64),
     }
@@ -237,6 +241,17 @@ pub fn HitEventRing.generation(r: HitEventRing) -> u64 {
     r.generation.load(.Acquire)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn next_render_epoch(cursor: u64) -> u64 {
+    (cursor & ~METER_EPOCH_MASK) | ((cursor + 1) & METER_EPOCH_MASK)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_epoch_visible(publication: u64, observed: u64) -> bool {
+    let range = METER_EPOCH_MASK + 1
+    ((observed + range - publication) & METER_EPOCH_MASK) < (range / 2)
+}
+
 /// Publish a cancellation only while its replacement downbeat is still unreserved.
 /// The producer retries if a reservation wins the race, without blocking the consumer.
 @budget(max_heap_allocs: 0)
@@ -249,9 +264,9 @@ pub fn HitEventRing.try_cancel_bar_revision(r: HitEventRing, revision: u64, down
         if frontier > downbeat {
             return .None
         }
-        let epoch = (cursor & METER_EPOCH_MASK) + 1
+        let epoch = next_render_epoch(cursor) & METER_EPOCH_MASK
         r.cancelled_revisions[bucket].store((revision << METER_EPOCH_BITS) | epoch, .SeqCst)
-        let (_, published) = r.render_cursor.compare_exchange(cursor, cursor + 1, .SeqCst, .SeqCst)
+        let (_, published) = r.render_cursor.compare_exchange(cursor, next_render_epoch(cursor), .SeqCst, .SeqCst)
         if published {
             return .Some(frontier)
         }
@@ -285,7 +300,7 @@ pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent, epoch: u64) ->
         return true
     }
     let cancel = r.cancelled_revisions[ev.bar_revision % BAR_REVISION_BUCKETS].load(.SeqCst)
-    ev.bar_revision > (cancel >> METER_EPOCH_BITS) || (cancel & METER_EPOCH_MASK) > epoch
+    ev.bar_revision > (cancel >> METER_EPOCH_BITS) || !render_epoch_visible(cancel & METER_EPOCH_MASK, epoch)
 }
 
 pub fn HitEventRing.timing_available(r: HitEventRing, slot: u64) -> bool {
@@ -305,35 +320,102 @@ pub fn HitEventRing.try_push_timed(r: HitEventRing, ev: DrumHitEvent) -> bool {
 
 priv const TIMING_EDIT: u64 = 1u64 << 63
 
-/// Lock out claims for one hit while checking the reservation. Audio keeps the
-/// event pending on a failed claim and never waits for the producer.
-pub fn HitEventRing.retime(r: HitEventRing, slot: u64, previous: u64, target: u64, render_sample: u64) -> bool {
-    let original = previous + 1
-    let (_, editing) = r.timing_slots[slot - 1].compare_exchange(original, original | TIMING_EDIT, .AcqRel, .Acquire)
-    if !editing {
-        return false
+@derive(Copy)
+pub struct TimingEdit {
+    priv slot: u64
+    priv original: u64
+    priv target: u64
+    priv cursor: u64
+}
+
+/// Stage the new timestamp while leaving the original claimable to reserved blocks.
+pub fn HitEventRing.begin_timing_edit(
+    r: HitEventRing, slot: u64, previous: u64, target: u64, render_sample: u64,
+) -> Option<TimingEdit> {
+    let cursor = r.render_cursor.load(.SeqCst)
+    if std.num.min(previous, target) < std.num.max(render_sample, cursor >> METER_EPOCH_BITS) {
+        return .None
     }
-    let allowed = target >= std.num.max(render_sample, r.render_frontier())
-    r.timing_slots[slot - 1].store(if allowed { target + 1 } else { original }, .Release)
-    allowed
+    let idx = slot - 1
+    let original = previous + 1
+    let epoch = next_render_epoch(cursor) & METER_EPOCH_MASK
+    r.timing_candidates[idx].store(((target + 1) << METER_EPOCH_BITS) | epoch, .Release)
+    let (_, editing) = r.timing_slots[idx].compare_exchange(original, original | TIMING_EDIT, .AcqRel, .Acquire)
+    if editing { .Some(TimingEdit { slot, original, target, cursor }) } else { .None }
+}
+
+/// Cancellation, retiming, and render reservation share the cursor CAS order.
+/// Finalization cannot restore a slot already claimed by the renderer.
+pub fn HitEventRing.publish_timing_edit(r: HitEventRing, edit: TimingEdit) -> bool {
+    let (_, published) = r.render_cursor.compare_exchange(edit.cursor, next_render_epoch(edit.cursor), .SeqCst, .SeqCst)
+    let target = if published { edit.target + 1 } else { edit.original }
+    let (_, live) = r.timing_slots[edit.slot - 1].compare_exchange(edit.original | TIMING_EDIT, target, .AcqRel, .Acquire)
+    published && live
+}
+
+pub fn HitEventRing.retime(r: HitEventRing, slot: u64, previous: u64, target: u64, render_sample: u64) -> bool {
+    while true {
+        let .Some(edit) = HitEventRing.begin_timing_edit(r, slot, previous, target, render_sample) else { return false }
+        if HitEventRing.publish_timing_edit(r, edit) {
+            return true
+        }
+        if r.timing_slots[slot - 1].load(.Acquire) != previous + 1 {
+            return false
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn HitEventRing.timing_at_epoch(r: HitEventRing, idx: u64, state: u64, epoch: u64) -> u64 {
+    if (state & TIMING_EDIT) != 0 {
+        let candidate = r.timing_candidates[idx].load(.Acquire)
+        if render_epoch_visible(candidate & METER_EPOCH_MASK, epoch) {
+            return candidate >> METER_EPOCH_BITS
+        }
+    }
+    state & ~TIMING_EDIT
 }
 
 @budget(max_heap_allocs: 0)
 pub fn HitEventRing.resolve_timing(r: HitEventRing, ev: DrumHitEvent) -> u64 {
     if ev.timing_slot == 0 {
-        ev.sample_offset
-    } else {
-        (r.timing_slots[ev.timing_slot - 1].load(.Acquire) & ~TIMING_EDIT) - 1
+        return ev.sample_offset
     }
+    let idx = ev.timing_slot - 1
+    let epoch = r.render_cursor.load(.SeqCst) & METER_EPOCH_MASK
+    let state = r.timing_slots[idx].load(.Acquire)
+    HitEventRing.timing_at_epoch(r, idx, state, epoch) - 1
+}
+
+/// A reservation fixes the valid timestamp for this scan. A speculative edit
+/// can change the slot representation, so retry a lost CAS against that epoch.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.claim_due_timing(r: HitEventRing, ev: DrumHitEvent, end: u64, epoch: u64) -> Option<DrumHitEvent> {
+    if ev.timing_slot == 0 {
+        return if ev.sample_offset < end { .Some(ev) } else { .None }
+    }
+    let idx = ev.timing_slot - 1
+    for _ in 0u64..3 {
+        let state = r.timing_slots[idx].load(.Acquire)
+        let target = HitEventRing.timing_at_epoch(r, idx, state, epoch)
+        if target == 0 || target - 1 >= end {
+            return .None
+        }
+        let (_, claimed) = r.timing_slots[idx].compare_exchange(state, 0, .AcqRel, .Acquire)
+        if claimed {
+            let hit = ev
+            hit.sample_offset = target - 1
+            return .Some(hit)
+        }
+    }
+    .None
 }
 
 @budget(max_heap_allocs: 0)
 pub fn HitEventRing.claim_timing(r: HitEventRing, ev: DrumHitEvent) -> bool {
-    if ev.timing_slot == 0 {
-        return true
-    }
-    let (_, claimed) = r.timing_slots[ev.timing_slot - 1].compare_exchange(ev.sample_offset + 1, 0, .AcqRel, .Acquire)
-    claimed
+    let epoch = r.render_cursor.load(.SeqCst) & METER_EPOCH_MASK
+    r.claim_due_timing(ev, ev.sample_offset + 1, epoch).is_some()
 }
 
 @budget(max_heap_allocs: 0)

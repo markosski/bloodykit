@@ -134,9 +134,8 @@ priv fn drain_arranger_ring(
             arranger_events.release_timing(ev)
             continue
         }
-        ev.sample_offset = arranger_events.resolve_timing(ev)
-        if ev.sample_offset < block_end && arranger_events.claim_timing(ev) {
-            triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
+        if arranger_events.claim_due_timing(ev, block_end, meter_epoch) is .Some(claimed) {
+            triggered += trigger_arranger_hit(mut sampler, telemetry, claimed, block_start)
         } else {
             pending.hits[kept] = ev
             kept += 1
@@ -151,10 +150,9 @@ priv fn drain_arranger_ring(
             arranger_events.release_timing(ev)
             continue
         }
-        ev.sample_offset = arranger_events.resolve_timing(ev)
-        if ev.sample_offset < block_end && arranger_events.claim_timing(ev) {
+        if arranger_events.claim_due_timing(ev, block_end, meter_epoch) is .Some(claimed) {
             let _ = arranger_events.try_pop_pending()
-            triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
+            triggered += trigger_arranger_hit(mut sampler, telemetry, claimed, block_start)
         } else if pending.count < pending.hits.len() {
             let _ = arranger_events.try_pop_pending()
             pending.hits[pending.count] = ev

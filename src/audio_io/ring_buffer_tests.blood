@@ -607,3 +607,37 @@ test "An in-flight render claim survives a tempo pivot while an unclaimed hit re
     assert first.sample_time == 48100 && second.sample_time == 48514
     assert telemetry.try_pop() is .None
 }
+
+test "Render scanning during a speculative retime can claim the original timestamp" {
+    let ring = HitEventRing.new(16)
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let telemetry = TelemetryRing.new(16)
+    let pending = ArrangerRenderQueue.new()
+    assert ring.try_push_timed(DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 100, timing_slot: 1 })
+    let .Some(edit) = HitEventRing.begin_timing_edit(ring, 1, 100, 180, 0) else { assert false; return }
+    let epoch = ring.reserve_render_block(128)
+    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 0, 128, epoch) == 1
+    assert !HitEventRing.publish_timing_edit(ring, edit)
+    let .Some(hit) = telemetry.try_pop() else { assert false; return }
+    assert hit.piece == .Kick && hit.sample_time == 100
+    let next = ring.reserve_render_block(256)
+    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 128, 256, next) == 0
+    assert telemetry.try_pop() is .None && ring.timing_available(1)
+}
+
+test "A reservation won before retime publication keeps the original later hit playable" {
+    let ring = HitEventRing.new(16)
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let telemetry = TelemetryRing.new(16)
+    let pending = ArrangerRenderQueue.new()
+    assert ring.try_push_timed(DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 200, timing_slot: 1 })
+    let .Some(edit) = HitEventRing.begin_timing_edit(ring, 1, 200, 100, 0) else { assert false; return }
+    let epoch = ring.reserve_render_block(128)
+    assert !HitEventRing.publish_timing_edit(ring, edit)
+    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 0, 128, epoch) == 0
+    let next = ring.reserve_render_block(256)
+    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 128, 256, next) == 1
+    let .Some(hit) = telemetry.try_pop() else { assert false; return }
+    assert hit.piece == .Kick && hit.sample_time == 200
+    assert telemetry.try_pop() is .None && ring.timing_available(1)
+}
