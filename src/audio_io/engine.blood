@@ -15,6 +15,11 @@ pub const MAX_REFILL_ITERS_PER_TICK: u64 = 16
 /// Maximum capture drain iterations per outer render-loop tick.
 pub const MAX_CAPTURE_DRAIN_ITERS_PER_TICK: u64 = 32
 
+/// Maximum lateness tolerance for scheduled arranger events (768 samples = 16.0 ms at 48 kHz).
+/// Stale overdue hits older than this tolerance (e.g., after a capture dropout or stall) are
+/// cleanly expired instead of colliding at sub-block offset `0`.
+pub const MAX_OVERDUE_TOLERANCE_SAMPLES: u64 = 768
+
 /// Computes the dynamic playback ring target (in 48 kHz stereo frames) from actual stream status:
 /// `clamp(max(384, ceil(buffer_frames * 48000 / hw_output_sr) * 2), 384, MAX_TARGET_PLAYBACK_BUFFER_FRAMES)`.
 /// This prevents continuous underruns on >384-frame hardware buffers (e.g., 512-frame Bluetooth/HDMI).
@@ -75,27 +80,108 @@ priv fn drain_hit_ring(
     triggered
 }
 
+/// Fixed storage for events that arrive before their render block. Newly reprojected
+/// events can precede previously submitted events, so future hits must not block the ring.
+pub struct ArrangerRenderQueue {
+    priv hits: [DrumHitEvent; 256] = [DrumHitEvent { piece: .Kick, velocity: 0.0 }; 256]
+    priv count: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerRenderQueue.new() -> ArrangerRenderQueue {
+    ArrangerRenderQueue {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trigger_arranger_hit(
+    mut sampler: bloodykit.kit.Sampler,
+    telemetry: TelemetryRing,
+    ev: DrumHitEvent,
+    block_start: u64,
+) -> u64 {
+    let target = ev.sample_offset
+    if target < block_start && block_start - target > MAX_OVERDUE_TOLERANCE_SAMPLES {
+        return 0
+    }
+    let offset = std.num.max(target, block_start) - block_start
+    if sampler.trigger_at(ev.piece, ev.velocity, offset.to_u32()) {
+        let _ = telemetry.try_push(HitTelemetry {
+            piece: ev.piece,
+            velocity: ev.velocity,
+            sample_time: block_start + offset,
+        })
+        1
+    } else {
+        0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drain_arranger_ring(
+    mut sampler: bloodykit.kit.Sampler,
+    arranger_events: HitEventRing,
+    mut pending: ArrangerRenderQueue,
+    telemetry: TelemetryRing,
+    block_start: u64,
+    frames: u64,
+) -> u64 {
+    let triggered: u64 = 0
+    let block_end = block_start + frames
+    let kept: u64 = 0
+    for i in 0u64..pending.count {
+        let ev = pending.hits[i]
+        if ev.generation != arranger_events.generation() {
+            continue
+        }
+        if ev.sample_offset < block_end {
+            triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
+        } else {
+            pending.hits[kept] = ev
+            kept += 1
+        }
+    }
+    pending.count = kept
+    for _ in 0u64..arranger_events.capacity() {
+        let .Some(ev) = arranger_events.try_peek() else { break }
+        if ev.generation != arranger_events.generation() {
+            let _ = arranger_events.try_pop()
+        } else if ev.sample_offset < block_end {
+            let _ = arranger_events.try_pop()
+            triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
+        } else if pending.count < pending.hits.len() {
+            let _ = arranger_events.try_pop()
+            pending.hits[pending.count] = ev
+            pending.count += 1
+        } else {
+            break
+        }
+    }
+    triggered
+}
+
 /// Drains pending scheduled drum hit events from BOTH dedicated SPSC hit rings (`ui_events`
-/// produced by the UI thread and `arranger_events` produced by the Live Groove Arranger thread),
-/// triggers them on `sampler`, publishes `HitTelemetry` to `telemetry`, and renders one
-/// interleaved stereo block into `mix_buf[0 .. frames * 2]`.
+/// produced by the UI thread using sub-block offsets in `[0, frames)`, and `arranger_events`
+/// produced by the Live Groove Arranger thread using absolute monotonic `Sampler.sample_clock`
+/// target timestamps), triggers them on `sampler`, publishes `HitTelemetry` to `telemetry`,
+/// and renders one interleaved stereo block into `mix_buf[0 .. frames * 2]`.
 ///
 /// Strict SPSC invariant: UI and Arranger NEVER share one `HitEventRing` producer.
-/// `DrumHitEvent.sample_offset` is a sub-block offset in `[0, frames)` (values `>= frames` clamp
-/// to `frames - 1`).
+/// Future arranger events wait in fixed storage until their target block. Hits up to
+/// `MAX_OVERDUE_TOLERANCE_SAMPLES` late can sound at its start. Older hits expire.
 /// Real-time discipline: ZERO heap allocations (`@budget(max_heap_allocs: 0)`), ZERO locks.
 @budget(max_heap_allocs: 0)
 pub fn render_block_with_rings(
     mut sampler: bloodykit.kit.Sampler,
     ui_events: HitEventRing,
     arranger_events: HitEventRing,
+    mut pending: ArrangerRenderQueue,
     telemetry: TelemetryRing,
     mut mix_buf: [f32],
     frames: u64,
 ) -> u64 {
     let block_start = sampler.sample_clock
     let triggered = drain_hit_ring(mut sampler, ui_events, telemetry, block_start, frames)
-        + drain_hit_ring(mut sampler, arranger_events, telemetry, block_start, frames)
+        + drain_arranger_ring(mut sampler, arranger_events, mut pending, telemetry, block_start, frames)
     sampler.render_block(mut mix_buf, frames)
     triggered
 }
@@ -195,12 +281,15 @@ pub fn run_audio_render_loop(
     kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
     kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
     target_buffer_frames: Atomic<u64>,
+    render_sample_clock: Atomic<u64>,
     capture_drops: Atomic<u64>,
     stop_flag: Atomic<bool>,
 ) needs { AudioBackend, std.sys.Clock } {
     let mix_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 2, 0.0f32)
     let cap_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 4, 0.0f32)
     let swap_state = KitSwapState.new()
+    let pending = ArrangerRenderQueue {}
+    render_sample_clock.store(sampler.sample_clock, .Release)
 
     while !stop_flag.load(.Acquire) {
         // Advance pending kit retirement / click-free kit swap between render blocks.
@@ -248,12 +337,14 @@ pub fn run_audio_render_loop(
                     mut sampler,
                     ui_events,
                     arranger_events,
+                    mut pending,
                     telemetry,
                     mut mix_buf,
                     RENDER_QUANTUM_FRAMES,
                 )
             }
             let written = AudioBackend.write_playback(mix_buf)
+            render_sample_clock.store(sampler.sample_clock, .Release)
             refill_iters += 1
             if written < RENDER_QUANTUM_FRAMES {
                 break

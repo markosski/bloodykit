@@ -1,7 +1,7 @@
 namespace bloodykit.dsp
 
 /// Number of `u64` atomic payload words needed to encode a full `DspSnapshot`.
-priv const SNAPSHOT_WORDS: u64 = 8
+priv const SNAPSHOT_WORDS: u64 = 9
 
 /// Maximum 128-sample capture blocks processed per DSP worker tick before yielding.
 priv const MAX_DSP_BLOCKS_PER_TICK: u64 = 32
@@ -69,6 +69,7 @@ pub fn DspSnapshotMailbox.publish(mb: DspSnapshotMailbox, snap: DspSnapshot) {
     mb.words[5].store(snap.last_onset_sample, .Relaxed)
     mb.words[6].store(snap.capture_drops, .Relaxed)
     mb.words[7].store(snap.sample_clock, .Relaxed)
+    mb.words[8].store(snap.reset_epoch, .Relaxed)
 
     mb.seq.value.store(s + 2, .Release)
 }
@@ -90,6 +91,7 @@ pub fn DspSnapshotMailbox.try_read(mb: DspSnapshotMailbox) -> Option<DspSnapshot
         let w5 = mb.words[5].load(.Relaxed)
         let w6 = mb.words[6].load(.Relaxed)
         let w7 = mb.words[7].load(.Relaxed)
+        let w8 = mb.words[8].load(.Relaxed)
         std.sync.fence(.Acquire)
         let s2 = mb.seq.value.load(.Relaxed)
         if s1 == s2 {
@@ -120,6 +122,7 @@ pub fn DspSnapshotMailbox.try_read(mb: DspSnapshotMailbox) -> Option<DspSnapshot
                 last_onset_sample: w5,
                 capture_drops: w6,
                 sample_clock: w7,
+                reset_epoch: w8,
             })
         }
     }
@@ -178,6 +181,7 @@ pub fn run_dsp_worker(
     let max_ring_drain_iters = capture_ring.capacity() / HOP_SIZE + 1
     let last_drops: u64 = capture_drops.load(.Acquire)
     let last_epoch: u64 = control.epoch()
+    analyzer.reset_epoch = last_epoch
     let stall_timer = std.time.Timer.start()
 
     mailbox.publish(analyzer.snapshot())
@@ -206,6 +210,7 @@ pub fn run_dsp_worker(
             }
             last_drops = capture_drops.load(.Acquire)
             analyzer.reset(cur_ts)
+            analyzer.reset_epoch = cur_epoch
             stall_timer = std.time.Timer.start()
             dirty = true
         }

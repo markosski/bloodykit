@@ -36,7 +36,7 @@ priv fn make_dsp_snap(
 
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_arranger_mailbox_roundtrip(mb: ArrangerSnapshotMailbox, ctrl: ArrangerControl) -> bool {
-    ctrl.set_enabled(true)
+    let _ = ctrl.set_enabled(true)
     ctrl.set_style_override(.Funk)
     ctrl.set_time_signature(.SixEight)
     if !ctrl.is_enabled() || ctrl.style_override() != .Funk || ctrl.time_signature() != .SixEight {
@@ -53,6 +53,7 @@ priv fn zero_alloc_arranger_mailbox_roundtrip(mb: ArrangerSnapshotMailbox, ctrl:
         scheduled_hits: 24,
         dispatched_hits: 142,
         active_bpm: 108.5f32,
+        control_generation: 42,
     }
     mb.publish(snap)
     let .Some(got) = mb.try_read() else { return false }
@@ -65,6 +66,7 @@ priv fn zero_alloc_arranger_mailbox_roundtrip(mb: ArrangerSnapshotMailbox, ctrl:
         && got.using_refinement
         && got.scheduled_hits == 24
         && got.dispatched_hits == 142
+        && got.control_generation == 42
         && (got.active_bpm - 108.5f32).abs() < 0.001f32
 }
 
@@ -484,6 +486,7 @@ test "End-to-end simulation: synthetic DspSnapshots -> LiveArranger -> arranger_
     let sampler = bloodykit.kit.Sampler.new(move kit)
     let ui_events = bloodykit.audio_io.HitEventRing.new(64)
     let arranger_events = bloodykit.audio_io.HitEventRing.new(256)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
     let telemetry = bloodykit.audio_io.TelemetryRing.new(256)
     let mix_buf: Vec<f32> = Vec.filled(256, 0.0f32)
 
@@ -542,6 +545,7 @@ test "End-to-end simulation: synthetic DspSnapshots -> LiveArranger -> arranger_
             mut sampler,
             ui_events,
             arranger_events,
+            mut pending,
             telemetry,
             mut mix_buf,
             128,
@@ -605,6 +609,7 @@ test "End-to-end simulation: synthetic DspSnapshots -> LiveArranger -> arranger_
             mut sampler,
             ui_events,
             arranger_events,
+            mut pending,
             telemetry,
             mut mix_buf,
             128,
@@ -625,55 +630,27 @@ test "ArrangerSnapshotMailbox and run_arranger_worker operate lock-free and zero
     provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let dsp_mb = bloodykit.dsp.DspSnapshotMailbox.new()
         let arr_events = bloodykit.audio_io.HitEventRing.new(256)
+        let dsp_ctrl = bloodykit.dsp.DspControl.new(.FourFour)
+        let render_clock = Atomic.new(0u64)
+        let target = Atomic.new(512u64)
         let arr_ctrl = ArrangerControl.new(.FourFour, .Auto)
         let arr_mb = ArrangerSnapshotMailbox.new()
         let refs = new_refinement_channel()
         defer std.sync.Channel.release(move refs)
         let stop_flag = Atomic.new(false)
 
-        arr_ctrl.set_enabled(true)
+        let _ = arr_ctrl.set_enabled(true)
         arr_ctrl.set_style_override(.Funk)
 
+        dsp_mb.publish(timing_snapshot(0, 102.0))
         let reached_playing = false
         let got_event = false
-
         scope {
             let worker = fork {
-                run_arranger_worker(dsp_mb, arr_events, arr_ctrl, arr_mb, refs, stop_flag)
+                run_arranger_worker(dsp_mb, dsp_ctrl, arr_events, arr_ctrl, arr_mb, refs, render_clock, target, stop_flag)
             }
-
-            // Publish locked Funk DSP snapshots advancing beat by beat until worker emits hits
-            let tick: u64 = 0
-            while (!reached_playing || !got_event) && tick < 2000 {
-                let sample_t = tick * 128
-                let beat_i = ((sample_t / 28000) % 4).to_u32()
-                let bar_i = (sample_t / 112000).to_u32()
-                let phase = ((sample_t % 28000).to_f32()) / 28000.0f32
-                dsp_mb.publish(make_dsp_snap(
-                    sample_t,
-                    .Some(102.0),
-                    true,
-                    0.92,
-                    beat_i,
-                    bar_i,
-                    phase,
-                    .FourFour,
-                    .Straight,
-                    0.50,
-                    0.64,
-                    0.82,
-                    sample_t,
-                ))
-                if arr_mb.try_read() is .Some(asnap) {
-                    if asnap.state == .PlayingAlong && asnap.active_style == .Funk {
-                        reached_playing = true
-                    }
-                }
-                if arr_events.try_pop() is .Some(_) {
-                    got_event = true
-                }
-                tick += 1
-            }
+            reached_playing = wait_for_arranger_state(arr_mb, .PlayingAlong, .Some(.Funk))
+            got_event = arr_events.try_pop() is .Some(_)
 
             refs.close()
             stop_flag.store(true, .Release)
@@ -683,4 +660,271 @@ test "ArrangerSnapshotMailbox and run_arranger_worker operate lock-free and zero
         assert reached_playing
         assert got_event
     }
+}
+
+priv fn timing_snapshot(
+    sample: u64,
+    bpm: f32,
+    beat: u32 = 0,
+    phase: f32 = 0.0,
+    meter: bloodykit.music.TimeSignature = .FourFour,
+) -> bloodykit.dsp.DspSnapshot {
+    make_dsp_snap(sample, .Some(bpm), true, 0.95, beat, 0, phase, meter, .Straight, 0.5, 0.5, 0.5, sample)
+}
+
+test "Absolute render timestamps survive 256 and 512 frame bursts and expire skipped hits" {
+    let kit = bloodykit.kit.DrumKit.builtin_synth()
+    let sampler = bloodykit.kit.Sampler.new(move kit)
+    let ui_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let ring = bloodykit.audio_io.HitEventRing.new(256)
+    let telemetry = bloodykit.audio_io.TelemetryRing.new(16)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+    let arr = LiveArranger.new()
+    arr.set_enabled(true)
+    let capture_start = 20000u64
+    let render_start = 1000u64
+    let bridge = RenderClockBridge.align(capture_start, render_start)
+    sampler.sample_clock = render_start
+    arr.advance(timing_snapshot(capture_start, 120.0))
+    arr.queue.clear()
+    let offsets: [u64; 4] = [32, 160, 288, 672]
+    for offset in offsets {
+        arr.queue.push(ScheduledHit {
+            bar_index: 0,
+            beat_pos: offset.to_f32() / 24000.0,
+            timing_offset_samples: 0,
+            sample_time: capture_start + offset,
+            piece: .Kick,
+            velocity: 0.8,
+            is_fill: false,
+        })
+    }
+
+    // Two dispatch windows before a single refill burst, followed by a larger capture hop.
+    assert arr.dispatch_due_hits(capture_start, render_start, bridge, ring, 128) == 1
+    arr.advance(timing_snapshot(capture_start + 256, 120.0, 0, 256.0 / 24000.0))
+    assert arr.dispatch_due_hits(capture_start + 256, render_start, bridge, ring, 256) == 1
+    for _ in 0u64..2 {
+        assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+    }
+    arr.advance(timing_snapshot(capture_start + 768, 120.0, 0, 768.0 / 24000.0))
+    assert arr.dispatch_due_hits(capture_start + 768, render_start + 256, bridge, ring, 512) == 2
+    for _ in 0u64..4 {
+        let _ = bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
+    }
+    for offset in offsets {
+        let .Some(hit) = telemetry.try_pop() else { assert false; return }
+        assert hit.sample_time == render_start + offset
+    }
+
+    // Unsorted submissions must not head-of-line block an earlier retimed hit.
+    assert ring.try_push(bloodykit.audio_io.DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 2222 })
+    assert ring.try_push(bloodykit.audio_io.DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 1800 })
+    assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+    let .Some(early) = telemetry.try_pop() else { assert false; return }
+    assert early.sample_time == 1800
+
+    let resumed_capture = capture_start + 205000
+    let resumed_render = bridge.target(resumed_capture)
+    sampler.sample_clock = resumed_render
+    // One old event already submitted and whole skipped bars still in lookahead.
+    assert ring.try_push(bloodykit.audio_io.DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 2400 })
+    arr.advance(timing_snapshot(resumed_capture, 120.0, 0, 0.5416667))
+    assert arr.current_bar_index == 2
+    // Also expire an unsubmitted stale hit when render itself is held back.
+    arr.queue[0].sample_time = capture_start + 10000
+    assert arr.dispatch_due_hits(resumed_capture, render_start + 896, bridge, ring, 128) == 0
+    assert arr.queue[0].sample_time > resumed_capture
+    assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 0
+    assert telemetry.try_pop() is .None
+}
+
+test "Mid-bar speedup and slowdown pivot the beat grid without moving the current beat" {
+    for i in 0u64..2 {
+        let initial: f32 = if i == 0 { 120.0 } else { 140.0 }
+        let changed: f32 = if i == 0 { 140.0 } else { 120.0 }
+        let arr = LiveArranger.new(.FourFour, .Rock)
+        let ring = bloodykit.audio_io.HitEventRing.new(256)
+        arr.set_enabled(true)
+        let _ = arr.step(timing_snapshot(0, initial), ring)
+        while ring.try_pop() is .Some(_) {}
+        let old_period = bpm_to_beat_samples(initial)
+        let sample = std.f64.round(old_period * 3.5).to_u64()
+        let pos = sample.to_f64() / old_period
+        let snap = timing_snapshot(sample, changed, 3, (pos - 3.0).to_f32())
+        let _ = arr.step(snap, ring)
+        let next_period = bpm_to_beat_samples(changed)
+        let expected_end = sample.to_f64() + (4.0 - pos) * next_period
+        assert (arr.current_bar_end_f - expected_end).abs() < 1.0
+        assert arr.current_bar_index == 0
+        for hit in arr.queue {
+            if hit.bar_index == 1 {
+                let expected = expected_end + next_period * hit.beat_pos.to_f64() + hit.timing_offset_samples.to_f64()
+                assert (hit.sample_time.to_f64() - expected).abs() < 1.0
+            }
+        }
+        let anchor = arr.anchor_bar_start_f
+        arr.advance(snap)
+        assert arr.anchor_bar_start_f == anchor
+
+        // A large DSP downbeat rotation waits for the boundary. A fractional
+        // correction on a later hop stays within the 4% elapsed-time bound.
+        arr.advance(timing_snapshot(sample + 128, changed, 1, 0.5))
+        assert arr.anchor_bar_start_f == anchor
+        arr.advance(timing_snapshot(sample + 256, changed, 3, 0.75))
+        assert (arr.anchor_bar_start_f - anchor).abs() <= 5.13
+        let before_rotation = arr.current_bar_end_f
+        let boundary = std.f64.ceil(before_rotation).to_u64()
+        arr.advance(timing_snapshot(boundary, changed, 1))
+        assert arr.current_bar_index == 1
+        assert (arr.anchor_bar_start_f - before_rotation).abs() < 1.0
+        assert (arr.current_bar_end_f - before_rotation - 3.0 * next_period).abs() < 1.0
+        let aligned_downbeat = std.f64.ceil(arr.current_bar_end_f).to_u64()
+        arr.advance(timing_snapshot(aligned_downbeat, changed))
+        assert arr.current_bar_index == 2
+        assert (arr.current_bar_end_f - arr.anchor_bar_start_f - 4.0 * next_period).abs() < 1.0
+    }
+}
+
+priv fn wait_for_arranger_state(
+    mb: ArrangerSnapshotMailbox,
+    state: bloodykit.music.PlayAlongState,
+    style: Option<GenreStyle> = .None,
+) -> bool {
+    for _ in 0u64..100000 {
+        if mb.try_read() is .Some(snap) && snap.state == state && snap.active_style == (style ?? snap.active_style) {
+            return true
+        }
+    }
+    false
+}
+
+test "Device reset ignores the old locked snapshot and capture regression resets transport timestamps" {
+    let old = timing_snapshot(500000, 120.0)
+    let zero = bloodykit.dsp.DspSnapshot.idle(.FourFour)
+    let machine = PlayAlongMachine.new()
+    let _ = machine.set_enabled(true)
+    assert machine.step(old) == .EnteredPlayingAlong
+    assert machine.step(zero) == .EnteredListening
+    assert machine.enabled && machine.last_activity_sample == 0 && machine.auto_stop_onset_sample == 0
+
+    let arr = LiveArranger.new()
+    arr.set_enabled(true)
+    arr.advance(old)
+    assert arr.machine.state == .PlayingAlong
+    arr.advance(zero)
+    assert arr.machine.state == .Listening && arr.machine.enabled && arr.queue.is_empty()
+    assert arr.anchor_bar_start_f == 0.0 && arr.current_bar_end_f == 0.0
+
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let dsp_mb = bloodykit.dsp.DspSnapshotMailbox.new()
+        let dsp_ctrl = bloodykit.dsp.DspControl.new(.FourFour)
+        let ctrl = ArrangerControl.new(.FourFour)
+        let mb = ArrangerSnapshotMailbox.new()
+        let ring = bloodykit.audio_io.HitEventRing.new(256)
+        let refs = new_refinement_channel()
+        defer std.sync.Channel.release(move refs)
+        let render_clock = Atomic.new(400000u64)
+        let target = Atomic.new(512u64)
+        let stop = Atomic.new(false)
+        let _ = ctrl.set_enabled(true)
+        dsp_mb.publish(old)
+
+        scope {
+            let task = fork { run_arranger_worker(dsp_mb, dsp_ctrl, ring, ctrl, mb, refs, render_clock, target, stop) }
+            let initially_playing = wait_for_arranger_state(mb, .PlayingAlong)
+            dsp_ctrl.request_reset()
+            // Leave the previous epoch's locked DSP mailbox untouched until the
+            // arranger has applied reset. It cannot reacquire from this snapshot.
+            let ignored_stale = wait_for_arranger_state(mb, .Listening)
+            let stale_lock = timing_snapshot(500128, 120.0)
+            dsp_mb.publish(stale_lock)
+            ctrl.set_style_override(.Jazz)
+            let stayed_listening = wait_for_arranger_state(mb, .Listening, .Some(.Jazz))
+            let fresh = timing_snapshot(128, 120.0)
+            fresh.reset_epoch = dsp_ctrl.epoch()
+            dsp_mb.publish(fresh)
+            let reacquired = wait_for_arranger_state(mb, .PlayingAlong)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move task)
+            assert initially_playing && ignored_stale && stayed_listening && reacquired
+        }
+    }
+}
+
+test "Mid-bar time signature changes use the scheduled bar end and ignore stale DSP meter" {
+    for i in 0u64..2 {
+        let old_meter: bloodykit.music.TimeSignature = if i == 0 { .FourFour } else { .ThreeFour }
+        let new_meter: bloodykit.music.TimeSignature = if i == 0 { .ThreeFour } else { .SixEight }
+        let arr = LiveArranger.new(old_meter, .Rock)
+        arr.set_enabled(true)
+        arr.advance(timing_snapshot(0, 120.0, 0, 0.0, old_meter))
+        let boundary = old_meter.beats_per_bar().to_u64() * 24000
+        let final_beat = old_meter.beats_per_bar() - 1
+        arr.advance(timing_snapshot(boundary - 12000, 120.0, final_beat, 0.5, old_meter))
+        arr.set_time_signature(new_meter)
+        arr.advance(timing_snapshot(boundary - 12000, 120.0, final_beat, 0.5, old_meter))
+        assert arr.time_sig == new_meter && arr.current_time_sig == old_meter
+        assert arr.current_bar_index == 0 && arr.current_bar_end_f == boundary.to_f64()
+        let has_downbeat = false
+        for hit in arr.queue {
+            if hit.bar_index == 1 {
+                assert hit.sample_time >= boundary
+                if hit.beat_pos == 0.0 {
+                    assert hit.sample_time < boundary + 500
+                    has_downbeat = true
+                }
+            }
+        }
+        assert has_downbeat
+        arr.advance(timing_snapshot(boundary, 120.0, 0, 0.0, old_meter))
+        assert arr.current_bar_index == 1 && arr.current_time_sig == new_meter
+        assert arr.anchor_bar_start_f == boundary.to_f64()
+        assert arr.current_bar_end_f == boundary.to_f64() + new_meter.beats_per_bar().to_f64() * 24000.0
+    }
+}
+
+test "123 BPM preview keeps the current bar HUD flags until its own boundary" {
+    let bpm = 123.0f32
+    let period = bpm_to_beat_samples(bpm)
+    let bar_samples = 4.0 * period
+    let arr = LiveArranger.new(.FourFour, .Rock)
+    let ring = bloodykit.audio_io.HitEventRing.new(256)
+    arr.set_enabled(true)
+    arr.advance(timing_snapshot(0, bpm))
+    assert arr.stage_refinement(PatternRefinement {
+        valid_bars: 1,
+        fill: .Some(BarPattern {
+            time_sig: .FourFour,
+            is_fill: false,
+            hits: [PatternHit { beat_pos: 0.0, piece: .China, velocity: 0.8 }],
+        }),
+    })
+    arr.advance(timing_snapshot(1, bpm, 0, (1.0 / period).to_f32()))
+    for bar in 1u64..3 {
+        let time = std.f64.ceil(bar.to_f64() * bar_samples).to_u64()
+        arr.advance(timing_snapshot(time, bpm, 0, ((time.to_f64() - bar.to_f64() * bar_samples) / period).to_f32()))
+        assert !arr.snapshot().using_refinement && !arr.snapshot().is_fill
+    }
+
+    let fill_start = 3.0 * bar_samples
+    let pre = std.f64.floor(fill_start).to_u64() - 64
+    let _ = arr.step(timing_snapshot(pre, bpm, 3, (1.0 - (fill_start - pre.to_f64()) / period).to_f32()), ring, 512)
+    let saw_china = false
+    while ring.try_pop() is .Some(ev) {
+        if ev.piece == .China {
+            assert ev.sample_offset >= std.f64.floor(fill_start).to_u64()
+            saw_china = true
+        }
+    }
+    assert saw_china && arr.snapshot().bar_index == 2
+    assert !arr.snapshot().is_fill && !arr.snapshot().using_refinement
+
+    let fill_tick = std.f64.ceil(fill_start).to_u64()
+    arr.advance(timing_snapshot(fill_tick, bpm, 0, ((fill_tick.to_f64() - fill_start) / period).to_f32()))
+    assert arr.snapshot().bar_index == 3 && arr.snapshot().is_fill && arr.snapshot().using_refinement
+    let next_tick = std.f64.ceil(4.0 * bar_samples).to_u64()
+    arr.advance(timing_snapshot(next_tick, bpm, 0, ((next_tick.to_f64() - 4.0 * bar_samples) / period).to_f32()))
+    assert arr.snapshot().bar_index == 4 && !arr.snapshot().is_fill && !arr.snapshot().using_refinement
 }

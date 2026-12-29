@@ -4,8 +4,8 @@ namespace bloodykit.arranger
 /// matching `bloodykit.audio_io.RENDER_QUANTUM_FRAMES`).
 pub const DISPATCH_WINDOW_SAMPLES: u64 = 128
 
-/// Maximum phase nudge applied per DSP snapshot to stay gently locked during tempo drift (10 ms).
-priv const MAX_PHASE_NUDGE_SAMPLES: f64 = 480.0
+/// Maximum fractional tempo pull during gentle phase corrections.
+priv const MAX_PHASE_SLEW: f64 = 0.04
 
 /// Smooth BPM follow factor for gradual tempo drift.
 priv const BPM_FOLLOW_ALPHA: f32 = 0.35
@@ -28,6 +28,17 @@ pub struct ScheduledHit {
     pub is_fill: bool
 }
 
+/// Metadata for the single bar previewed ahead of the capture transport.
+@derive(Copy)
+priv struct BarPreview {
+    priv time_sig: bloodykit.music.TimeSignature
+    priv is_fill: bool
+    priv using_refinement: bool
+    priv spend_refinement: bool
+    priv section_lift: bool
+    priv committed: bool = false
+}
+
 /// Lock-free snapshot of live arranger state published to the UI HUD and Phase 5 LLM worker.
 @derive(Copy, Eq, Show)
 pub struct ArrangerSnapshot {
@@ -41,6 +52,7 @@ pub struct ArrangerSnapshot {
     pub scheduled_hits: u32 = 0
     pub dispatched_hits: u64 = 0
     pub active_bpm: f32 = 0.0
+    pub control_generation: u64 = 0
 }
 
 @budget(max_heap_allocs: 0)
@@ -97,10 +109,12 @@ pub struct LiveArranger {
     priv beat_period_samples: f64 = 24000.0
     priv anchor_bar_index: u64 = 0
     priv anchor_bar_start_f: f64 = 0.0
-    priv next_schedule_bar: u64 = 0
-    priv prev_scheduled_was_fill: bool = false
-    priv lookahead_bar_is_fill: bool = false
-    priv lookahead_bar_using_refinement: bool = false
+    priv current_bar_end_f: f64 = 0.0
+    priv current_time_sig: bloodykit.music.TimeSignature = .FourFour
+    priv current_bar_beats: f64 = 4.0
+    priv preview: Option<BarPreview> = .None
+    priv last_sample_clock: Option<u64> = .None
+    priv phase_origin_beats: f64 = 0.0
     priv pending_section_lift: bool = false
     priv last_feel: bloodykit.music.FeelKind = .Straight
     priv last_swing_ratio: f32 = 0.50
@@ -121,8 +135,9 @@ pub fn LiveArranger.new(
         classifier: StyleClassifier.new(),
         intensity_tracker: IntensityTracker.new(),
         humanizer: Humanizer.new(humanizer_seed),
-        queue: Vec.with_capacity(96),
+        queue: Vec.with_capacity(MAX_LOOKAHEAD_QUEUE),
         time_sig,
+        current_time_sig: time_sig,
         style_override,
     }
     if GenreStyle.from_override(style_override) is .Some(g) {
@@ -149,12 +164,14 @@ pub fn LiveArranger.reset(
     a.beat_period_samples = 24000.0
     a.anchor_bar_index = 0
     a.anchor_bar_start_f = 0.0
-    a.next_schedule_bar = 0
+    a.current_bar_end_f = 0.0
+    a.current_time_sig = time_sig
+    a.current_bar_beats = time_sig.beats_per_bar().to_f64()
+    a.last_sample_clock = .None
+    a.phase_origin_beats = 0.0
+    a.preview = .None
     a.current_bar_index = 0
     a.current_bar_is_fill = false
-    a.prev_scheduled_was_fill = false
-    a.lookahead_bar_is_fill = false
-    a.lookahead_bar_using_refinement = false
     a.pending_section_lift = false
     a.using_refinement = false
     a.staged_refinement = .None
@@ -173,19 +190,19 @@ priv fn LiveArranger.drop_future_lookahead_bars(mut a: LiveArranger) {
     if a.machine.state != .PlayingAlong {
         return
     }
-    let kept: Vec<ScheduledHit> = Vec.with_capacity(a.queue.len())
-    for h in a.queue {
-        if h.bar_index <= a.current_bar_index {
-            kept.push(h)
+    if a.preview is .Some(preview) && preview.committed {
+        return
+    }
+    let kept: u64 = 0
+    for i in 0u64..a.queue.len() {
+        let hit = a.queue[i]
+        if hit.bar_index <= a.current_bar_index {
+            a.queue[kept] = hit
+            kept += 1
         }
     }
-    a.queue.clear()
-    for h in kept {
-        a.queue.push(h)
-    }
-    if a.next_schedule_bar > a.current_bar_index + 1 {
-        a.next_schedule_bar = a.current_bar_index + 1
-    }
+    a.queue.truncate(kept)
+    a.preview = .None
 }
 
 /// Enables or disables Play Along (`Idle` <-> `Listening`).
@@ -193,6 +210,7 @@ pub fn LiveArranger.set_enabled(mut a: LiveArranger, enabled: bool) {
     let tr = a.machine.set_enabled(enabled)
     if tr == .ReturnedToIdle {
         a.queue.clear()
+        a.preview = .None
         a.active_bpm = 0.0
         a.current_bar_is_fill = false
         a.using_refinement = false
@@ -225,14 +243,8 @@ pub fn LiveArranger.set_time_signature(mut a: LiveArranger, ts: bloodykit.music.
         return
     }
     a.time_sig = ts
-    // Drop any staged/active refinement for the previous time signature.
     if a.staged_refinement is .Some(sr) && !sr.validate(ts) {
         a.staged_refinement = .None
-    }
-    if a.active_refinement is .Some(ar) && !ar.validate(ts) {
-        a.active_refinement = .None
-        a.refinement_bars_left = 0
-        a.using_refinement = false
     }
     a.drop_future_lookahead_bars()
 }
@@ -241,9 +253,19 @@ pub fn LiveArranger.set_time_signature(mut a: LiveArranger, ts: bloodykit.music.
 ///
 /// Validates `refinement` against `a.time_sig` and stages it for clean hot-swap at the next
 /// bar boundary (never mutating hits mid-bar). Returns `false` if invalid.
-pub fn LiveArranger.stage_refinement(mut a: LiveArranger, move refinement: PatternRefinement) -> bool {
+pub fn LiveArranger.stage_refinement(mut a: LiveArranger, move incoming: PatternRefinement) -> bool {
+    let refinement = move incoming
+    refinement.valid_bars = std.num.min(refinement.valid_bars, MAX_REFINEMENT_BARS)
     if !refinement.validate(a.time_sig) {
         return false
+    }
+    if refinement.groove.take() is .Some(groove) {
+        groove.sort_hits()
+        refinement.groove = .Some(move groove)
+    }
+    if refinement.fill.take() is .Some(fill) {
+        fill.sort_hits()
+        refinement.fill = .Some(move fill)
     }
     a.staged_refinement = .Some(move refinement)
     a.drop_future_lookahead_bars()
@@ -254,7 +276,7 @@ pub fn LiveArranger.stage_refinement(mut a: LiveArranger, move refinement: Patte
 pub fn LiveArranger.musical_context(a: LiveArranger) -> MusicalContext {
     MusicalContext {
         bpm: if a.active_bpm > 0.0 { a.active_bpm } else { 120.0 },
-        time_sig: a.time_sig,
+        time_sig: if a.machine.state == .PlayingAlong { a.current_time_sig } else { a.time_sig },
         feel: a.last_feel,
         swing_ratio: a.last_swing_ratio,
         energy: a.last_energy,
@@ -282,113 +304,54 @@ pub fn LiveArranger.snapshot(a: LiveArranger) -> ArrangerSnapshot {
     }
 }
 
-/// Computes the floating-point sample timestamp of beat `0.0` of `bar_idx`.
-priv fn LiveArranger.bar_start_f(a: LiveArranger, bar_idx: u64) -> f64 {
-    let bar_len = a.beat_period_samples * a.time_sig.beats_per_bar().to_f64()
-    let delta_bars = bar_idx.to_i64() - a.anchor_bar_index.to_i64()
-    a.anchor_bar_start_f + delta_bars.to_f64() * bar_len
-}
-
-/// Computes the sample timestamp for a single hit given current tempo & anchor.
 priv fn LiveArranger.compute_hit_sample_time(
     a: LiveArranger,
     bar_idx: u64,
     beat_pos: f32,
     timing_offset_samples: i64,
 ) -> u64 {
-    let t = a.bar_start_f(bar_idx)
-        + beat_pos.to_f64() * a.beat_period_samples
-        + timing_offset_samples.to_f64()
-    if t <= 0.0 { 0u64 } else { std.f64.round(t).to_u64() }
+    let start = if bar_idx == a.anchor_bar_index { a.anchor_bar_start_f } else { a.current_bar_end_f }
+    let t = start + beat_pos.to_f64() * a.beat_period_samples + timing_offset_samples.to_f64()
+    std.f64.round(std.num.max(0.0, t)).to_u64()
 }
 
-/// Re-projects all queued future hits after tempo drift or gentle PLL phase pull.
-priv fn LiveArranger.reproject_queue(mut a: LiveArranger, min_sample: u64) {
+priv fn LiveArranger.reproject_queue(mut a: LiveArranger, sample_clock: u64) {
     for i in 0u64..a.queue.len() {
         let h = a.queue[i]
-        let next_t = a.compute_hit_sample_time(h.bar_index, h.beat_pos, h.timing_offset_samples)
-        a.queue[i].sample_time = if next_t < min_sample { min_sample } else { next_t }
+        // Keep due hits at their original timestamps so lateness remains measurable.
+        if h.bar_index >= a.anchor_bar_index && h.sample_time >= sample_clock {
+            a.queue[i].sample_time = a.compute_hit_sample_time(h.bar_index, h.beat_pos, h.timing_offset_samples)
+        }
     }
     sort_scheduled_hits(mut a.queue)
 }
 
-/// Generates (or hot-swaps a bar-boundary `PatternRefinement`), humanizes, and enqueues
-/// one complete bar (`bar_idx`), filtering to hits with `beat_pos >= min_beat_pos`.
 priv fn LiveArranger.schedule_bar(
     mut a: LiveArranger,
     bar_idx: u64,
+    time_sig: bloodykit.music.TimeSignature,
+    after_fill: bool,
     snap: bloodykit.dsp.DspSnapshot,
     min_beat_pos: f32,
     floor_sample: u64,
-) {
-    // 1. Resolve bar-boundary style classification (anti-flicker hysteresis).
-    let style = a.classifier.update(snap, a.style_override, true)
-
-    // 2. Promote any staged Phase 5 refinement cleanly on this bar boundary.
-    if a.staged_refinement.take() is .Some(fresh) {
-        if fresh.validate(a.time_sig) {
-            let life = if fresh.valid_bars > 0 { fresh.valid_bars } else { 1u32 }
-            a.refinement_bars_left = life
-            a.active_refinement = .Some(move fresh)
+) -> BarPreview {
+    let is_lift = a.pending_section_lift && min_beat_pos < 0.01 && !after_fill
+    let is_fill = min_beat_pos < 0.01 && (is_periodic_fill_bar(bar_idx) || is_lift)
+    let refined: Option<BarPattern> = .None
+    let spend_refinement = false
+    if a.active_refinement is .Some(refinement) && refinement.validate(time_sig) {
+        let selected = if is_fill { refinement.fill } else { refinement.groove }
+        if selected is .Some(pattern) {
+            refined = .Some(pattern.clone_pattern())
         }
+        spend_refinement = refinement.groove.is_some() || refined.is_some()
     }
-
-    let is_lift = a.pending_section_lift
-    a.pending_section_lift = false
-
-    let is_fill = min_beat_pos < 0.01
-        && (is_periodic_fill_bar(bar_idx) || (is_lift && !a.prev_scheduled_was_fill))
-    let after_fill = a.prev_scheduled_was_fill
-
-    // 3. Choose validated bar-boundary refinement if active, else generate DSP pattern.
-    let bar_used_refinement = false
-    let pattern: BarPattern = if a.refinement_bars_left > 0 {
-        let picked: Option<BarPattern> = if a.active_refinement is .Some(ref_pat) {
-            if is_fill {
-                if ref_pat.fill is .Some(fp) && fp.time_sig == a.time_sig {
-                    .Some(fp.clone_pattern())
-                } else {
-                    .None
-                }
-            } else {
-                if ref_pat.groove is .Some(gp) && gp.time_sig == a.time_sig {
-                    .Some(gp.clone_pattern())
-                } else {
-                    .None
-                }
-            }
-        } else {
-            .None
-        }
-
-        a.refinement_bars_left -= 1
-        if a.refinement_bars_left == 0 {
-            a.active_refinement = .None
-        }
-
-        match move picked {
-            .Some(p) => {
-                bar_used_refinement = true
-                p
-            }
-            .None => {
-                generate_bar_pattern(BarGenSpec {
-                    style,
-                    time_sig: a.time_sig,
-                    feel: snap.feel,
-                    swing_ratio: snap.swing_ratio,
-                    intensity: a.intensity_tracker.current,
-                    bar_index: bar_idx,
-                    is_fill,
-                    is_section_lift: is_lift,
-                    after_fill,
-                })
-            }
-        }
-    } else {
-        generate_bar_pattern(BarGenSpec {
-            style,
-            time_sig: a.time_sig,
+    let using_refinement = refined.is_some()
+    let pattern = match move refined {
+        .Some(p) => p
+        .None => generate_bar_pattern(BarGenSpec {
+            style: a.classifier.active,
+            time_sig,
             feel: snap.feel,
             swing_ratio: snap.swing_ratio,
             intensity: a.intensity_tracker.current,
@@ -398,18 +361,21 @@ priv fn LiveArranger.schedule_bar(
             after_fill,
         })
     }
-
-    let pat_is_fill = pattern.is_fill
-    a.prev_scheduled_was_fill = pat_is_fill
-    if bar_idx == a.current_bar_index {
-        a.current_bar_is_fill = pat_is_fill
-        a.using_refinement = bar_used_refinement
-    } else {
-        a.lookahead_bar_is_fill = pat_is_fill
-        a.lookahead_bar_using_refinement = bar_used_refinement
+    // Preserve the structural post-fill accent with a refined groove, too.
+    if using_refinement && after_fill {
+        let crash = downbeat_crash_piece(a.classifier.active, a.intensity_tracker.current, bar_idx)
+        let has_crash = false
+        for hit in pattern.hits {
+            if hit.beat_pos == 0.0 && hit.piece == crash {
+                has_crash = true
+            }
+        }
+        if !has_crash {
+            pattern.hits.push(PatternHit { beat_pos: 0.0, piece: crash, velocity: 0.86, accent: true })
+            pattern.sort_hits()
+        }
     }
 
-    // 4. Humanize and enqueue every eligible hit into the sorted lookahead queue.
     for hi in 0u64..pattern.hits.len() {
         if a.queue.len() >= MAX_LOOKAHEAD_QUEUE {
             break
@@ -420,208 +386,292 @@ priv fn LiveArranger.schedule_bar(
         }
         let hum = a.humanizer.apply(bar_idx, hi, ph, bloodykit.dsp.DSP_SAMPLE_RATE_F64)
         let raw_t = a.compute_hit_sample_time(bar_idx, ph.beat_pos, hum.timing_offset_samples)
-        let sample_time = if raw_t < floor_sample { floor_sample } else { raw_t }
         a.queue.push(ScheduledHit {
             bar_index: bar_idx,
             beat_pos: ph.beat_pos,
             timing_offset_samples: hum.timing_offset_samples,
-            sample_time,
+            sample_time: std.num.max(raw_t, floor_sample),
             piece: ph.piece,
             velocity: hum.velocity,
-            is_fill: pat_is_fill,
+            is_fill,
         })
     }
     sort_scheduled_hits(mut a.queue)
+    BarPreview { time_sig, is_fill, using_refinement, spend_refinement, section_lift: is_lift }
 }
 
-/// Dispatches all queued hits falling inside `[sample_clock, sample_clock + window_samples)`
-/// into `arranger_events` with exact sub-block `sample_offset` in `[0, window_samples)`.
-/// Returns the number of events emitted.
+priv fn LiveArranger.promote_refinement(mut a: LiveArranger) {
+    if a.staged_refinement.take() is .Some(fresh) {
+        a.refinement_bars_left = fresh.valid_bars
+        a.active_refinement = .Some(move fresh)
+    }
+}
+
+priv fn LiveArranger.begin_bar(mut a: LiveArranger, bar: BarPreview) {
+    a.current_bar_is_fill = bar.is_fill
+    a.using_refinement = bar.using_refinement
+    if bar.section_lift {
+        a.pending_section_lift = false
+    }
+    if bar.spend_refinement {
+        a.refinement_bars_left -= 1
+        if a.refinement_bars_left == 0 {
+            a.active_refinement = .None
+        }
+    }
+}
+
+priv fn LiveArranger.update_bar_end(mut a: LiveArranger) {
+    a.current_bar_end_f = a.anchor_bar_start_f + a.beat_period_samples * a.current_bar_beats
+}
+
+/// Convert monotonic capture timestamps to the sampler clock using a stable offset for
+/// each transport run. Worker wakeups and playback refill bursts never change the offset.
+@derive(Copy)
+pub struct RenderClockBridge {
+    priv render_minus_capture: i64 = 0
+}
+
+pub fn RenderClockBridge.align(capture_sample: u64, render_sample: u64) -> RenderClockBridge {
+    RenderClockBridge { render_minus_capture: render_sample.to_i64() - capture_sample.to_i64() }
+}
+
+pub fn RenderClockBridge.target(bridge: RenderClockBridge, capture_sample: u64) -> u64 {
+    std.num.max(0i64, capture_sample.to_i64() + bridge.render_minus_capture).to_u64()
+}
+
+/// Sends a bounded window of absolute render timestamps. Stale capture backlog expires
+/// independently of render progress, including when playback has also stalled.
 pub fn LiveArranger.dispatch_due_hits(
     mut a: LiveArranger,
-    sample_clock: u64,
+    capture_sample: u64,
+    render_sample: u64,
+    bridge: RenderClockBridge,
     arranger_events: bloodykit.audio_io.HitEventRing,
-    window_samples: u64 = DISPATCH_WINDOW_SAMPLES,
+    window_samples: u64,
 ) -> u64 {
-    if a.machine.state != .PlayingAlong || a.queue.is_empty() {
+    if a.machine.state != .PlayingAlong {
         return 0
     }
-    let horizon = sample_clock + window_samples
+    let horizon = render_sample + window_samples
     let emitted: u64 = 0
     let consumed: u64 = 0
+    let tolerance = bloodykit.audio_io.MAX_OVERDUE_TOLERANCE_SAMPLES
 
     for i in 0u64..a.queue.len() {
         let h = a.queue[i]
-        if h.sample_time >= horizon {
+        let target = bridge.target(h.sample_time)
+        if h.sample_time + tolerance < capture_sample || target + tolerance < render_sample {
+            consumed += 1
+            continue
+        }
+        if target >= horizon {
             break
         }
-        let raw_off = if h.sample_time > sample_clock {
-            h.sample_time - sample_clock
-        } else {
-            0u64
-        }
-        let max_off = if window_samples > 0 { window_samples - 1 } else { 0u64 }
-        let sample_offset = if raw_off > max_off { max_off } else { raw_off }
-        let ev = bloodykit.audio_io.DrumHitEvent {
+        if !arranger_events.try_push(bloodykit.audio_io.DrumHitEvent {
             piece: h.piece,
             velocity: h.velocity,
-            sample_offset,
-        }
-        if !arranger_events.try_push(ev) {
+            sample_offset: target,
+            generation: arranger_events.generation(),
+        }) {
             break
         }
         consumed += 1
         emitted += 1
         a.dispatched_hits += 1
-        if h.bar_index >= a.current_bar_index {
-            a.current_bar_index = h.bar_index
-            a.current_bar_is_fill = h.is_fill
+        if h.bar_index == a.anchor_bar_index + 1 && a.preview is .Some(preview) {
+            let preview = preview
+            preview.committed = true
+            a.preview = .Some(preview)
         }
     }
 
-    if consumed > 0 {
-        a.queue.drop_front(consumed)
-    }
-
+    a.queue.drop_front(consumed)
     emitted
 }
 
-/// Processes one live `DspSnapshot`, advances the Play Along state machine, updates
-/// style/intensity tracking, adapts the 1-bar lookahead queue to tempo drift, schedules
-/// upcoming bars, and dispatches sample-accurate due hits into `arranger_events`.
-///
-/// Returns the number of `DrumHitEvent`s pushed to `arranger_events`.
+/// At a bar boundary, bridge an integer downbeat rotation with a partial bar of
+/// whole beats. The already-playing bar finishes on time and beat spacing stays
+/// continuous until the new DSP downbeat. Slew fractional error at a bounded rate.
+priv fn LiveArranger.slew_phase(
+    mut a: LiveArranger,
+    snap: bloodykit.dsp.DspSnapshot,
+    dt_samples: u64,
+    crossed_boundary: bool,
+) {
+    if !snap.locked || snap.time_sig != a.current_time_sig {
+        return
+    }
+    let bpb = a.current_time_sig.beats_per_bar().to_f64()
+    let dsp_pos = snap.beat_index.to_f64() + snap.beat_phase.to_f64()
+    let arr_pos = (snap.sample_clock.to_f64() - a.anchor_bar_start_f) / a.beat_period_samples
+    let raw_err = dsp_pos - arr_pos - a.phase_origin_beats
+    let err = raw_err - std.f64.round(raw_err / bpb) * bpb
+    if err.abs() > 0.5 {
+        if crossed_boundary {
+            let shift = std.f64.round(err)
+            let beats_until_downbeat = if shift > 0.0 { bpb - shift } else { -shift }
+            a.phase_origin_beats = bpb - beats_until_downbeat
+            a.current_bar_beats = beats_until_downbeat
+            a.update_bar_end()
+            let index = a.anchor_bar_index
+            let end_beat = beats_until_downbeat.to_f32()
+            a.queue.retain({ hit => hit.bar_index != index || hit.beat_pos < end_beat })
+        }
+        return
+    }
+    let limit = MAX_PHASE_SLEW * dt_samples.to_f64()
+    let nudge = audio.clamp_f64(-err * a.beat_period_samples * 0.20, -limit, limit)
+    a.anchor_bar_start_f += nudge
+    a.update_bar_end()
+}
+
+/// Advances capture-time transport and maintains the current bar and a single preview.
+pub fn LiveArranger.advance(mut a: LiveArranger, snap: bloodykit.dsp.DspSnapshot) {
+    if a.last_sample_clock is .Some(last) && snap.sample_clock < last {
+        let enabled = a.machine.enabled
+        let meter = a.time_sig
+        let style = a.style_override
+        a.reset(enabled, meter, style)
+        a.last_sample_clock = .Some(snap.sample_clock)
+        return
+    }
+    let dt = snap.sample_clock - (a.last_sample_clock ?? snap.sample_clock)
+    let new_observation = a.last_sample_clock.is_none() || dt > 0
+    a.last_sample_clock = .Some(snap.sample_clock)
+    let now = snap.sample_clock.to_f64()
+    if new_observation {
+        a.last_feel = snap.feel
+        a.last_swing_ratio = snap.swing_ratio
+        a.last_energy = snap.energy
+        a.last_brightness = snap.brightness
+        let _ = a.classifier.update(snap, a.style_override, false)
+        let (_, did_lift) = a.intensity_tracker.update(snap.energy, snap.brightness)
+        if did_lift {
+            a.pending_section_lift = true
+            a.drop_future_lookahead_bars()
+        }
+    }
+
+    let tr = if new_observation { a.machine.step(snap) } else { StateTransition.Unchanged }
+    match tr {
+        .ReturnedToIdle | .EnteredAutoStop | .EnteredListening => {
+            a.queue.clear()
+            a.preview = .None
+            a.active_bpm = 0.0
+            a.current_bar_is_fill = false
+            a.using_refinement = false
+            return
+        }
+        .EnteredPlayingAlong => {
+            a.active_bpm = snap.bpm ?? 120.0f32
+            a.beat_period_samples = bpm_to_beat_samples(a.active_bpm)
+            a.current_time_sig = a.time_sig
+            let bpb = a.current_time_sig.beats_per_bar()
+            a.current_bar_beats = bpb.to_f64()
+            let pos = (snap.beat_index % bpb).to_f64() + snap.beat_phase.to_f64()
+            a.phase_origin_beats = 0.0
+            a.anchor_bar_index = snap.bar_index.to_u64()
+            a.anchor_bar_start_f = now - pos * a.beat_period_samples
+            a.update_bar_end()
+            a.current_bar_index = a.anchor_bar_index
+            a.queue.clear()
+            let entry = if pos <= 0.08 { 0.0f32 } else { std.f64.ceil(pos).to_f32() }
+            if entry < bpb.to_f32() {
+                let index = a.anchor_bar_index
+                let meter = a.current_time_sig
+                let bar = a.schedule_bar(index, meter, false, snap, entry, snap.sample_clock)
+                a.begin_bar(bar)
+            }
+        }
+        .Unchanged => ()
+    }
+
+    if a.machine.state != .PlayingAlong {
+        return
+    }
+
+    let crossed_boundary = now >= a.current_bar_end_f
+    if crossed_boundary {
+        let override_style = a.style_override
+        let _ = a.classifier.commit_bar_boundary(override_style)
+        let preview = a.preview.take()
+        a.anchor_bar_index += 1
+        a.anchor_bar_start_f = a.current_bar_end_f
+        let meter = if preview is .Some(bar) { bar.time_sig } else { a.time_sig }
+        a.phase_origin_beats = 0.0
+        a.current_time_sig = meter
+        a.current_bar_beats = meter.beats_per_bar().to_f64()
+        a.update_bar_end()
+
+        let skipped_preview = now >= a.current_bar_end_f
+        if skipped_preview {
+            // A capture jump skipped the preview. Discard skipped bars, and advance in
+            // O(1) using the pending meter after the preview's own boundary.
+            a.anchor_bar_index += 1
+            a.anchor_bar_start_f = a.current_bar_end_f
+            a.current_time_sig = a.time_sig
+            a.phase_origin_beats = 0.0
+            a.current_bar_beats = a.current_time_sig.beats_per_bar().to_f64()
+            let len = a.current_bar_beats * a.beat_period_samples
+            let skipped = std.f64.floor((now - a.anchor_bar_start_f) / len)
+            a.anchor_bar_index += skipped.to_u64()
+            a.anchor_bar_start_f += skipped * len
+            a.update_bar_end()
+            a.queue.clear()
+        }
+        a.current_bar_index = a.anchor_bar_index
+        if preview is .Some(bar) && !skipped_preview {
+            a.begin_bar(bar)
+        } else {
+            a.promote_refinement()
+            let index = a.anchor_bar_index
+            let meter = a.current_time_sig
+            let bar = a.schedule_bar(index, meter, false, snap, 0.0, 0)
+            a.begin_bar(bar)
+        }
+    }
+
+    if dt > 0 && tr == .Unchanged {
+        let old_start = a.anchor_bar_start_f
+        let old_period = a.beat_period_samples
+        if snap.bpm is .Some(raw) && raw.is_finite() && raw >= 40.0 && raw <= 240.0 {
+            let diff = (raw - a.active_bpm).abs()
+            if diff > 0.05 {
+                a.active_bpm = if diff >= BPM_SNAP_DELTA { raw } else { a.active_bpm + BPM_FOLLOW_ALPHA * (raw - a.active_bpm) }
+                let cur_beats = (now - a.anchor_bar_start_f) / old_period
+                a.beat_period_samples = bpm_to_beat_samples(a.active_bpm)
+                a.anchor_bar_start_f = now - cur_beats * a.beat_period_samples
+                a.update_bar_end()
+            }
+        }
+        a.slew_phase(snap, dt, crossed_boundary)
+        if a.anchor_bar_start_f != old_start || a.beat_period_samples != old_period {
+            a.reproject_queue(snap.sample_clock)
+        }
+    }
+
+    if a.preview.is_none() {
+        a.promote_refinement()
+        let next_index = a.anchor_bar_index + 1
+        let meter = a.time_sig
+        let after_fill = a.current_bar_is_fill
+        let bar = a.schedule_bar(next_index, meter, after_fill, snap, 0.0, 0)
+        a.preview = .Some(bar)
+    }
+}
+
+/// Advances and dispatches when capture and render already share a timeline.
 pub fn LiveArranger.step(
     mut a: LiveArranger,
     snap: bloodykit.dsp.DspSnapshot,
     arranger_events: bloodykit.audio_io.HitEventRing,
     window_samples: u64 = DISPATCH_WINDOW_SAMPLES,
 ) -> u64 {
-    a.last_feel = snap.feel
-    a.last_swing_ratio = snap.swing_ratio
-    a.last_energy = snap.energy
-    a.last_brightness = snap.brightness
-
-    // Keep DSP time signature synced if caller updated DSP directly.
-    if snap.time_sig != a.time_sig {
-        a.set_time_signature(snap.time_sig)
+    let was_playing = a.machine.state == .PlayingAlong
+    a.advance(snap)
+    if was_playing && a.machine.state != .PlayingAlong {
+        arranger_events.invalidate()
     }
-
-    // Integrate continuous feature scores (mid-bar; switches commit cleanly on bar boundaries).
-    let _ = a.classifier.update(snap, a.style_override, false)
-    let (_, did_lift) = a.intensity_tracker.update(snap.energy, snap.brightness)
-    if did_lift {
-        a.pending_section_lift = true
-    }
-
-    let tr = a.machine.step(snap)
-    match tr {
-        .ReturnedToIdle | .EnteredAutoStop => {
-            // Stop scheduling future hits cleanly WITHOUT hard-cutting sounding audio voices.
-            a.queue.clear()
-            a.active_bpm = 0.0
-            a.current_bar_is_fill = false
-            a.using_refinement = false
-            return 0
-        }
-        .EnteredListening => {
-            a.queue.clear()
-            a.current_bar_is_fill = false
-            return 0
-        }
-        .EnteredPlayingAlong => {
-            let init_bpm = snap.bpm ?? 120.0f32
-            a.active_bpm = audio.clamp_f32(if init_bpm.is_finite() { init_bpm } else { 120.0 }, 40.0, 240.0)
-            a.beat_period_samples = bpm_to_beat_samples(a.active_bpm)
-            let bpb = a.time_sig.beats_per_bar()
-            let cur_pos_beats = (snap.beat_index % bpb).to_f64() + snap.beat_phase.to_f64()
-            a.anchor_bar_index = snap.bar_index.to_u64()
-            a.anchor_bar_start_f = snap.sample_clock.to_f64() - cur_pos_beats * a.beat_period_samples
-            a.current_bar_index = a.anchor_bar_index
-            a.next_schedule_bar = a.anchor_bar_index
-            a.prev_scheduled_was_fill = false
-            a.queue.clear()
-
-            // Drop in cleanly on beat 0 if right on downbeat, otherwise on the next clean beat.
-            let entry_beat: f32 = if cur_pos_beats <= 0.25 {
-                0.0
-            } else {
-                std.f64.ceil(cur_pos_beats).to_f32()
-            }
-            if entry_beat < bpb.to_f32() {
-                a.schedule_bar(a.anchor_bar_index, snap, entry_beat, snap.sample_clock)
-            }
-            a.next_schedule_bar = a.anchor_bar_index + 1
-            // Immediately schedule bar + 1 to establish 1-bar lookahead.
-            a.schedule_bar(a.next_schedule_bar, snap, 0.0, snap.sample_clock)
-            a.next_schedule_bar += 1
-            return a.dispatch_due_hits(snap.sample_clock, arranger_events, window_samples)
-        }
-        .Unchanged => ()
-    }
-
-    if a.machine.state != .PlayingAlong {
-        return 0
-    }
-
-    let bpb = a.time_sig.beats_per_bar()
-    let bar_len = a.beat_period_samples * bpb.to_f64()
-
-    // Advance current_bar_index & anchor_bar_start_f whenever sample_clock crosses a bar boundary.
-    if bar_len > 1.0 && snap.sample_clock.to_f64() >= (a.anchor_bar_start_f + bar_len) {
-        let bars_elapsed = std.f64.floor((snap.sample_clock.to_f64() - a.anchor_bar_start_f) / bar_len).to_u64()
-        if bars_elapsed > 0 {
-            a.anchor_bar_start_f += bars_elapsed.to_f64() * bar_len
-            a.anchor_bar_index += bars_elapsed
-            a.current_bar_index = a.anchor_bar_index
-            a.current_bar_is_fill = a.lookahead_bar_is_fill
-            a.using_refinement = a.lookahead_bar_using_refinement
-            if a.next_schedule_bar < a.current_bar_index {
-                a.next_schedule_bar = a.current_bar_index
-            }
-        }
-    }
-
-    // Smoothly adapt to live tempo drift and gentle PLL phase corrections.
-    let timing_changed = false
-    if snap.bpm is .Some(raw_bpm) && raw_bpm.is_finite() && raw_bpm >= 40.0 && raw_bpm <= 240.0 {
-        let diff = (raw_bpm - a.active_bpm).abs()
-        if diff > 0.05 {
-            if diff >= BPM_SNAP_DELTA {
-                a.active_bpm = raw_bpm
-            } else {
-                a.active_bpm = audio.clamp_f32(a.active_bpm + BPM_FOLLOW_ALPHA * (raw_bpm - a.active_bpm), 40.0, 240.0)
-            }
-            a.beat_period_samples = bpm_to_beat_samples(a.active_bpm)
-            timing_changed = true
-        }
-    }
-
-    if snap.locked {
-        let dsp_pos_beats = (snap.beat_index % bpb).to_f64() + snap.beat_phase.to_f64()
-        let arr_pos_beats = (snap.sample_clock.to_f64() - a.anchor_bar_start_f) / a.beat_period_samples
-        let bpb_f = bpb.to_f64()
-        let raw_err = dsp_pos_beats - arr_pos_beats
-        let wrapped_err = raw_err - std.f64.round(raw_err / bpb_f) * bpb_f
-        let err_samples = wrapped_err * a.beat_period_samples
-        // Pull anchor_bar_start_f smoothly so our beat grid tracks DSP PLL phase without abrupt jumps.
-        let nudge = audio.clamp_f64(-err_samples * 0.20, -MAX_PHASE_NUDGE_SAMPLES, MAX_PHASE_NUDGE_SAMPLES)
-        if nudge.abs() >= 2.0 {
-            a.anchor_bar_start_f += nudge
-            timing_changed = true
-        }
-    }
-
-    if timing_changed && !a.queue.is_empty() {
-        a.reproject_queue(snap.sample_clock)
-    }
-
-    // Maintain 1-bar lookahead: always keep current bar and next bar scheduled.
-    let target_bar = a.current_bar_index + 1
-    while a.next_schedule_bar <= target_bar {
-        a.schedule_bar(a.next_schedule_bar, snap, 0.0, snap.sample_clock)
-        a.next_schedule_bar += 1
-    }
-
-    a.dispatch_due_hits(snap.sample_clock, arranger_events, window_samples)
+    a.dispatch_due_hits(snap.sample_clock, snap.sample_clock, RenderClockBridge {}, arranger_events, window_samples)
 }

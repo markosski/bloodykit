@@ -142,11 +142,13 @@ test "headless pkg/ui renders all 18 pads and selectors, and pad clicks trigger 
     // Render queued pad clicks through the real Sampler + TelemetryRing pipeline, then process PollStatus
     let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
     let arranger_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
     let mix_buf: Vec<f32> = Vec.filled(256, 0.0f32)
     let rendered_hits = bloodykit.audio_io.render_block_with_rings(
         mut sampler,
         event_ring,
         arranger_ring,
+        mut pending,
         telemetry_ring,
         mut mix_buf,
         128,
@@ -389,8 +391,9 @@ test "headless 2.5D canvas pointer clicks hit-test drum pieces and enqueue HitEv
     // Render all 10 canvas hits through Sampler -> TelemetryRing -> UiState.record_telemetry -> animations
     let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
     let arranger_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
     let mix_buf: Vec<f32> = Vec.filled(256, 0.0f32)
-    assert bloodykit.audio_io.render_block_with_rings(mut sampler, event_ring, arranger_ring, telemetry_ring, mut mix_buf, 128) == 10
+    assert bloodykit.audio_io.render_block_with_rings(mut sampler, event_ring, arranger_ring, mut pending, telemetry_ring, mut mix_buf, 128) == 10
     while telemetry_ring.try_pop() is .Some(tel) {
         state.record_telemetry(tel)
     }
@@ -823,6 +826,10 @@ test "Phase 4 headless UI wires TogglePlayAlong, SetStyleOverride, ArrangerSnaps
         assert start_act == .StartPlayAlong
         assert state.play_along == .Listening
         assert state.arranger.state == .Listening
+        let control = bloodykit.arranger.ArrangerControl.new(.FourFour)
+        state.play_along_generation = control.set_enabled(true)
+        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {})
+        assert state.play_along == .Listening
 
         // 2. SetStyleOverride returns .SetStyleOverride and updates manual HUD style readout immediately
         let ov_act = update_state(mut state, .SetStyleOverride { style: .Funk }, mut cmds)
@@ -834,6 +841,7 @@ test "Phase 4 headless UI wires TogglePlayAlong, SetStyleOverride, ArrangerSnaps
         assert auto_act == .SetStyleOverride { style: .Auto }
         assert !state.arranger.style_overridden
 
+        let start_generation = state.play_along_generation
         // 3. ArrangerSnapshot updates PlayAlongState, detected style, dynamic lift, and FILL badge
         state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
             state: .PlayingAlong,
@@ -846,6 +854,7 @@ test "Phase 4 headless UI wires TogglePlayAlong, SetStyleOverride, ArrangerSnaps
             scheduled_hits: 18,
             dispatched_hits: 64,
             active_bpm: 142.0,
+            control_generation: start_generation,
         })
         assert state.play_along == .PlayingAlong
         assert format_arranger_style_badge(state.arranger, state.style_override) == "Groove: Jazz (Auto)"
@@ -882,6 +891,7 @@ test "Phase 4 headless UI wires TogglePlayAlong, SetStyleOverride, ArrangerSnaps
         // AutoStop snapshot updates PlayAlong badge cleanly
         state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
             state: .AutoStop,
+            control_generation: start_generation,
             active_style: .Jazz,
             intensity: .Low,
             is_fill: false,
@@ -892,6 +902,12 @@ test "Phase 4 headless UI wires TogglePlayAlong, SetStyleOverride, ArrangerSnaps
         // Manual stop from AutoStop returns .ResetDsp and clears to Idle
         let stop_act = update_state(mut state, .TogglePlayAlong, mut cmds)
         assert stop_act == .ResetDsp
+        let stale_generation = state.play_along_generation
+        state.play_along_generation = control.set_enabled(false)
+        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
+            state: .PlayingAlong,
+            control_generation: stale_generation,
+        })
         assert state.play_along == .Idle
     }
 }

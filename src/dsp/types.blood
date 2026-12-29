@@ -59,6 +59,7 @@ pub struct DspSnapshot {
     pub last_onset_sample: u64 = 0
     pub capture_drops: u64 = 0
     pub sample_clock: u64 = 0
+    pub reset_epoch: u64 = 0
 }
 
 pub fn DspSnapshot.idle(time_sig: bloodykit.music.TimeSignature) -> DspSnapshot {

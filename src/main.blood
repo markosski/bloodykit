@@ -26,7 +26,6 @@ priv fn apply_stream_config(
     config: bloodykit.audio_io.StreamConfig,
     target_buffer_frames: Atomic<u64>,
     dsp_control: bloodykit.dsp.DspControl,
-    arranger_control: bloodykit.arranger.ArrangerControl,
 ) needs { bloodykit.audio_io.AudioBackend } {
     let prev_cfg = s.active_config
     s.meter.reset()
@@ -39,7 +38,6 @@ priv fn apply_stream_config(
             .Release,
         )
         dsp_control.request_reset()
-        arranger_control.request_reset()
         s.last_error = ""
     } catch {
         e => {
@@ -56,7 +54,6 @@ priv fn apply_stream_config(
             }
             s.status = bloodykit.audio_io.AudioBackend.status()
             dsp_control.request_reset()
-            arranger_control.request_reset()
             if rollback_err.is_empty() {
                 target_buffer_frames.store(
                     bloodykit.audio_io.target_playback_buffer_frames(s.status),
@@ -89,6 +86,7 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
     let telemetry = bloodykit.audio_io.TelemetryRing.new(256)
     let capture = bloodykit.audio_io.SpscF32Ring.new(16384)
     let target_buffer_frames = Atomic.new(bloodykit.audio_io.MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+    let render_sample_clock = Atomic.new(0u64)
     let capture_drops = Atomic.new(0u64)
     let stop_flag = Atomic.new(false)
 
@@ -156,6 +154,7 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                     kit_swap,
                     kit_retire,
                     target_buffer_frames,
+                    render_sample_clock,
                     capture_drops,
                     stop_flag,
                 )
@@ -175,10 +174,13 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
         let arranger_task = fork {
             bloodykit.arranger.run_arranger_worker(
                 dsp_mailbox,
+                dsp_control,
                 arranger_events,
                 arranger_control,
                 arranger_mailbox,
                 arranger_refinements,
+                render_sample_clock,
+                target_buffer_frames,
                 stop_flag,
             )
         }
@@ -214,10 +216,10 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         let _ = ui_events.try_push(ev)
                     }
                     .Reconfigure { config } => {
-                        apply_stream_config(mut s, config, target_buffer_frames, dsp_control, arranger_control)
+                        apply_stream_config(mut s, config, target_buffer_frames, dsp_control)
                     }
                     .StartPlayAlong => {
-                        arranger_control.set_enabled(true)
+                        s.play_along_generation = arranger_control.set_enabled(true)
                     }
                     .SetTimeSignature { meter } => {
                         dsp_control.set_time_signature(meter)
@@ -227,8 +229,7 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         arranger_control.set_style_override(style)
                     }
                     .ResetDsp => {
-                        arranger_control.set_enabled(false)
-                        arranger_control.request_reset()
+                        s.play_along_generation = arranger_control.set_enabled(false)
                         dsp_control.request_reset()
                     }
                     .RefreshDevices => {
@@ -236,7 +237,7 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         let changed = s.sync_devices(fresh)
                         if changed {
                             let next_cfg = s.current_config()
-                            apply_stream_config(mut s, next_cfg, target_buffer_frames, dsp_control, arranger_control)
+                            apply_stream_config(mut s, next_cfg, target_buffer_frames, dsp_control)
                         }
                     }
                     .BrowseKitFolder => {

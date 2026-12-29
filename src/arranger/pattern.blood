@@ -10,6 +10,9 @@ pub const MAX_HIT_VELOCITY: f32 = 1.0
 /// Capacity of the non-blocking Phase 5 LLM -> Arranger refinement channel.
 pub const REFINEMENT_CHANNEL_CAPACITY: u64 = 4
 
+/// Maximum number of bars a single `PatternRefinement` may stay active before reverting to DSP.
+pub const MAX_REFINEMENT_BARS: u32 = 64
+
 /// Musical dynamic intensity tier driven by smoothed DSP energy & brightness contours.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum SectionIntensity {
@@ -240,8 +243,12 @@ pub struct PatternRefinement {
     pub source_tag: str = "llm"
 }
 
-/// Returns `true` if `r` contains at least one valid `BarPattern` matching `expected_ts`.
+/// Returns `true` if `r` has `valid_bars` in `[1, MAX_REFINEMENT_BARS]` and contains at least
+/// one valid `BarPattern` matching `expected_ts`.
 pub fn PatternRefinement.validate(r: PatternRefinement, expected_ts: bloodykit.music.TimeSignature) -> bool {
+    if r.valid_bars < 1 || r.valid_bars > MAX_REFINEMENT_BARS {
+        return false
+    }
     let has_any = false
     if r.groove is .Some(g) {
         if g.time_sig != expected_ts || !g.validate() {

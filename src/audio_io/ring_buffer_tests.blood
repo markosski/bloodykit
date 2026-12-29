@@ -160,6 +160,7 @@ test "render_block_with_rings drains events, mixes audio, and publishes telemetr
     let sampler = bloodykit.kit.Sampler.new(move kit)
     let ev_ring = HitEventRing.new(16)
     let arranger_ring = HitEventRing.new(16)
+    let pending = ArrangerRenderQueue {}
     let tel_ring = TelemetryRing.new(16)
 
     assert ev_ring.try_push(DrumHitEvent {
@@ -174,7 +175,7 @@ test "render_block_with_rings drains events, mixes audio, and publishes telemetr
     })
 
     let mix: Vec<f32> = Vec.filled(256, 0.0f32)
-    let count = render_block_with_rings(mut sampler, ev_ring, arranger_ring, tel_ring, mut mix, 128)
+    let count = render_block_with_rings(mut sampler, ev_ring, arranger_ring, mut pending, tel_ring, mut mix, 128)
     assert count == 2
     assert ev_ring.is_empty()
     assert arranger_ring.is_empty()
@@ -276,6 +277,7 @@ test "run_audio_render_loop processes events and shuts down cleanly under AudioB
         let telemetry = TelemetryRing.new(32)
         let capture = SpscF32Ring.new(256)
         let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+        let render_clock = Atomic.new(0u64)
         let drops = Atomic.new(0u64)
         let stop_flag = Atomic.new(false)
 
@@ -298,7 +300,7 @@ test "run_audio_render_loop processes events and shuts down cleanly under AudioB
         scope {
             let worker = fork {
                 if handoff.try_recv() is .Ok(ws) {
-                    run_audio_render_loop(move ws, events, arranger_events, telemetry, capture, kit_swap, kit_retire, target_buf, drops, stop_flag)
+                    run_audio_render_loop(move ws, events, arranger_events, telemetry, capture, kit_swap, kit_retire, target_buf, render_clock, drops, stop_flag)
                 }
             }
 
@@ -349,6 +351,7 @@ test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_
         let telemetry = TelemetryRing.new(32)
         let capture = SpscF32Ring.new(256)
         let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+        let render_clock = Atomic.new(0u64)
         let drops = Atomic.new(0u64)
         let stop_flag = Atomic.new(false)
 
@@ -366,7 +369,7 @@ test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_
         scope {
             let worker = fork {
                 if handoff.try_recv() is .Ok(ws) {
-                    run_audio_render_loop(move ws, events, arranger_events, telemetry, capture, kit_swap, kit_retire, target_buf, drops, stop_flag)
+                    run_audio_render_loop(move ws, events, arranger_events, telemetry, capture, kit_swap, kit_retire, target_buf, render_clock, drops, stop_flag)
                 }
             }
 

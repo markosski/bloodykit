@@ -232,8 +232,9 @@ pub fn StyleClassifier.reset(mut c: StyleClassifier) {
 /// Integrates a live `DspSnapshot` into the smoothed genre scores and resolves the active style.
 ///
 /// - When `override_style != .Auto`, immediately returns the overridden genre without delay.
-/// - When `override_style == .Auto`, initializes cleanly on the first valid BPM snapshot and
-///   subsequently commits genre switches only when `on_bar_boundary` is `true` and the challenger
+/// - When `override_style == .Auto`, waits for DSP lock (or confidence >= `PLAY_ALONG_LOCK_CONFIDENCE`)
+///   before locking the initial detected genre so noisy acquisition frames do not pin `detected`,
+///   and commits subsequent switches only when `on_bar_boundary` is `true` and the challenger
 ///   leads by at least `STYLE_HYSTERESIS_MARGIN` across sustained frames.
 @budget(max_heap_allocs: 0)
 pub fn StyleClassifier.update(
@@ -242,7 +243,8 @@ pub fn StyleClassifier.update(
     override_style: bloodykit.music.StyleOverride,
     on_bar_boundary: bool,
 ) -> GenreStyle {
-    if snap.bpm is .Some(bpm) && bpm.is_finite() && bpm >= 40.0 {
+    let lock_ready = snap.locked || snap.lock_confidence >= PLAY_ALONG_LOCK_CONFIDENCE
+    if snap.bpm is .Some(bpm) && bpm.is_finite() && bpm >= 40.0 && (c.initialized || lock_ready) {
         let raw = score_genres(bpm, snap.feel, snap.swing_ratio, snap.energy, snap.brightness, snap.time_sig)
         if !c.initialized {
             c.scores = raw
@@ -267,10 +269,6 @@ pub fn StyleClassifier.update(
                     c.candidate = top
                     c.candidate_streak = 1
                 }
-                if on_bar_boundary && c.candidate_streak >= STYLE_MIN_STREAK {
-                    c.detected = top
-                    c.candidate_streak = 0
-                }
             } else {
                 c.candidate = c.detected
                 c.candidate_streak = 0
@@ -278,6 +276,36 @@ pub fn StyleClassifier.update(
         }
     }
 
+    if on_bar_boundary {
+        c.commit_bar_boundary(override_style)
+    } else {
+        c.resolve_override(override_style)
+    }
+}
+
+/// Commits any eligible sustained challenger genre at a bar boundary without re-applying the
+/// feature EMA (avoids double-stepping EMA scores when `update(..., false)` already ran this tick).
+@budget(max_heap_allocs: 0)
+pub fn StyleClassifier.commit_bar_boundary(
+    mut c: StyleClassifier,
+    override_style: bloodykit.music.StyleOverride,
+) -> GenreStyle {
+    if c.initialized && c.candidate != c.detected && c.candidate_streak >= STYLE_MIN_STREAK {
+        let cur_score = c.scores[c.detected.index()]
+        let cand_score = c.scores[c.candidate.index()]
+        if cand_score >= (cur_score + STYLE_HYSTERESIS_MARGIN) {
+            c.detected = c.candidate
+            c.candidate_streak = 0
+        }
+    }
+    c.resolve_override(override_style)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn StyleClassifier.resolve_override(
+    mut c: StyleClassifier,
+    override_style: bloodykit.music.StyleOverride,
+) -> GenreStyle {
     match GenreStyle.from_override(override_style) {
         .Some(forced) => {
             c.active = forced

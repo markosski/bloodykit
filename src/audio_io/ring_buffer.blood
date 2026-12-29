@@ -151,15 +151,19 @@ pub struct HitEventRing {
     priv read_pos: std.sync.CachePadded<Atomic<u64>>
     priv meta_slots: Vec<Atomic<u64>>
     priv offset_slots: Vec<Atomic<u64>>
+    priv generation_slots: Vec<Atomic<u64>>
+    priv generation: Atomic<u64>
 }
 
 pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
     let cap = next_pow2(min_capacity)
     let meta_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let offset_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let generation_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     for _ in 0..cap {
         meta_slots.push(Atomic.new(0u64))
         offset_slots.push(Atomic.new(0u64))
+        generation_slots.push(Atomic.new(0u64))
     }
     HitEventRing {
         capacity: cap,
@@ -168,6 +172,8 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
         read_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
         meta_slots,
         offset_slots,
+        generation_slots,
+        generation: Atomic.new(0u64),
     }
 }
 
@@ -191,6 +197,17 @@ pub fn HitEventRing.is_full(r: HitEventRing) -> bool {
     r.len() >= r.capacity
 }
 
+/// Invalidates queued events from a stopped or reset transport without moving the consumer cursor.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.invalidate(r: HitEventRing) {
+    let _ = r.generation.fetch_add(1, .AcqRel)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.generation(r: HitEventRing) -> u64 {
+    r.generation.load(.Acquire)
+}
+
 @overflow(wrap)
 pub fn HitEventRing.try_push(r: HitEventRing, ev: DrumHitEvent) -> bool {
     let w = r.write_pos.value.load(.Relaxed)
@@ -201,10 +218,29 @@ pub fn HitEventRing.try_push(r: HitEventRing, ev: DrumHitEvent) -> bool {
     let idx = w & r.mask
     r.meta_slots[idx].store(pack_piece_velocity(ev.piece, ev.velocity), .Relaxed)
     r.offset_slots[idx].store(ev.sample_offset, .Relaxed)
+    r.generation_slots[idx].store(ev.generation, .Relaxed)
     r.write_pos.value.store(w + 1, .Release)
     true
 }
 
+/// Non-destructively peeks the next event at the consumer read cursor without popping it.
+/// Safe for the sole SPSC consumer thread; performs ZERO heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.try_peek(r: HitEventRing) -> Option<DrumHitEvent> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let idx = rd & r.mask
+    let meta = r.meta_slots[idx].load(.Relaxed)
+    let sample_offset = r.offset_slots[idx].load(.Relaxed)
+    let generation = r.generation_slots[idx].load(.Relaxed)
+    let (piece, velocity) = unpack_piece_velocity(meta)
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation })
+}
+
+@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
     let rd = r.read_pos.value.load(.Relaxed)
@@ -215,9 +251,10 @@ pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
     let idx = rd & r.mask
     let meta = r.meta_slots[idx].load(.Relaxed)
     let sample_offset = r.offset_slots[idx].load(.Relaxed)
+    let generation = r.generation_slots[idx].load(.Relaxed)
     r.read_pos.value.store(rd + 1, .Release)
     let (piece, velocity) = unpack_piece_velocity(meta)
-    .Some(DrumHitEvent { piece, velocity, sample_offset })
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation })
 }
 
 // ============================================================================

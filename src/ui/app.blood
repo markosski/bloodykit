@@ -78,6 +78,7 @@ pub struct UiState {
     // Phase 3 real-time DSP snapshot published lock-free by the dedicated DSP worker
     pub dsp: bloodykit.dsp.DspSnapshot = bloodykit.dsp.DspSnapshot {}
     // Phase 4 live groove arranger snapshot published lock-free by the dedicated Arranger worker
+    pub play_along_generation: u64 = 0
     pub arranger: bloodykit.arranger.ArrangerSnapshot = bloodykit.arranger.ArrangerSnapshot {}
 }
 
@@ -258,8 +259,10 @@ pub fn UiState.set_play_along_state(mut s: UiState, next: bloodykit.music.PlayAl
 /// worker into `UiState`, syncing the Play Along badge, active genre style, section intensity,
 /// and fill indicator.
 pub fn UiState.apply_arranger_snapshot(mut s: UiState, snap: bloodykit.arranger.ArrangerSnapshot) {
-    s.arranger = snap
-    s.play_along = snap.state
+    if snap.control_generation >= s.play_along_generation {
+        s.arranger = snap
+        s.play_along = snap.state
+    }
 }
 
 /// Applies the latest lock-free `DspSnapshot` from the dedicated DSP worker into `UiState`.

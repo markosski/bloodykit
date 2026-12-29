@@ -62,7 +62,9 @@ pub struct StreamStatus {
 pub struct DrumHitEvent {
     pub piece: bloodykit.kit.DrumPiece
     pub velocity: f32
+    /// UI block-relative offset or arranger absolute render timestamp, according to the ring.
     pub sample_offset: u64 = 0
+    pub generation: u64 = 0
 }
 
 /// Trigger telemetry emitted by audio render thread -> UI consumer.

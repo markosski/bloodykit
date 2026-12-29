@@ -50,6 +50,8 @@ pub struct PlayAlongMachine {
     pub auto_stop_onset_sample: u64 = 0
     priv locked_since_sample: u64 = 0
     priv has_locked_since: bool = false
+    priv last_sample_clock: u64 = 0
+    priv has_sample_clock: bool = false
 }
 
 pub fn PlayAlongMachine.new() -> PlayAlongMachine {
@@ -66,6 +68,8 @@ pub fn PlayAlongMachine.reset(mut m: PlayAlongMachine, enabled: bool) {
     m.auto_stop_onset_sample = 0
     m.locked_since_sample = 0
     m.has_locked_since = false
+    m.last_sample_clock = 0
+    m.has_sample_clock = false
 }
 
 /// Applies UI Play Along enable/disable toggle.
@@ -102,6 +106,26 @@ priv fn has_valid_lock(snap: bloodykit.dsp.DspSnapshot) -> bool {
 /// Advances the Play Along state machine on a new `DspSnapshot`.
 @budget(max_heap_allocs: 0)
 pub fn PlayAlongMachine.step(mut m: PlayAlongMachine, snap: bloodykit.dsp.DspSnapshot) -> StateTransition {
+    // Defensively handle DSP sample_clock regression (e.g., audio device switch / DSP reset)
+    // so activity timestamps and AutoStop onset gates can never wedge behind a reset clock.
+    if m.has_sample_clock && snap.sample_clock < m.last_sample_clock {
+        m.last_sample_clock = snap.sample_clock
+        m.last_activity_sample = 0
+        m.last_seen_onset_sample = snap.last_onset_sample
+        m.auto_stop_onset_sample = 0
+        m.locked_since_sample = 0
+        m.has_locked_since = false
+        if !m.enabled {
+            let was_active = m.state != .Idle
+            m.state = .Idle
+            return if was_active { .ReturnedToIdle } else { .Unchanged }
+        }
+        m.state = .Listening
+        return .EnteredListening
+    }
+    m.last_sample_clock = snap.sample_clock
+    m.has_sample_clock = true
+
     if !m.enabled {
         if m.state != .Idle {
             m.state = .Idle

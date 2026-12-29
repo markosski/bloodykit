@@ -16,6 +16,7 @@ pub struct DspAnalyzer {
     pub capture_drops: u64 = 0
     pub sample_clock: u64 = 0
     pub total_onsets: u64 = 0
+    pub reset_epoch: u64 = 0
 }
 
 pub fn DspAnalyzer.new(time_sig: bloodykit.music.TimeSignature) -> DspAnalyzer {
@@ -147,5 +148,6 @@ pub fn DspAnalyzer.snapshot(a: DspAnalyzer) -> DspSnapshot {
         last_onset_sample: a.last_onset_sample,
         capture_drops: a.capture_drops,
         sample_clock: a.sample_clock,
+        reset_epoch: a.reset_epoch,
     }
 }
