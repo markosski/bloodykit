@@ -267,14 +267,16 @@ pub fn analyze_riff_take(take: RiffTake) -> RiffAnalysis {
 
     for i in 0u64..total_samples {
         let s = take.samples[i]
-        sum_sq += s.to_f64() * s.to_f64()
+        if s.is_finite() {
+            sum_sq += s.to_f64() * s.to_f64()
+        }
         if detector.push_sample(s) is .Some(frame) {
             let pos = if detector.sample_clock >= (HOP_SIZE / 2) {
                 detector.sample_clock - (HOP_SIZE / 2)
             } else {
                 0u64
             }
-            let r = if frame.hop_rms > frame.frame_rms { frame.hop_rms } else { frame.frame_rms }
+            let r = frame.hop_rms
             hop_sample.push(pos)
             hop_flux.push(frame.flux)
             hop_low_flux.push(frame.low_flux)
@@ -424,10 +426,17 @@ pub fn analyze_riff_take(take: RiffTake) -> RiffAnalysis {
     }
 
     // 4. Separate weighted accent grids for Bar 1 and Bar 2.
+    //    Split strictly at `take.bar1_len` (with midpoint fallback for degenerate inputs)
+    //    and clamp each bar independently so Bar 1 tail energy never leaks into Bar 2 slot 0.
     let slots_per_bar = riff_slots_per_bar(take.meter, feel)
-    let total_slots = slots_per_bar * 2
-    let raw_accents: Vec<f32> = Vec.filled(total_slots, 0.0f32)
-    let total_samples_f = total_samples.to_f64()
+    let bar1_end = if take.bar1_len > 0 && take.bar1_len < total_samples {
+        take.bar1_len
+    } else {
+        total_samples / 2
+    }
+    let bar2_len = total_samples - bar1_end
+    let raw_bar1: Vec<f32> = Vec.filled(slots_per_bar, 0.0f32)
+    let raw_bar2: Vec<f32> = Vec.filled(slots_per_bar, 0.0f32)
 
     for i in 0u64..num_hops {
         let e = rms_to_energy(hop_rms[i])
@@ -435,23 +444,29 @@ pub fn analyze_riff_take(take: RiffTake) -> RiffAnalysis {
         if w <= 0.0 {
             continue
         }
-        let u = (hop_sample[i].to_f64() / total_samples_f) * total_slots.to_f64()
-        let idx = std.num.min(u.round().to_u64(), total_slots - 1)
-        raw_accents[idx] += w
+        let sample = hop_sample[i]
+        if sample < bar1_end {
+            let u = (sample.to_f64() / bar1_end.to_f64()) * slots_per_bar.to_f64()
+            let idx = std.num.min(u.round().to_u64(), slots_per_bar - 1)
+            raw_bar1[idx] += w
+        } else {
+            let u = ((sample - bar1_end).to_f64() / bar2_len.to_f64()) * slots_per_bar.to_f64()
+            let idx = std.num.min(u.round().to_u64(), slots_per_bar - 1)
+            raw_bar2[idx] += w
+        }
     }
 
     let max_accent: f32 = 0.0
-    for i in 0u64..total_slots {
-        if raw_accents[i] > max_accent {
-            max_accent = raw_accents[i]
-        }
+    for s in 0u64..slots_per_bar {
+        if raw_bar1[s] > max_accent { max_accent = raw_bar1[s] }
+        if raw_bar2[s] > max_accent { max_accent = raw_bar2[s] }
     }
 
     let bar1_accents: Vec<f32> = Vec.with_capacity(slots_per_bar)
     let bar2_accents: Vec<f32> = Vec.with_capacity(slots_per_bar)
     for s in 0u64..slots_per_bar {
-        let v1 = if max_accent > 0.0 { audio.clamp_f32(raw_accents[s] / max_accent, 0.0, 1.0) } else { 0.0f32 }
-        let v2 = if max_accent > 0.0 { audio.clamp_f32(raw_accents[slots_per_bar + s] / max_accent, 0.0, 1.0) } else { 0.0f32 }
+        let v1 = if max_accent > 0.0 { audio.clamp_f32(raw_bar1[s] / max_accent, 0.0, 1.0) } else { 0.0f32 }
+        let v2 = if max_accent > 0.0 { audio.clamp_f32(raw_bar2[s] / max_accent, 0.0, 1.0) } else { 0.0f32 }
         bar1_accents.push(v1)
         bar2_accents.push(v2)
     }

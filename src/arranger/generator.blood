@@ -856,14 +856,20 @@ pub fn compose_phrase(
     let bar_count = length.bars()
     let style = classify_riff_style(analysis, override_style)
     let base_intensity = riff_base_intensity(analysis.energy, analysis.brightness)
+    let bar_pulses = take.meter.beats_per_bar().to_f64()
     let bar_beats = take.meter.beats_per_bar().to_f32()
     let pulse_period = if take.meter == .SixEight {
         take.beat_period_samples / 3.0
     } else {
         take.beat_period_samples
     }
-    let bar_samples = (take.meter.beats_per_bar().to_f64() * pulse_period).round().to_i64()
-    let energy_scale = 0.78 + 0.30 * audio.clamp_f32(analysis.energy, 0.0, 1.0)
+    let total_samples = (bar_count.to_f64() * bar_pulses * pulse_period).round().to_i64()
+    let safe_energy = audio.clamp_f32(
+        if analysis.energy.is_finite() { analysis.energy } else { 0.5 },
+        0.0,
+        1.0,
+    )
+    let energy_scale = 0.78 + 0.30 * safe_energy
     let sr = if take.sample_rate > 0 { take.sample_rate.to_f64() } else { bloodykit.dsp.DSP_SAMPLE_RATE_F64 }
 
     let phrase_hits: Vec<PhraseHit> = Vec.with_capacity(bar_count * 24)
@@ -902,7 +908,7 @@ pub fn compose_phrase(
             accents,
             bar_beats,
             analysis.palm_mute_density,
-            energy_scale,
+            bar_intensity.velocity_scale(),
             fill_start,
         )
 
@@ -914,18 +920,23 @@ pub fn compose_phrase(
         }
         pat.sort_hits()
 
-        // Pre-bake deterministic humanization per hit so every loop wrap repeats identically.
+        // Pre-bake deterministic humanization per hit so every loop wrap repeats identically,
+        // clamping against phrase-relative bar bounds consistent with `ComposedPhrase.validate`.
+        let bar_start_sample = (b.to_f64() * bar_pulses * pulse_period).round().to_i64()
+        let bar_end_sample = std.num.min(
+            ((b + 1).to_f64() * bar_pulses * pulse_period).round().to_i64(),
+            total_samples,
+        )
         for hit_idx in 0u64..pat.hits.len() {
             let h = pat.hits[hit_idx]
             let hum = humanizer.apply(b, hit_idx, h, sr)
-            let nominal = (h.beat_pos.to_f64() * pulse_period).round().to_i64()
+            let nominal_phrase = ((b.to_f64() * bar_pulses + h.beat_pos.to_f64()) * pulse_period).round().to_i64()
             let off = hum.timing_offset_samples
-            // Keep humanized timestamp strictly inside `[0, bar_samples)` for this bar.
-            if nominal + off < 0 {
-                off = -nominal
+            if nominal_phrase + off < bar_start_sample {
+                off = bar_start_sample - nominal_phrase
             }
-            if bar_samples > 0 && nominal + off >= bar_samples {
-                off = (bar_samples - 1) - nominal
+            if bar_end_sample > bar_start_sample && nominal_phrase + off >= bar_end_sample {
+                off = (bar_end_sample - 1) - nominal_phrase
             }
             let hit_is_fill = is_fill && h.beat_pos >= fill_start - 0.001
             phrase_hits.push(PhraseHit {

@@ -1776,3 +1776,99 @@ test "analyze_riff_take measures RMS energy, spectral brightness, and palm-mute 
     let op_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move open_buf))
     assert pm_an.palm_mute_density > op_an.palm_mute_density + 0.40
 }
+
+test "analyze_riff_take isolates Bar 1 tail from Bar 2 slot 0 and honors take.bar1_len" {
+    // Loud hit right in the final half-slot of Bar 1 (sample 94500 of 96000) while Bar 2 is silent.
+    let buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    add_synth_pluck(mut buf, 94500, 0.85, 165.0, 495.0, 0.008)
+    // Zero out Bar 2 strictly so any energy in bar2_accents[0] could only come from cross-bar rounding.
+    for i in 96000u64..192000 { buf[i] = 0.0 }
+    let an = analyze_riff_take(make_test_take(.FourFour, 120.0, move buf))
+    assert an.bar1_accents[an.slots_per_bar - 1] > 0.5
+    assert an.bar2_accents[0] == 0.0
+
+    // Non-midpoint `bar1_len`: hit at sample 70000 lies inside Bar 2 when `bar1_len == 64000`,
+    // and inside Bar 1 when `bar1_len == 96000`.
+    let asym_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    add_synth_pluck(mut asym_buf, 70000, 0.85, 165.0, 495.0, 0.02)
+    let asym_take = RiffTake {
+        request_id: 43,
+        meter: .FourFour,
+        bpm: 120.0,
+        beat_period_samples: 24000.0,
+        fixed_grid_origin: 48000,
+        bar1_capture_sample: 48640,
+        bar3_capture_sample: 48640 + 192000,
+        bar1_len: 64000,
+        sample_rate: DSP_SAMPLE_RATE,
+        samples: asym_buf,
+    }
+    let asym_an = analyze_riff_take(asym_take)
+    let b1_sum: f32 = 0.0
+    let b2_sum: f32 = 0.0
+    for s in 0u64..asym_an.slots_per_bar {
+        b1_sum += asym_an.bar1_accents[s]
+        b2_sum += asym_an.bar2_accents[s]
+    }
+    assert b1_sum == 0.0 && b2_sum > 0.5
+
+    // Degenerate `bar1_len` (0 and >= samples.len()) falls back safely to midpoint without panicking.
+    let deg0 = RiffTake {
+        request_id: 44, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        fixed_grid_origin: 0, bar1_capture_sample: 0, bar3_capture_sample: 192000,
+        bar1_len: 0, sample_rate: DSP_SAMPLE_RATE, samples: Vec.filled(192000, 0.0f32),
+    }
+    let deg_hi = RiffTake {
+        request_id: 45, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        fixed_grid_origin: 0, bar1_capture_sample: 0, bar3_capture_sample: 192000,
+        bar1_len: 200000, sample_rate: DSP_SAMPLE_RATE, samples: Vec.filled(192000, 0.0f32),
+    }
+    assert analyze_riff_take(deg0).bar1_accents.len() == 16
+    assert analyze_riff_take(deg_hi).bar2_accents.len() == 16
+}
+
+test "analyze_riff_take handles silence, short takes, non-finite inputs, and 3/4 straight vs swung" {
+    // 1. Silence, short (< HOP_SIZE), non-finite period, and NaN sample inputs
+    let silent = analyze_riff_take(make_test_take(.FourFour, 120.0, Vec.filled(192000, 0.0f32)))
+    assert silent.energy == 0.0 && silent.palm_mute_density == 0.0 && silent.brightness.is_finite()
+
+    let short_an = analyze_riff_take(make_test_take(.FourFour, 120.0, Vec.filled(32, 0.5f32)))
+    assert short_an.energy == 0.0 && short_an.bar1_accents.len() == 16
+
+    let nan_f64 = 0.0f64 / 0.0f64
+    let bad_period = RiffTake {
+        request_id: 46, meter: .FourFour, bpm: 120.0, beat_period_samples: nan_f64,
+        fixed_grid_origin: 0, bar1_capture_sample: 0, bar3_capture_sample: 192000,
+        bar1_len: 96000, sample_rate: DSP_SAMPLE_RATE, samples: Vec.filled(192000, 0.2f32),
+    }
+    let bad_an = analyze_riff_take(bad_period)
+    assert bad_an.energy == 0.0 && bad_an.brightness.is_finite()
+
+    let nan_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut nan_buf, b * 24000, 0.55, 165.0, 495.0, 0.08)
+    }
+    nan_buf[1000] = 0.0f32 / 0.0f32
+    let nan_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move nan_buf))
+    assert nan_an.energy.is_finite() && nan_an.energy > 0.2
+    assert nan_an.brightness.is_finite() && nan_an.palm_mute_density.is_finite()
+
+    // 2. 3/4 straight vs swung (108 BPM -> period = 26666.67, bar = 80000, 2 bars = 160000)
+    let str3: Vec<f32> = Vec.filled(160000, 0.0f32)
+    let shf3: Vec<f32> = Vec.filled(160000, 0.0f32)
+    let p3: f64 = DSP_SAMPLE_RATE_F64 * 60.0 / 108.0
+    for b in 0u64..6 {
+        let base = (b.to_f64() * p3).round().to_u64()
+        let off_str = (b.to_f64() * p3 + p3 * 0.50).round().to_u64()
+        let off_shf = (b.to_f64() * p3 + p3 * 0.667).round().to_u64()
+        add_synth_pluck(mut str3, base, 0.55, 165.0, 495.0, 0.05)
+        add_synth_pluck(mut str3, off_str, 0.45, 165.0, 495.0, 0.04)
+        add_synth_pluck(mut shf3, base, 0.55, 165.0, 495.0, 0.05)
+        add_synth_pluck(mut shf3, off_shf, 0.45, 165.0, 495.0, 0.04)
+    }
+    let an_str3 = analyze_riff_take(make_test_take(.ThreeFour, 108.0, move str3))
+    let an_shf3 = analyze_riff_take(make_test_take(.ThreeFour, 108.0, move shf3))
+    assert an_str3.feel == .Straight && an_str3.slots_per_bar == 12
+    assert an_shf3.feel == .Shuffle && an_shf3.slots_per_bar == 9
+    assert an_shf3.swing_ratio >= 0.60 && an_shf3.swing_ratio <= 0.68
+}
