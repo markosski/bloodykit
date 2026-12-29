@@ -34,6 +34,7 @@ pub struct FrameAnalysis {
     pub hop_rms: f32 = 0.0
     pub frame_rms: f32 = 0.0
     pub flux: f32 = 0.0
+    pub low_flux: f32 = 0.0
     pub brightness: f32 = 0.0
     pub onset: Option<OnsetEvent> = .None
 }
@@ -337,6 +338,7 @@ priv fn OnsetDetector.analyze_hop(mut d: OnsetDetector) -> FrameAnalysis {
 
     // 4. Magnitude spectrum, spectral centroid, and log-compressed half-wave rectified spectral flux.
     let flux: f32 = 0.0
+    let low_flux: f32 = 0.0
     let mag_sum_v = std.simd.f32x4.splat(0.0)
     let wfreq_sum_v = std.simd.f32x4.splat(0.0)
     let bin_idx_v = std.simd.f32x4.from_array([1.0f32, 2.0f32, 3.0f32, 4.0f32])
@@ -365,6 +367,10 @@ priv fn OnsetDetector.analyze_hop(mut d: OnsetDetector) -> FrameAnalysis {
             }
             d.prev_log_mag[b + lane] = lm
         }
+        // The first four non-DC bins span approximately 94–375 Hz at 48 kHz.
+        if b == 0 {
+            low_flux = flux
+        }
         b += 4
     }
 
@@ -381,7 +387,8 @@ priv fn OnsetDetector.analyze_hop(mut d: OnsetDetector) -> FrameAnalysis {
     // 5. Adaptive median + mean threshold computed from prior flux history BEFORE pushing current flux.
     let (med_flux, mean_flux) = flux_median_and_mean(d.flux_hist, d.flux_hist_len)
     let adapt_thresh = med_flux * THRESH_MEDIAN_MULT + mean_flux * THRESH_MEAN_MULT + FLUX_FLOOR
-    let gated_flux = if frame_rms >= NOISE_GATE_RMS || hop_rms >= NOISE_GATE_RMS { flux } else { 0.0 }
+    let audible = frame_rms >= NOISE_GATE_RMS || hop_rms >= NOISE_GATE_RMS
+    let gated_flux = if audible { flux } else { 0.0 }
 
     // 6. Suppress peak-picking during post-dropout STFT refill window (~4 hops = 512 samples)
     //    so resuming mid-sustain refills `prev_log_mag` cleanly without emitting a false onset.
@@ -463,6 +470,7 @@ priv fn OnsetDetector.analyze_hop(mut d: OnsetDetector) -> FrameAnalysis {
         hop_rms,
         frame_rms,
         flux: gated_flux,
+        low_flux: if audible { low_flux } else { 0.0 },
         brightness,
         onset: emitted,
     }

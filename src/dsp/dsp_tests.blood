@@ -750,3 +750,145 @@ test "Should-Fix 2 & 3 & 6: DC-bias silence stays Idle, post-dropout sustain emi
     assert stalled.lock_state() == .Idle
     assert stalled.capture_drops == 0
 }
+
+// ============================================================================
+// Riff Tempo Acquisition (ADR 0002)
+// ============================================================================
+
+/// A continuously ringing clipped chord with gradual reattacks and shorter
+/// palm-muted subdivisions. The meter controls both subdivision and bar accents.
+priv fn render_distorted_riff(bpm: f32, meter: bloodykit.music.TimeSignature) -> Vec<f32> {
+    let beats = if meter == .SixEight { 2u64 } else { meter.beats_per_bar().to_u64() }
+    let pulses = if meter == .SixEight { 3u64 } else { 2u64 }
+    let pulse_samples = 60.0 * DSP_SAMPLE_RATE_F64 / (bpm.to_f64() * pulses.to_f64())
+    let start: u64 = 6000
+    let buf: Vec<f32> = Vec.filled(480000, 0.0f32)
+    for i in start..buf.len() {
+        let n = i - start
+        let pulse = (n.to_f64() / pulse_samples).to_u64()
+        let pulse_age = (n.to_f64() - pulse.to_f64() * pulse_samples).to_f32() / DSP_SAMPLE_RATE_F32
+        let t = n.to_f32() / DSP_SAMPLE_RATE_F32
+        let beat = (pulse / pulses) % beats
+        let main_pulse = pulse % pulses == 0
+        let downbeat = main_pulse && beat == 0
+        let amp: f32 = if downbeat { 1.45 } else if main_pulse { 0.92 } else { 0.48 }
+        let attack: f32 = if main_pulse { 0.038 } else { 0.012 }
+        let decay: f32 = if main_pulse { 0.16 } else { 0.033 }
+        let swell = (1.0 - std.f32.exp(-pulse_age / attack)) * std.f32.exp(-pulse_age / decay)
+        let low = std.f32.sin(std.f32.TAU * 82.4 * t) + 0.62 * std.f32.sin(std.f32.TAU * 123.6 * t)
+        let color: f32 = if downbeat { 277.0 } else if main_pulse { 247.0 } else { 165.0 }
+        let chord = 0.48 * low + amp * swell * (low + 0.85 * std.f32.sin(std.f32.TAU * color * t))
+        buf[i] = audio.clamp_f32(chord, -0.72, 0.72)
+    }
+    buf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn feed_riff_chunks(mut estimator: RiffTempoEstimator, samples: [f32], chunk: u64) -> RiffTempoStatus {
+    let pos: u64 = 0
+    while pos < samples.len() {
+        let end = std.num.min(pos + chunk, samples.len())
+        let status = estimator.process_block(samples[pos..end])
+        if !(status is .Acquiring) {
+            return status
+        }
+        pos = end
+    }
+    .Acquiring
+}
+
+priv fn assert_distorted_riff_lock(bpm: f32, meter: bloodykit.music.TimeSignature, chunk: u64) {
+    let fixture = render_distorted_riff(bpm, meter)
+    let estimator = RiffTempoEstimator.new(meter)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), chunk) else {
+        assert false
+        return
+    }
+    assert (lock.bpm - bpm).abs() < 2.0
+    assert lock.locked_at_sample >= 4 * DSP_SAMPLE_RATE.to_u64()
+    assert lock.locked_at_sample <= 8 * DSP_SAMPLE_RATE.to_u64()
+
+    // Meter phase is an estimate. It must point near the recurring downbeat,
+    // allowing for the soft attack and quantization of the novelty curve.
+    let beats = if meter == .SixEight { 2.0f64 } else { meter.beats_per_bar().to_f64() }
+    let bar_samples = beats * 60.0 * DSP_SAMPLE_RATE_F64 / bpm.to_f64()
+    let phase = (lock.downbeat_sample.to_f64() - 6000.0) / bar_samples
+    assert ((phase - phase.round()) * bar_samples).abs() < 7200.0
+
+    let half = lock.corrected(.Half)
+    let double = lock.corrected(.Double)
+    assert half.bpm == 0.5 * lock.bpm
+    assert double.bpm == 2.0 * lock.bpm
+    assert half.beat_period_samples == 2.0 * lock.beat_period_samples
+    assert double.beat_period_samples == 0.5 * lock.beat_period_samples
+    assert half.downbeat_sample == lock.downbeat_sample
+    assert double.downbeat_sample == lock.downbeat_sample
+
+    let silence: [f32; 1024] = [0.0; 1024]
+    let .Locked(unchanged) = estimator.process_block(silence[0..1024]) else {
+        assert false
+        return
+    }
+    assert unchanged.bpm == lock.bpm
+    assert unchanged.locked_at_sample == lock.locked_at_sample
+}
+
+test "riff tempo locks a clipped 4/4 riff against half and double-time candidates" {
+    assert_distorted_riff_lock(104.0, .FourFour, 128)
+}
+
+test "riff tempo locks a clipped 3/4 riff against half and double-time candidates" {
+    assert_distorted_riff_lock(112.0, .ThreeFour, 251)
+}
+
+test "riff tempo locks 6/8 in dotted quarters against octave and eighth-pulse candidates" {
+    assert_distorted_riff_lock(77.0, .SixEight, 113)
+    assert_distorted_riff_lock(94.0, .SixEight, 197)
+}
+
+test "riff tempo can lock outside the preferred BPM range" {
+    assert_distorted_riff_lock(173.0, .ThreeFour, 384)
+}
+
+test "riff tempo times out at ten seconds on silence and can reset into an independent attempt" {
+    let silence: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let estimator = RiffTempoEstimator.new(.ThreeFour)
+    assert feed_riff_chunks(mut estimator, silence.view_of()[0..479999], 513) is .Acquiring
+    assert estimator.process_block(silence.view_of()[479999..480000]) is .TimedOut
+
+    let fixture = render_distorted_riff(104.0, .FourFour)
+    assert estimator.process_block(fixture.view_of()) is .TimedOut
+    estimator.reset(.FourFour)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 513) else {
+        assert false
+        return
+    }
+    assert (lock.bpm - 104.0).abs() < 2.0
+    assert lock.locked_at_sample <= 8 * DSP_SAMPLE_RATE.to_u64()
+}
+
+test "riff tempo rejects audible noise and nonperiodic saturated bursts" {
+    let noise: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let seed = 0x517cc1b727220a95u64
+    for i in 0u64..noise.len() {
+        noise[i] = 0.65 * audio.rng_bipolar(mut seed)
+    }
+    let estimator = RiffTempoEstimator.new(.FourFour)
+    assert feed_riff_chunks(mut estimator, noise.view_of(), 256) is .TimedOut
+
+    let bursts: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let gaps_ms: [u64; 19] = [
+        173, 712, 268, 314, 112, 623, 437, 284, 531, 1097,
+        312, 471, 162, 620, 830, 271, 430, 183, 722,
+    ]
+    let at: u64 = 6000
+    for j in 0u64..gaps_ms.len() {
+        add_guitar_pluck(mut bursts, at, 82.4 + 24.3 * (j % 4).to_f32(), 1.6, 0.05, 0.6)
+        at += gaps_ms[j] * 48
+    }
+    for i in 0u64..bursts.len() {
+        bursts[i] = audio.clamp_f32(bursts[i], -0.50, 0.50)
+    }
+    estimator.reset(.FourFour)
+    assert feed_riff_chunks(mut estimator, bursts.view_of(), 256) is .TimedOut
+}
