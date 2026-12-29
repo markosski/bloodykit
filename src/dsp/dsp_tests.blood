@@ -604,3 +604,149 @@ test "DSP worker consumes SpscF32Ring, publishes lock-free DspSnapshot, tracks d
         }
     }
 }
+
+// ============================================================================
+// 6. Review Regression Tests (Blockers 2-3 & Should-Fix 1-6)
+// ============================================================================
+
+test "Blocker 2: abrupt tempo shifts (120 -> 92 BPM and 100 -> 145 BPM) re-acquire cleanly" {
+    // A. Downward abrupt tempo shift: 120 BPM (12 beats) -> 92 BPM (16 beats)
+    let beat_times_dn: Vec<u64> = []
+    let cur: f64 = 4800.0
+    for i in 0u64..28 {
+        beat_times_dn.push(cur.to_u64())
+        let bpm = if i < 12 { 120.0 } else { 92.0 }
+        cur += (60.0 * DSP_SAMPLE_RATE_F64) / bpm
+    }
+    let buf_dn: Vec<f32> = Vec.filled(cur.to_u64() + 12000, 0.0f32)
+    for i in 0u64..beat_times_dn.len() {
+        let is_db = (i % 4) == 0
+        add_guitar_pluck(mut buf_dn, beat_times_dn[i], if is_db { 110.0 } else { 196.0 }, if is_db { 0.80 } else { 0.50 }, 0.075, 0.45)
+    }
+    let a_dn = DspAnalyzer.new(.FourFour)
+    let _ = feed_in_128_blocks(mut a_dn, buf_dn.view_of()[0..beat_times_dn[11]])
+    let pre_dn = a_dn.snapshot()
+    assert pre_dn.locked
+    let .Some(b_pre_dn) = pre_dn.bpm else { assert false; return }
+    assert (b_pre_dn - 120.0).abs() / 120.0 <= 0.02
+
+    let _ = feed_in_128_blocks(mut a_dn, buf_dn.view_of()[beat_times_dn[11]..buf_dn.len()])
+    let post_dn = a_dn.snapshot()
+    assert post_dn.locked
+    let .Some(b_post_dn) = post_dn.bpm else { assert false; return }
+    assert (b_post_dn - 92.0).abs() / 92.0 <= 0.02
+
+    // B. Upward abrupt tempo shift: 100 BPM (12 beats) -> 145 BPM (18 beats)
+    let beat_times_up: Vec<u64> = []
+    cur = 4800.0
+    for i in 0u64..30 {
+        beat_times_up.push(cur.to_u64())
+        let bpm = if i < 12 { 100.0 } else { 145.0 }
+        cur += (60.0 * DSP_SAMPLE_RATE_F64) / bpm
+    }
+    let buf_up: Vec<f32> = Vec.filled(cur.to_u64() + 12000, 0.0f32)
+    for i in 0u64..beat_times_up.len() {
+        let is_db = (i % 4) == 0
+        add_guitar_pluck(mut buf_up, beat_times_up[i], if is_db { 110.0 } else { 196.0 }, if is_db { 0.80 } else { 0.50 }, 0.070, 0.50)
+    }
+    let a_up = DspAnalyzer.new(.FourFour)
+    let _ = feed_in_128_blocks(mut a_up, buf_up.view_of()[0..beat_times_up[11]])
+    let pre_up = a_up.snapshot()
+    assert pre_up.locked
+    let .Some(b_pre_up) = pre_up.bpm else { assert false; return }
+    assert (b_pre_up - 100.0).abs() / 100.0 <= 0.02
+
+    let _ = feed_in_128_blocks(mut a_up, buf_up.view_of()[beat_times_up[11]..buf_up.len()])
+    let post_up = a_up.snapshot()
+    assert post_up.locked
+    let .Some(b_post_up) = post_up.bpm else { assert false; return }
+    assert (b_post_up - 145.0).abs() / 145.0 <= 0.02
+}
+
+test "Blocker 2: random arhythmic guitar plucks stay unlocked" {
+    // Non-periodic irregular intervals (no consistent beat grid)
+    let gaps_ms: [u64; 20] = [
+        410, 175, 830, 290, 645, 190, 910, 240, 520, 160,
+        770, 315, 620, 185, 880, 260, 495, 205, 740, 330,
+    ]
+    let total_samples: u64 = 4800
+    for g in gaps_ms {
+        total_samples += (g * DSP_SAMPLE_RATE.to_u64()) / 1000
+    }
+    let buf: Vec<f32> = Vec.filled(total_samples + 12000, 0.0f32)
+    let pos: u64 = 4800
+    for i in 0u64..gaps_ms.len() {
+        add_guitar_pluck(mut buf, pos, 164.8 + (i % 4).to_f32() * 55.0, 0.65, 0.06, 0.50)
+        pos += (gaps_ms[i] * DSP_SAMPLE_RATE.to_u64()) / 1000
+    }
+
+    let analyzer = DspAnalyzer.new(.FourFour)
+    let detected = feed_in_128_blocks(mut analyzer, buf.view_of())
+    assert detected >= 15
+    let snap = analyzer.snapshot()
+    assert !snap.locked
+}
+
+test "Blocker 3: straight 16th-note groove classifies as Straight rather than Shuffle" {
+    // 110 BPM 4/4 straight 16th-note funk/metal groove (phases 0.00, 0.25, 0.50, 0.75)
+    let bpm: f64 = 110.0
+    let beat_samples = (60.0 * DSP_SAMPLE_RATE_F64) / bpm
+    let num_beats: u32 = 16
+    let total_samples = (4800.0 + (num_beats.to_f64() + 1.0) * beat_samples).to_u64()
+    let buf: Vec<f32> = Vec.filled(total_samples, 0.0f32)
+
+    for b in 0u32..num_beats {
+        let base = 4800.0 + b.to_f64() * beat_samples
+        let is_db = (b % 4) == 0
+        add_guitar_pluck(mut buf, base.to_u64(), 110.0, if is_db { 0.85 } else { 0.68 }, 0.040, 0.55)
+        add_guitar_pluck(mut buf, (base + 0.25 * beat_samples).to_u64(), 220.0, 0.36, 0.030, 0.60)
+        add_guitar_pluck(mut buf, (base + 0.50 * beat_samples).to_u64(), 246.9, 0.44, 0.032, 0.60)
+        add_guitar_pluck(mut buf, (base + 0.75 * beat_samples).to_u64(), 293.7, 0.36, 0.030, 0.60)
+    }
+
+    let analyzer = DspAnalyzer.new(.FourFour)
+    let _ = feed_in_128_blocks(mut analyzer, buf.view_of())
+    let snap = analyzer.snapshot()
+    assert snap.locked
+    let .Some(est) = snap.bpm else { assert false; return }
+    assert (est - 110.0).abs() / 110.0 <= 0.02
+    assert snap.feel == .Straight
+    assert snap.swing_ratio <= 0.55
+}
+
+test "Should-Fix 2 & 3 & 6: DC-bias silence stays Idle, post-dropout sustain emits no false onset, capture stall decays" {
+    // A. Constant +0.05 DC bias (typical USB interface offset) -> 0 onsets, 0 energy, LockState.Idle
+    let dc_buf: Vec<f32> = Vec.filled(96000, 0.05f32)
+    let a_dc = DspAnalyzer.new(.FourFour)
+    let dc_onsets = feed_in_128_blocks(mut a_dc, dc_buf.view_of())
+    assert dc_onsets == 0
+    let s_dc = a_dc.snapshot()
+    assert s_dc.energy < 0.02
+    assert s_dc.lock_state() == .Idle
+
+    // B. Mid-sustain capture dropout suppresses false onset during STFT refill window
+    let sustain: Vec<f32> = Vec.filled(24000, 0.0f32)
+    for i in 0u64..24000 {
+        let t = i.to_f32() / DSP_SAMPLE_RATE_F32
+        sustain[i] = 0.25 * std.f32.sin(std.f32.TAU * 220.0 * t)
+    }
+    let a_drop = DspAnalyzer.new(.FourFour)
+    let _ = feed_in_128_blocks(mut a_drop, sustain.view_of()[0..12000])
+    a_drop.notify_capture_drops(1024)
+    let post_drop_onsets = feed_in_128_blocks(mut a_drop, sustain.view_of()[12000..24000])
+    assert post_drop_onsets == 0
+
+    // C. Capture stall watchdog decays a locked analyzer cleanly back to Idle without incrementing capture_drops
+    let (buf, _) = render_groove_fixture(120.0, .FourFour, false, false, 4, 0)
+    let a_stall = DspAnalyzer.new(.FourFour)
+    let _ = feed_in_128_blocks(mut a_stall, buf.view_of())
+    assert a_stall.snapshot().locked
+    for _ in 0u64..20 {
+        a_stall.advance_capture_stall(16000)
+    }
+    let stalled = a_stall.snapshot()
+    assert !stalled.locked
+    assert stalled.bpm is .None
+    assert stalled.lock_state() == .Idle
+    assert stalled.capture_drops == 0
+}

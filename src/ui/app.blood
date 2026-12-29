@@ -36,6 +36,7 @@ pub enum UiAction {
     TriggerHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
     Reconfigure { config: bloodykit.audio_io.StreamConfig }
     SetTimeSignature { meter: bloodykit.music.TimeSignature }
+    ResetDsp
     RefreshDevices
     BrowseKitFolder
     LoadKitDir { path: str }
@@ -214,11 +215,18 @@ pub fn UiState.record_telemetry(mut s: UiState, tel: bloodykit.audio_io.HitTelem
     s.anim.on_hit(tel)
 }
 
-/// Advances 60 Hz spring animations and updates (or resets when inactive) the live input meter.
+/// Advances 60 Hz spring animations, updates (or resets when inactive) the live input meter,
+/// and clears stale DSP lock telemetry whenever capture is stopped or inactive.
 pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
     let _ = s.anim.step(dt_s)
     if !s.status.running || !s.status.input_active {
         s.meter.reset()
+        s.dsp.bpm = .None
+        s.dsp.locked = false
+        s.dsp.lock_confidence = 0.0
+        s.dsp.energy = 0.0
+        s.dsp.onset_flash = 0.0
+        s.bpm = .None
     } else {
         s.meter.update(
             s.status.input_peak,
@@ -233,16 +241,26 @@ pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
 pub fn UiState.set_play_along_state(mut s: UiState, next: bloodykit.music.PlayAlongState) {
     s.play_along = next
     if next == .Idle {
+        s.dsp.bpm = .None
+        s.dsp.locked = false
+        s.dsp.lock_confidence = 0.0
         s.bpm = .None
     }
 }
 
 /// Applies the latest lock-free `DspSnapshot` from the dedicated DSP worker into `UiState`.
-/// Keeps `s.time_sig` UI-authoritative while updating live BPM, lock status, beat pulse,
-/// feel/swing, energy, brightness, onset flash, and capture-drop telemetry.
+/// Keeps `s.time_sig` UI-authoritative, derives `s.bpm` cleanly from `s.dsp.bpm`, and drops
+/// stale lock state if audio capture is currently stopped or inactive.
 pub fn UiState.apply_dsp_snapshot(mut s: UiState, move snap: bloodykit.dsp.DspSnapshot) {
-    s.bpm = snap.bpm
     s.dsp = move snap
+    if !s.status.running || !s.status.input_active {
+        s.dsp.bpm = .None
+        s.dsp.locked = false
+        s.dsp.lock_confidence = 0.0
+        s.dsp.energy = 0.0
+        s.dsp.onset_flash = 0.0
+    }
+    s.bpm = s.dsp.bpm
 }
 
 /// Formats the live BPM readout shown in the HUD (`"120.4 BPM"` when tracking/locked, `"-- BPM"` when idle).
@@ -310,13 +328,19 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) 
         }
         .TogglePlayAlong => {
             match s.play_along {
-                .Idle => s.play_along = .Listening
+                .Idle => {
+                    s.play_along = .Listening
+                    .None
+                }
                 .Listening | .PlayingAlong | .AutoStop => {
                     s.play_along = .Idle
+                    s.dsp.bpm = .None
+                    s.dsp.locked = false
+                    s.dsp.lock_confidence = 0.0
                     s.bpm = .None
+                    .ResetDsp
                 }
             }
-            .None
         }
         .SetTimeSignature { meter } => {
             s.time_sig = meter
@@ -652,7 +676,8 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
         "Ch --"
     }
 
-    let bpm_text = format_bpm_readout(s.bpm)
+    let active_bpm = if s.dsp.bpm is .Some(_) { s.dsp.bpm } else { s.bpm }
+    let bpm_text = format_bpm_readout(active_bpm)
 
     // Phase 3 real-time DSP HUD styling & readouts
     let dsp_lock_st_kind = s.dsp.lock_state()

@@ -53,10 +53,36 @@ pub fn DspAnalyzer.notify_capture_drops(mut a: DspAnalyzer, dropped_samples: u64
     if dropped_samples == 0 {
         return
     }
+    let had_bpm = a.tempo.bpm is .Some(_)
     a.capture_drops += dropped_samples
     a.sample_clock += dropped_samples
     a.onset.notify_dropout(dropped_samples)
     a.tempo.advance_samples(dropped_samples, a.sample_clock)
+    if had_bpm && a.tempo.bpm is .None {
+        a.features.on_idle()
+    }
+}
+
+/// Advances idle/energy/flash decay when capture stops delivering audio frames (e.g. unplugged
+/// input or output-only device) without counting it as a ring-buffer overrun drop.
+@budget(max_heap_allocs: 0)
+pub fn DspAnalyzer.advance_capture_stall(mut a: DspAnalyzer, silent_samples: u64) {
+    if silent_samples == 0 {
+        return
+    }
+    let had_bpm = a.tempo.bpm is .Some(_)
+    a.sample_clock += silent_samples
+    a.onset.sample_clock += silent_samples
+    a.tempo.advance_samples(silent_samples, a.sample_clock)
+    if had_bpm && a.tempo.bpm is .None {
+        a.features.on_idle()
+    }
+    let decay_e = std.f32.exp(-(silent_samples.to_f32() / (DSP_SAMPLE_RATE_F32 * 0.12)))
+    a.features.energy *= decay_e
+    if a.features.energy < 0.002 {
+        a.features.energy = 0.0
+    }
+    a.features.onset_flash = 0.0
 }
 
 /// Processes a block of 48 kHz mono captured audio samples with **zero heap allocations**.

@@ -5,8 +5,14 @@ priv const ENERGY_FLOOR_DB: f32 = -48.0
 priv const ENERGY_CEIL_DB: f32 = -4.0
 
 /// Swing ratio classification thresholds with hysteresis (`Straight` ~0.50 vs `Shuffle` ~0.62–0.68).
-priv const SWING_WINDOW_MIN: f32 = 0.34
-priv const SWING_WINDOW_MAX: f32 = 0.80
+/// Narrowed upper bound `<= 0.71` excludes straight 16th-note "a" (~0.75) from biasing swing upward,
+/// while paired 16th-note "e" (~0.25) + "a" (~0.75) symmetry actively reinforces `FeelKind.Straight`.
+priv const SWING_WINDOW_MIN: f32 = 0.38
+priv const SWING_WINDOW_MAX: f32 = 0.71
+priv const SIXTEENTH_E_MIN: f32 = 0.19
+priv const SIXTEENTH_E_MAX: f32 = 0.31
+priv const SIXTEENTH_A_MIN: f32 = 0.71
+priv const SIXTEENTH_A_MAX: f32 = 0.81
 priv const SWING_ENTER_SHUFFLE: f32 = 0.57
 priv const SWING_EXIT_SHUFFLE: f32 = 0.54
 priv const SWING_EMA_ALPHA: f32 = 0.28
@@ -28,6 +34,8 @@ pub struct FeatureExtractor {
     pub brightness: f32 = 0.0
     pub onset_flash: f32 = 0.0
     priv offbeat_count: u32 = 0
+    priv sixteenth_e_score: f32 = 0.0
+    priv sixteenth_a_score: f32 = 0.0
     priv has_brightness: bool = false
 }
 
@@ -43,6 +51,8 @@ pub fn FeatureExtractor.reset(mut f: FeatureExtractor) {
     f.brightness = 0.0
     f.onset_flash = 0.0
     f.offbeat_count = 0
+    f.sixteenth_e_score = 0.0
+    f.sixteenth_a_score = 0.0
     f.has_brightness = false
 }
 
@@ -80,7 +90,7 @@ pub fn FeatureExtractor.update_frame(mut f: FeatureExtractor, frame: FrameAnalys
         }
     }
 
-    // Smooth onset flash decay (~45 ms half-life at 128-sample hop = 2.67 ms).
+    // Smooth onset flash decay (~25.5 ms half-life at 128-sample hop = 2.67 ms).
     if f.onset_flash > 0.0 {
         f.onset_flash *= 0.93
         if f.onset_flash < 0.005 {
@@ -119,25 +129,43 @@ pub fn FeatureExtractor.on_onset(
         }
     }
 
-    // Update swing ratio from off-beat onsets falling in `[0.34, 0.80]` of the beat cycle.
+    // Update swing ratio from off-beat onsets in `[0.38, 0.71]` while tracking symmetric
+    // 16th-note "e" (~0.25) and "a" (~0.75) pairs so straight 16th grooves stay Straight.
     if tempo_info.has_tempo && !tempo_info.on_beat {
         let ph = tempo_info.phase_at_onset
-        if ph >= SWING_WINDOW_MIN && ph <= SWING_WINDOW_MAX {
+        f.sixteenth_e_score *= 0.88
+        f.sixteenth_a_score *= 0.88
+
+        if ph >= SIXTEENTH_E_MIN && ph <= SIXTEENTH_E_MAX {
+            f.sixteenth_e_score = audio.clamp_f32(f.sixteenth_e_score + 0.45, 0.0, 1.5)
+            if f.sixteenth_a_score >= 0.35 {
+                f.swing_ratio = audio.clamp_f32(f.swing_ratio + 0.22 * (0.50 - f.swing_ratio), 0.42, 0.72)
+            }
+        } else if ph >= SIXTEENTH_A_MIN && ph <= SIXTEENTH_A_MAX {
+            f.sixteenth_a_score = audio.clamp_f32(f.sixteenth_a_score + 0.45, 0.0, 1.5)
+            if f.sixteenth_e_score >= 0.35 {
+                f.swing_ratio = audio.clamp_f32(f.swing_ratio + 0.22 * (0.50 - f.swing_ratio), 0.42, 0.72)
+            }
+        } else if ph >= SWING_WINDOW_MIN && ph <= SWING_WINDOW_MAX {
             if f.offbeat_count == 0 {
-                f.swing_ratio = audio.clamp_f32(0.50 + 0.65 * (ph - 0.50), 0.42, 0.76)
+                f.swing_ratio = audio.clamp_f32(0.50 + 0.65 * (ph - 0.50), 0.42, 0.72)
             } else {
                 f.swing_ratio = audio.clamp_f32(
                     f.swing_ratio + SWING_EMA_ALPHA * (ph - f.swing_ratio),
                     0.42,
-                    0.76,
+                    0.72,
                 )
             }
             f.offbeat_count += 1
-            if f.feel == .Straight && f.offbeat_count >= 2 && f.swing_ratio >= SWING_ENTER_SHUFFLE {
-                f.feel = .Shuffle
-            } else if f.feel == .Shuffle && f.swing_ratio <= SWING_EXIT_SHUFFLE {
-                f.feel = .Straight
-            }
+        }
+
+        let paired_16ths = f.sixteenth_e_score >= 0.35 && f.sixteenth_a_score >= 0.35
+        if paired_16ths && f.swing_ratio <= 0.56 {
+            f.feel = .Straight
+        } else if f.feel == .Straight && f.offbeat_count >= 2 && f.swing_ratio >= SWING_ENTER_SHUFFLE {
+            f.feel = .Shuffle
+        } else if f.feel == .Shuffle && f.swing_ratio <= SWING_EXIT_SHUFFLE {
+            f.feel = .Straight
         }
     }
 }
@@ -148,4 +176,6 @@ pub fn FeatureExtractor.on_idle(mut f: FeatureExtractor) {
     f.swing_ratio = 0.50
     f.feel = .Straight
     f.offbeat_count = 0
+    f.sixteenth_e_score = 0.0
+    f.sixteenth_a_score = 0.0
 }

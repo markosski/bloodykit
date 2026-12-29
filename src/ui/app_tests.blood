@@ -770,5 +770,31 @@ test "Phase 3 headless UI HUD renders DspSnapshot lock states, BPM, beat/downbea
         scene.invalidate()
         let k3 = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
         assert !(k3 is .Idle)
+
+        // 5. Should-Fix 6: TogglePlayAlong -> Idle returns ResetDsp and clears stale lock/BPM,
+        //    and stopping audio input clears stale Locked HUD state to Idle on step_frame.
+        state.set_play_along_state(.PlayingAlong)
+        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
+            bpm: .Some(124.0f32),
+            locked: true,
+            lock_confidence: 0.90,
+            energy: 0.65,
+        })
+        assert state.dsp.locked && state.bpm is .Some(_)
+        let stop_act = update_state(mut state, .TogglePlayAlong, mut cmds)
+        assert stop_act == .ResetDsp
+        assert state.play_along == .Idle && !state.dsp.locked && state.bpm is .None
+
+        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
+            bpm: .Some(128.0f32),
+            locked: true,
+            lock_confidence: 0.92,
+            energy: 0.70,
+        })
+        assert state.dsp.locked
+        state.status.input_active = false
+        state.step_frame(FRAME_DT_S)
+        assert !state.dsp.locked && state.dsp.bpm is .None && state.bpm is .None
+        assert state.dsp.lock_state() == .Idle
     }
 }

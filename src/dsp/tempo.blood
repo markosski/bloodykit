@@ -14,15 +14,19 @@ priv const MAX_PAIR_DT_S: f64 = 2.4
 priv const MIN_PAIR_DT_S: f64 = 0.12
 priv const IDLE_TIMEOUT_SAMPLES: u64 = 153600 // 3.2 s at 48 kHz
 
-/// 2nd-order PI phase-locked loop gains (damping ratio ~0.58, smooth drift tracking).
-priv const PLL_KP: f64 = 0.30
-priv const PLL_KI: f64 = 0.18
-priv const PLL_BEAT_GATE: f64 = 0.24
-priv const PLL_MAX_PERIOD_STEP: f64 = 0.030
+/// Well-damped 2nd-order PI phase-locked loop gains for steady drift tracking without oscillation.
+priv const PLL_KP: f64 = 0.26
+priv const PLL_KI: f64 = 0.07
+priv const PLL_BEAT_GATE: f64 = 0.16
+priv const PLL_TIGHT_BEAT_ERR: f64 = 0.09
+priv const PLL_MAX_PERIOD_STEP: f64 = 0.015
+
+/// Minimum IOI grid-coverage quality to accept a candidate tempo (rejects random/arhythmic hits).
+priv const MIN_ESTIMATE_QUALITY: f32 = 0.48
 
 /// Lock confidence hysteresis thresholds so HUD lock badge never flickers.
 priv const LOCK_ACQUIRE_CONF: f32 = 0.58
-priv const LOCK_RELEASE_CONF: f32 = 0.32
+priv const LOCK_RELEASE_CONF: f32 = 0.34
 
 /// Result of feeding one onset into `TempoTracker` (used by `FeatureExtractor` for swing tracking).
 @derive(Copy)
@@ -52,6 +56,7 @@ pub struct TempoTracker {
     priv onset_count: u64 = 0
     priv onset_head: u64 = 0
     priv bar_accents: [f32; 6] = [0.0; 6]
+    priv bar_slot_hits: [u32; 6] = [0; 6]
     priv bar_beats_observed: u32 = 0
     priv disagree_streak: u32 = 0
     priv last_onset_sample: u64 = 0
@@ -85,6 +90,7 @@ pub fn TempoTracker.reset(mut t: TempoTracker, time_sig: bloodykit.music.TimeSig
     }
     for i in 0u64..6 {
         t.bar_accents[i] = 0.0
+        t.bar_slot_hits[i] = 0
     }
     t.bar_beats_observed = 0
     t.disagree_streak = 0
@@ -107,8 +113,26 @@ pub fn TempoTracker.set_time_signature(mut t: TempoTracker, time_sig: bloodykit.
     }
     for i in 0u64..6 {
         t.bar_accents[i] = 0.0
+        t.bar_slot_hits[i] = 0
     }
     t.bar_beats_observed = 0
+}
+
+/// Records an onset's accent weight into beat slot `slot` using an unbiased per-slot EMA
+/// so every beat position in the bar is compared on an equal footing regardless of bar phase.
+@budget(max_heap_allocs: 0)
+priv fn TempoTracker.record_bar_accent(mut t: TempoTracker, slot: u32, accent: f32) {
+    let idx = slot.to_u64()
+    if idx >= 6 {
+        return
+    }
+    if t.bar_slot_hits[idx] == 0 {
+        t.bar_accents[idx] = accent
+    } else {
+        t.bar_accents[idx] = t.bar_accents[idx] * 0.65 + accent * 0.35
+    }
+    t.bar_slot_hits[idx] += 1
+    t.bar_beats_observed += 1
 }
 
 /// Perceptual log-Gaussian octave prior peaking around 112 BPM (favors 70–160 BPM).
@@ -137,32 +161,36 @@ priv fn period_samples_to_bpm(period: f64) -> f32 {
     audio.clamp_f32(((60.0 * DSP_SAMPLE_RATE_F64) / period).to_f32(), MIN_BPM, MAX_BPM)
 }
 
-/// Applies a signed phase delta (in beats) to `(bar_index, beat_index, beat_phase)` so
-/// forward and backward PLL phase pulls never skip or double-count a beat.
+/// Applies a signed phase delta (in beats) to `(bar_index, beat_index, beat_phase)` in O(1)
+/// using `floor` with a finiteness guard so arbitrarily large gaps never loop or corrupt phase.
 @budget(max_heap_allocs: 0)
 priv fn TempoTracker.add_phase_beats(mut t: TempoTracker, delta_beats: f64) {
+    if !delta_beats.is_finite() {
+        return
+    }
     let bpb = t.time_sig.beats_per_bar()
-    let ph = t.beat_phase + delta_beats
-    while ph >= 1.0 {
-        ph -= 1.0
-        t.beat_index += 1
-        if t.beat_index >= bpb {
-            t.beat_index = 0
-            t.bar_index += 1
-        }
+    if bpb == 0 {
+        return
     }
-    while ph < 0.0 {
-        ph += 1.0
-        if t.beat_index == 0 {
-            t.beat_index = bpb - 1
-            if t.bar_index > 0 {
-                t.bar_index -= 1
-            }
-        } else {
-            t.beat_index -= 1
-        }
+    let total_ph = t.beat_phase + delta_beats
+    if !total_ph.is_finite() {
+        return
     }
-    t.beat_phase = ph
+    let whole_f = std.f64.floor(total_ph)
+    let frac = total_ph - whole_f
+    let whole_i = whole_f.to_i64()
+    if frac >= 1.0 {
+        frac = 0.0
+        whole_i += 1
+    } else if frac < 0.0 {
+        frac = 0.0
+    }
+    let bpb_i = bpb.to_i64()
+    let total_beats = t.bar_index.to_i64() * bpb_i + t.beat_index.to_i64() + whole_i
+    let wrapped_beat = ((total_beats % bpb_i) + bpb_i) % bpb_i
+    t.beat_index = wrapped_beat.to_u32()
+    t.bar_index = if total_beats > 0 { (total_beats / bpb_i).to_u32() } else { 0u32 }
+    t.beat_phase = frac
 }
 
 /// Advances the free-running PLL clock by `num_samples` (also used across capture dropouts
@@ -196,6 +224,7 @@ pub fn TempoTracker.advance_samples(mut t: TempoTracker, num_samples: u64, sampl
                 t.bar_beats_observed = 0
                 for i in 0u64..6 {
                     t.bar_accents[i] = 0.0
+                    t.bar_slot_hits[i] = 0
                 }
             }
         }
@@ -467,7 +496,7 @@ priv fn TempoTracker.estimate_bpm(mut t: TempoTracker) -> Option<(f32, u64, f32)
         }
     }
 
-    if best_bpm < MIN_BPM || best_quality < 0.30 {
+    if best_bpm < MIN_BPM || best_quality < MIN_ESTIMATE_QUALITY {
         return .None
     }
 
@@ -546,7 +575,7 @@ priv fn meter_template_weight(ts: bloodykit.music.TimeSignature, slot: u32) -> f
 @budget(max_heap_allocs: 0)
 priv fn onset_accent_weight(strength: f32, energy: f32) -> f32 {
     let e = audio.clamp_f32(energy, 0.05, 1.0)
-    (e * e) * (0.45 + 0.55 * strength)
+    (e * e) * (0.80 + 0.20 * strength)
 }
 
 /// Evaluates whether rotating `beat_index` aligns the accumulated bar accents significantly
@@ -557,8 +586,13 @@ priv fn TempoTracker.maybe_align_downbeat(mut t: TempoTracker) {
     if t.bar_beats_observed < bpb || bpb < 2 {
         return
     }
+    // Wait until every beat slot in the bar has been observed at least once so
+    // unvisited zero slots never trigger a premature rotation.
     let total_energy: f32 = 0.0
     for i in 0u32..bpb {
+        if t.bar_slot_hits[i.to_u64()] == 0 {
+            return
+        }
         total_energy += t.bar_accents[i.to_u64()]
     }
     if total_energy <= 0.02 {
@@ -585,17 +619,22 @@ priv fn TempoTracker.maybe_align_downbeat(mut t: TempoTracker) {
         }
     }
 
-    // Require clear positive contrast relative to total bar energy so unaccented clicks never flip.
-    let min_margin = total_energy * 0.06
+    // Require clear positive contrast relative to total bar energy so unaccented clicks never flip,
+    // while beat 1 vs beat 3 (4/4) or beat 1 vs beat 4 (6/8) align decisively.
+    let min_margin = total_energy * 0.03
     if best_shift != 0 && best_score > min_margin && (best_score - current_score) > min_margin {
-        // Rotate beat_index and bar_accents so slot `best_shift` becomes beat 0 (downbeat).
+        // Rotate beat_index, bar_accents, and bar_slot_hits so slot `best_shift` becomes beat 0 (downbeat).
         t.beat_index = (t.beat_index + bpb - best_shift) % bpb
-        let rotated: [f32; 6] = [0.0; 6]
+        let rotated_acc: [f32; 6] = [0.0; 6]
+        let rotated_hits: [u32; 6] = [0; 6]
         for i in 0u32..bpb {
-            rotated[i.to_u64()] = t.bar_accents[((i + best_shift) % bpb).to_u64()]
+            let src = ((i + best_shift) % bpb).to_u64()
+            rotated_acc[i.to_u64()] = t.bar_accents[src]
+            rotated_hits[i.to_u64()] = t.bar_slot_hits[src]
         }
         for i in 0u32..bpb {
-            t.bar_accents[i.to_u64()] = rotated[i.to_u64()]
+            t.bar_accents[i.to_u64()] = rotated_acc[i.to_u64()]
+            t.bar_slot_hits[i.to_u64()] = rotated_hits[i.to_u64()]
         }
     }
 }
@@ -634,21 +673,23 @@ priv fn TempoTracker.anchor_to_estimate(
     }
 
     let beats_from_ref = (current_sample_clock.to_f64() - ref_beat_t.to_f64()) / period
-    let beats_from_anchor = (current_sample_clock.to_f64() - anchor_t.to_f64()) / period
-    let phase_now = beats_from_anchor - std.f64.floor(beats_from_anchor)
-    let whole_beats = std.f64.floor(beats_from_ref + 0.18).to_i64()
-    let wb_pos = if whole_beats > 0 { whole_beats } else { 0i64 }
-    t.beat_phase = phase_now
+    let whole_f = std.f64.floor(beats_from_ref)
+    let phase_now = beats_from_ref - whole_f
+    let wb_pos = if whole_f > 0.0 { whole_f.to_i64() } else { 0i64 }
+    t.beat_phase = if phase_now >= 1.0 || phase_now < 0.0 { 0.0 } else { phase_now }
     t.beat_index = (wb_pos % bpb_i).to_u32()
     t.bar_index = (wb_pos / bpb_i).to_u32()
 
     // Re-seed bar_accents cleanly from recent on-beat onsets relative to `ref_beat_t`.
     for i in 0u64..6 {
         t.bar_accents[i] = 0.0
+        t.bar_slot_hits[i] = 0
     }
     t.bar_beats_observed = 0
-    for a in 0u64..t.onset_count {
-        let idx = t.recent_onset_idx(a)
+    let seed_age = t.onset_count
+    while seed_age > 0 {
+        seed_age -= 1
+        let idx = t.recent_onset_idx(seed_age)
         let ot = t.onset_times[idx]
         let bf = (ot.to_f64() - ref_beat_t.to_f64()) / period
         let frac = bf - std.f64.floor(bf)
@@ -656,8 +697,7 @@ priv fn TempoTracker.anchor_to_estimate(
         if d_beat <= 0.20 {
             let nb = std.f64.round(bf).to_i64()
             let slot = (((nb % bpb_i) + bpb_i) % bpb_i).to_u32()
-            t.bar_accents[slot.to_u64()] += onset_accent_weight(t.onset_strengths[idx], t.onset_energies[idx])
-            t.bar_beats_observed += 1
+            t.record_bar_accent(slot, onset_accent_weight(t.onset_strengths[idx], t.onset_energies[idx]))
         }
     }
     t.maybe_align_downbeat()
@@ -732,35 +772,42 @@ pub fn TempoTracker.on_onset(
         t.beat_period_samples = audio.clamp_f64(period * (1.0 + period_step), min_p, max_p)
         t.bpm = .Some(period_samples_to_bpm(t.beat_period_samples))
 
-        // Boost lock confidence proportionally to beat accuracy.
+        // Boost lock confidence proportionally to beat accuracy; tighten near gate edges.
         let accuracy = audio.clamp_f32((1.0 - (abs_err / PLL_BEAT_GATE)).to_f32(), 0.0, 1.0)
+        let boost = if abs_err <= PLL_TIGHT_BEAT_ERR {
+            0.18 + 0.24 * accuracy
+        } else {
+            0.04 * accuracy
+        }
         t.lock_confidence = audio.clamp_f32(
-            t.lock_confidence + (1.0 - t.lock_confidence) * (0.20 + 0.22 * accuracy),
+            t.lock_confidence + (1.0 - t.lock_confidence) * boost,
             0.0,
             1.0,
         )
-        t.disagree_streak = 0
-
-        for i in 0u32..bpb {
-            t.bar_accents[i.to_u64()] *= 0.93
+        // Only clear disagree_streak on a tightly on-beat hit when not already seeing tempo divergence.
+        if abs_err < PLL_TIGHT_BEAT_ERR && t.disagree_streak == 0 {
+            t.disagree_streak = 0
         }
+
         let accent = onset_accent_weight(ev.strength, ev.energy)
-        t.bar_accents[onset_beat.to_u64()] += accent
-        t.bar_beats_observed += 1
+        t.record_bar_accent(onset_beat, accent)
         t.maybe_align_downbeat()
     } else {
-        // Check if onset is a musical subdivision (straight 8th ~0.50 or swung offbeat ~0.62–0.70).
-        let near_straight = (phase_at_onset - 0.50).abs() <= 0.14
-        let near_shuffle = (phase_at_onset - 0.66).abs() <= 0.14
-        if near_straight || near_shuffle {
-            t.lock_confidence = audio.clamp_f32(t.lock_confidence + 0.025, 0.0, 1.0)
-        } else {
-            t.lock_confidence = audio.clamp_f32(t.lock_confidence * 0.86, 0.0, 1.0)
+        // Tight subdivision windows (straight 8th ~0.50, shuffle ~0.667, straight 16ths ~0.25/0.75).
+        // Subdivisions stay neutral (never inflate lock_confidence indefinitely); off-grid hits decay lock.
+        let near_straight = (phase_at_onset - 0.50).abs() <= 0.08
+        let near_shuffle = (phase_at_onset - 0.667).abs() <= 0.08
+        let near_16th = (phase_at_onset - 0.25).abs() <= 0.06 || (phase_at_onset - 0.75).abs() <= 0.06
+        if !near_straight && !near_shuffle && !near_16th {
+            t.lock_confidence = audio.clamp_f32(t.lock_confidence * 0.78, 0.0, 1.0)
         }
     }
 
-    // 4. Re-check IOI histogram when still acquiring (or if player abruptly changed tempo).
-    if !t.locked || t.lock_confidence < 0.50 || !on_beat {
+    // 4. Re-check IOI histogram when acquiring, off-beat, sloppy, or tracking a divergence streak
+    //    so abrupt tempo shifts (e.g. 120 -> 92 or 100 -> 145 BPM) re-acquire reliably even across
+    //    beat-aliasing coincidence hits, while random/arhythmic input decays cleanly to unlocked.
+    let should_check_ioi = !t.locked || t.lock_confidence < 0.50 || !on_beat || abs_err >= PLL_TIGHT_BEAT_ERR || t.disagree_streak > 0
+    if should_check_ioi {
         if t.estimate_bpm() is .Some((est_bpm, anchor_t, qual)) {
             let cur_bpm = period_samples_to_bpm(t.beat_period_samples)
             let rel_diff = (est_bpm - cur_bpm).abs() / cur_bpm
@@ -768,17 +815,20 @@ pub fn TempoTracker.on_onset(
                 // While still acquiring (pre-lock), re-anchor beat grid cleanly to improved IOI consensus.
                 t.anchor_to_estimate(est_bpm, anchor_t, current_sample_clock)
                 t.disagree_streak = 0
-            } else if t.locked && rel_diff > 0.10 && qual > 0.65 {
+            } else if t.locked && rel_diff > 0.08 && qual > 0.55 {
                 t.disagree_streak += 1
-                if t.disagree_streak >= 4 {
+                if t.disagree_streak >= 3 {
                     t.anchor_to_estimate(est_bpm, anchor_t, current_sample_clock)
-                    t.lock_confidence = 0.40
+                    t.lock_confidence = 0.42
                     t.locked = false
                     t.disagree_streak = 0
                 }
-            } else {
+            } else if rel_diff <= 0.06 {
                 t.disagree_streak = 0
             }
+        } else if !on_beat {
+            // No coherent rhythmic period found on off-grid input: decay lock faster on arhythmic bursts.
+            t.lock_confidence = audio.clamp_f32(t.lock_confidence * 0.85, 0.0, 1.0)
         }
     }
 

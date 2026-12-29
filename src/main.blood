@@ -53,6 +53,7 @@ priv fn apply_stream_config(
                 "no previous config"
             }
             s.status = bloodykit.audio_io.AudioBackend.status()
+            dsp_control.request_reset()
             if rollback_err.is_empty() {
                 target_buffer_frames.store(
                     bloodykit.audio_io.target_playback_buffer_frames(s.status),
@@ -193,6 +194,9 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                     }
                     .SetTimeSignature { meter } => {
                         dsp_control.set_time_signature(meter)
+                    }
+                    .ResetDsp => {
+                        dsp_control.request_reset()
                     }
                     .RefreshDevices => {
                         let fresh = bloodykit.audio_io.AudioBackend.list_devices()
