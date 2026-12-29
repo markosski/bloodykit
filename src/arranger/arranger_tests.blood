@@ -702,14 +702,14 @@ test "Absolute render timestamps survive 256 and 512 frame bursts and expire ski
     }
 
     // Two dispatch windows before a single refill burst, followed by a larger capture hop.
-    assert arr.dispatch_due_hits(capture_start, render_start, bridge, ring, 128) == 1
+    assert arr.dispatch_due_hits(render_start, bridge, ring, 128) == 1
     arr.advance(timing_snapshot(capture_start + 256, 120.0, 0, 256.0 / 24000.0))
-    assert arr.dispatch_due_hits(capture_start + 256, render_start, bridge, ring, 256) == 1
+    assert arr.dispatch_due_hits(render_start, bridge, ring, 256) == 1
     for _ in 0u64..2 {
         assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
     }
     arr.advance(timing_snapshot(capture_start + 768, 120.0, 0, 768.0 / 24000.0))
-    assert arr.dispatch_due_hits(capture_start + 768, render_start + 256, bridge, ring, 512) == 2
+    assert arr.dispatch_due_hits(render_start + 256, bridge, ring, 512) == 2
     for _ in 0u64..4 {
         let _ = bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
     }
@@ -732,9 +732,8 @@ test "Absolute render timestamps survive 256 and 512 frame bursts and expire ski
     assert ring.try_push(bloodykit.audio_io.DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 2400 })
     arr.advance(timing_snapshot(resumed_capture, 120.0, 0, 0.5416667))
     assert arr.current_bar_index == 2
-    // Also expire an unsubmitted stale hit when render itself is held back.
     arr.queue[0].sample_time = capture_start + 10000
-    assert arr.dispatch_due_hits(resumed_capture, render_start + 896, bridge, ring, 128) == 0
+    assert arr.dispatch_due_hits(resumed_render, bridge, ring, 128) == 0
     assert arr.queue[0].sample_time > resumed_capture
     assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 0
     assert telemetry.try_pop() is .None
@@ -927,4 +926,175 @@ test "123 BPM preview keeps the current bar HUD flags until its own boundary" {
     let next_tick = std.f64.ceil(4.0 * bar_samples).to_u64()
     arr.advance(timing_snapshot(next_tick, bpm, 0, ((next_tick.to_f64() - 4.0 * bar_samples) / period).to_f32()))
     assert arr.snapshot().bar_index == 4 && !arr.snapshot().is_fill && !arr.snapshot().using_refinement
+}
+
+test "Late capture retains queued hits whose mapped render time is still ahead" {
+    let arr = LiveArranger.new()
+    let ring = bloodykit.audio_io.HitEventRing.new(32)
+    arr.set_enabled(true)
+    arr.advance(timing_snapshot(0, 120.0))
+    arr.queue.clear()
+    for when in [0u64, 4000u64] {
+        arr.queue.push(ScheduledHit {
+            bar_index: 0,
+            beat_pos: when.to_f32() / 24000.0,
+            timing_offset_samples: 0,
+            sample_time: when,
+            piece: .China,
+            velocity: 0.8,
+            is_fill: false,
+        })
+    }
+    arr.advance(timing_snapshot(200000, 120.0, 0, 1.0 / 3.0))
+    let bridge = RenderClockBridge.align(0, 1000)
+    assert arr.dispatch_due_hits(4500, bridge, ring, 128) == 0
+    assert arr.queue[0].sample_time == 4000
+    assert arr.dispatch_due_hits(4980, bridge, ring, 128) == 1
+    let .Some(hit) = ring.try_pop() else { assert false; return }
+    assert hit.piece == .China && hit.sample_offset == 5000
+    assert ring.try_pop() is .None
+}
+
+test "One hardware buffer of submissions leaves later hits available for tempo retiming" {
+    let arr = LiveArranger.new()
+    let ring = bloodykit.audio_io.HitEventRing.new(32)
+    let window = arranger_submission_window(1024)
+    assert window == 640
+    let bridge = RenderClockBridge.align(0, 10000)
+    arr.set_enabled(true)
+    arr.advance(timing_snapshot(0, 120.0))
+    let pivot = 48000u64
+    arr.queue.clear()
+    for delay in [64u64, 900u64] {
+        arr.queue.push(ScheduledHit {
+            bar_index: 0,
+            beat_pos: 2.0 + delay.to_f32() / 24000.0,
+            timing_offset_samples: 0,
+            sample_time: pivot + delay,
+            piece: .China,
+            velocity: 0.8,
+            is_fill: false,
+        })
+    }
+    assert arr.dispatch_due_hits(bridge.target(pivot), bridge, ring, window) == 1
+    let .Some(near) = ring.try_pop() else { assert false; return }
+    assert near.sample_offset == bridge.target(pivot + 64)
+    arr.advance(timing_snapshot(pivot, 140.0, 2))
+    assert arr.dispatch_due_hits(bridge.target(pivot + 512), bridge, ring, window) == 1
+    let .Some(retimed) = ring.try_pop() else { assert false; return }
+    assert retimed.sample_offset == bridge.target(pivot + 771)
+    assert ring.try_pop() is .None
+}
+
+test "Meter changes replace a submitted preview and preserve the first new-meter bar length" {
+    let arr = LiveArranger.new(.FourFour, .Rock)
+    let ring = bloodykit.audio_io.HitEventRing.new(256)
+    let ui_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let telemetry = bloodykit.audio_io.TelemetryRing.new(32)
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+    let boundary = 96000u64
+    let bridge = RenderClockBridge.align(0, 0)
+    arr.set_enabled(true)
+    arr.advance(timing_snapshot(0, 120.0))
+    assert arr.stage_refinement(PatternRefinement {
+        valid_bars: 4,
+        groove: .Some(BarPattern {
+            time_sig: .FourFour,
+            hits: [
+                PatternHit { beat_pos: 0.0, piece: .China, velocity: 0.9 },
+                PatternHit { beat_pos: 0.0125, piece: .Splash, velocity: 0.9 },
+            ],
+        }),
+    })
+    arr.advance(timing_snapshot(boundary - 128, 120.0, 3, 1.0 - 128.0 / 24000.0))
+    sampler.sample_clock = boundary - 128
+    assert arr.dispatch_due_hits(sampler.sample_clock, bridge, ring, 640) == 2
+    // A late tail hit from the preceding bar shares the pending render queue.
+    assert ring.try_push(bloodykit.audio_io.DrumHitEvent {
+        piece: .RideBell, velocity: 0.75, sample_offset: boundary + 12,
+    })
+    assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 0
+    assert ring.is_empty()
+
+    // The DSP has already changed its beat labeling. It must not rotate or
+    // shorten the first 3/4 bar, even when the reported phase differs by a beat.
+    arr.set_time_signature(.ThreeFour)
+    arr.advance(timing_snapshot(boundary, 120.0, 2, 0.0, .ThreeFour))
+    assert arr.current_time_sig == .ThreeFour
+    assert arr.current_bar_index == 1
+    assert (arr.anchor_bar_start_f - 96000.0).abs() < 1.0
+    assert (arr.current_bar_end_f - 168000.0).abs() < 1.0
+    assert !arr.snapshot().using_refinement
+    assert arr.dispatch_due_hits(sampler.sample_clock, bridge, ring, 640) > 0
+    let heard_downbeat = false
+    let heard_tail = false
+    for _ in 0u64..5 {
+        let _ = bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
+        while telemetry.try_pop() is .Some(hit) {
+            assert hit.piece != .China && hit.piece != .Splash
+            if hit.piece == .RideBell && hit.sample_time == boundary + 12 {
+                heard_tail = true
+            }
+            if hit.piece == .Kick && hit.sample_time < boundary + 256 {
+                heard_downbeat = true
+            }
+        }
+    }
+    assert heard_downbeat && heard_tail
+}
+
+test "Phase slews that cross a bar line settle it on the same observation" {
+    let arr = LiveArranger.new(.FourFour, .Rock)
+    arr.set_enabled(true)
+    arr.advance(timing_snapshot(0, 120.0))
+    arr.advance(timing_snapshot(95872, 120.0, 3, 1.0 - 128.0 / 24000.0))
+    let near = timing_snapshot(95998, 120.0, 0, 0.005)
+    arr.advance(near)
+    assert arr.snapshot().bar_index == 1
+    assert arr.anchor_bar_start_f <= 95998.0 && arr.current_bar_end_f > 95998.0
+    let settled = arr.snapshot()
+    arr.advance(near)
+    assert arr.snapshot() == settled
+
+    // A coarse capture hop can span the shortened whole-beat transition bar.
+    let rotated = LiveArranger.new(.FourFour, .Rock)
+    rotated.set_enabled(true)
+    rotated.advance(timing_snapshot(0, 120.0))
+    rotated.advance(timing_snapshot(168000, 120.0, 1))
+    assert rotated.snapshot().bar_index == 2
+    assert rotated.anchor_bar_start_f == 144000.0 && rotated.current_bar_end_f == 240000.0
+}
+
+test "Refinements cleared by a meter change cannot return on a meter round-trip" {
+    let arr = LiveArranger.new(.FourFour, .Rock)
+    arr.set_enabled(true)
+    arr.advance(timing_snapshot(0, 120.0))
+    assert arr.stage_refinement(PatternRefinement {
+        valid_bars: 16,
+        groove: .Some(BarPattern {
+            time_sig: .FourFour,
+            hits: [PatternHit { beat_pos: 0.0, piece: .China, velocity: 0.8 }],
+        }),
+    })
+    arr.advance(timing_snapshot(1, 120.0, 0, 1.0 / 24000.0))
+    arr.advance(timing_snapshot(96001, 120.0, 0, 1.0 / 24000.0))
+    assert arr.snapshot().using_refinement && arr.refinement_bars_left == 15
+
+    arr.set_time_signature(.ThreeFour)
+    arr.advance(timing_snapshot(192001, 120.0, 0, 1.0 / 24000.0, .ThreeFour))
+    assert arr.active_refinement.is_none() && arr.refinement_bars_left == 0
+    assert !arr.snapshot().using_refinement
+    assert arr.stage_refinement(PatternRefinement {
+        groove: .Some(BarPattern {
+            time_sig: .ThreeFour,
+            hits: [PatternHit { beat_pos: 0.0, piece: .Splash, velocity: 0.8 }],
+        }),
+    })
+    arr.set_time_signature(.FourFour)
+    assert arr.staged_refinement.is_none()
+    arr.advance(timing_snapshot(264001, 120.0, 0, 1.0 / 24000.0))
+    assert arr.current_time_sig == .FourFour && !arr.snapshot().using_refinement
+    assert arr.active_refinement.is_none()
 }

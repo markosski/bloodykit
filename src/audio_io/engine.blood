@@ -127,10 +127,11 @@ priv fn drain_arranger_ring(
 ) -> u64 {
     let triggered: u64 = 0
     let block_end = block_start + frames
+    arranger_events.reserve_render_block(block_end)
     let kept: u64 = 0
     for i in 0u64..pending.count {
         let ev = pending.hits[i]
-        if ev.generation != arranger_events.generation() {
+        if !arranger_events.is_current(ev) {
             continue
         }
         if ev.sample_offset < block_end {
@@ -143,7 +144,7 @@ priv fn drain_arranger_ring(
     pending.count = kept
     for _ in 0u64..arranger_events.capacity() {
         let .Some(ev) = arranger_events.try_peek() else { break }
-        if ev.generation != arranger_events.generation() {
+        if !arranger_events.is_current(ev) {
             let _ = arranger_events.try_pop()
         } else if ev.sample_offset < block_end {
             let _ = arranger_events.try_pop()

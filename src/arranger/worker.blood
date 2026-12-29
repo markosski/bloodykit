@@ -168,6 +168,13 @@ pub fn ArrangerSnapshotMailbox.try_read(mb: ArrangerSnapshotMailbox) -> Option<A
     .None
 }
 
+/// The playback target holds about two hardware buffers. Submit only one buffer
+/// plus a render quantum, capped at what one refill burst can generate.
+priv fn arranger_submission_window(playback_target: u64) -> u64 {
+    let max_refill = bloodykit.audio_io.MAX_REFILL_ITERS_PER_TICK * DISPATCH_WINDOW_SAMPLES
+    std.num.min(playback_target / 2 + DISPATCH_WINDOW_SAMPLES, max_refill)
+}
+
 /// Dedicated Live Groove Arranger worker task with **sole producer ownership** of
 /// `arranger_events: HitEventRing`.
 ///
@@ -213,6 +220,10 @@ pub fn run_arranger_worker(
         }
 
         let previous_capture = last_dsp_clock
+        if bridge is .Some(alignment) {
+            let render_sample = render_sample_clock.load(.Acquire)
+            arranger.expire_render_backlog(render_sample, alignment)
+        }
         if dsp_mailbox.try_read() is .Some(snap) && snap.reset_epoch == epoch {
             // advance() handles control or refinement replanning on duplicate clocks while
             // integrating feature scores and timing only when capture time advances.
@@ -223,15 +234,16 @@ pub fn run_arranger_worker(
         if arranger.machine.state == .PlayingAlong && dsp_control.epoch() == epoch {
             if last_dsp_clock is .Some(capture_sample) {
                 let render_sample = render_sample_clock.load(.Acquire)
-                // Cover a playback refill burst even when no new capture snapshot arrives.
-                let window = target_buffer_frames.load(.Acquire) + DISPATCH_WINDOW_SAMPLES
+                let playback_target = target_buffer_frames.load(.Acquire)
+                let window = arranger_submission_window(playback_target)
                 if bridge is .Some(alignment) && previous_capture != last_dsp_clock {
                     let mapped = alignment.target(capture_sample)
-                    let clock_gap = (mapped.to_i64() - render_sample.to_i64()).abs().to_u64()
-                    // Rebase after a discontinuity or accumulated duplex clock drift.
-                    // Normal one-buffer burst jitter leaves the mapping untouched.
-                    if clock_gap > window + bloodykit.audio_io.MAX_OVERDUE_TOLERANCE_SAMPLES {
-                        arranger_events.invalidate()
+                    let drift_limit = playback_target + DISPATCH_WINDOW_SAMPLES
+                        + bloodykit.audio_io.MAX_OVERDUE_TOLERANCE_SAMPLES
+                    // Rebase only when playback has overtaken capture. When playback
+                    // lags, mapped future hits still belong to its unrendered timeline.
+                    if render_sample > mapped && render_sample - mapped > drift_limit {
+                        arranger.expire_render_backlog(render_sample, alignment)
                         bridge = .None
                     }
                 }
@@ -239,7 +251,7 @@ pub fn run_arranger_worker(
                     bridge = .Some(RenderClockBridge.align(capture_sample, render_sample))
                 }
                 let _ = arranger.dispatch_due_hits(
-                    capture_sample, render_sample, bridge ?? RenderClockBridge {}, arranger_events, window,
+                    render_sample, bridge ?? RenderClockBridge {}, arranger_events, window,
                 )
             }
         } else if bridge.is_some() {

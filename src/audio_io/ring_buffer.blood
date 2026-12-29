@@ -143,6 +143,10 @@ pub fn SpscF32Ring.pop_slice(r: SpscF32Ring, mut dst: [f32]) -> u64 {
 // Lock-Free SPSC Ring Buffer for Scheduled Drum Hit Events
 // ============================================================================
 
+// Cancellation history uses monotonic revision watermarks. Reusing a bucket
+// cancels older revisions in that bucket, including ones from a stalled renderer.
+priv const BAR_REVISION_BUCKETS: u64 = 256
+
 /// Pre-allocated, lock-free SPSC ring buffer for `(piece, velocity, sample_offset)` events.
 pub struct HitEventRing {
     priv capacity: u64
@@ -152,6 +156,9 @@ pub struct HitEventRing {
     priv meta_slots: Vec<Atomic<u64>>
     priv offset_slots: Vec<Atomic<u64>>
     priv generation_slots: Vec<Atomic<u64>>
+    priv bar_revision_slots: Vec<Atomic<u64>>
+    priv cancelled_revisions: Vec<Atomic<u64>>
+    priv render_frontier_sample: Atomic<u64>
     priv generation: Atomic<u64>
 }
 
@@ -160,10 +167,16 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
     let meta_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let offset_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let generation_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let bar_revision_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let cancelled_revisions: Vec<Atomic<u64>> = Vec.with_capacity(BAR_REVISION_BUCKETS)
+    for _ in 0u64..BAR_REVISION_BUCKETS {
+        cancelled_revisions.push(Atomic.new(0u64))
+    }
     for _ in 0..cap {
         meta_slots.push(Atomic.new(0u64))
         offset_slots.push(Atomic.new(0u64))
         generation_slots.push(Atomic.new(0u64))
+        bar_revision_slots.push(Atomic.new(0u64))
     }
     HitEventRing {
         capacity: cap,
@@ -173,6 +186,9 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
         meta_slots,
         offset_slots,
         generation_slots,
+        bar_revision_slots,
+        cancelled_revisions,
+        render_frontier_sample: Atomic.new(0u64),
         generation: Atomic.new(0u64),
     }
 }
@@ -208,6 +224,29 @@ pub fn HitEventRing.generation(r: HitEventRing) -> u64 {
     r.generation.load(.Acquire)
 }
 
+/// Cancels a superseded preview without invalidating events from the current bar.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.cancel_bar_revision(r: HitEventRing, revision: u64) {
+    r.cancelled_revisions[revision % BAR_REVISION_BUCKETS].store(revision, .SeqCst)
+}
+
+/// Exclusive end of the latest block reserved by the consumer.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.render_frontier(r: HitEventRing) -> u64 {
+    r.render_frontier_sample.load(.SeqCst)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.reserve_render_block(r: HitEventRing, end: u64) {
+    r.render_frontier_sample.store(end, .SeqCst)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent) -> bool {
+    ev.generation == r.generation() && (ev.bar_revision == 0
+        || ev.bar_revision > r.cancelled_revisions[ev.bar_revision % BAR_REVISION_BUCKETS].load(.SeqCst))
+}
+
 @overflow(wrap)
 pub fn HitEventRing.try_push(r: HitEventRing, ev: DrumHitEvent) -> bool {
     let w = r.write_pos.value.load(.Relaxed)
@@ -219,6 +258,7 @@ pub fn HitEventRing.try_push(r: HitEventRing, ev: DrumHitEvent) -> bool {
     r.meta_slots[idx].store(pack_piece_velocity(ev.piece, ev.velocity), .Relaxed)
     r.offset_slots[idx].store(ev.sample_offset, .Relaxed)
     r.generation_slots[idx].store(ev.generation, .Relaxed)
+    r.bar_revision_slots[idx].store(ev.bar_revision, .Relaxed)
     r.write_pos.value.store(w + 1, .Release)
     true
 }
@@ -236,8 +276,9 @@ pub fn HitEventRing.try_peek(r: HitEventRing) -> Option<DrumHitEvent> {
     let meta = r.meta_slots[idx].load(.Relaxed)
     let sample_offset = r.offset_slots[idx].load(.Relaxed)
     let generation = r.generation_slots[idx].load(.Relaxed)
+    let bar_revision = r.bar_revision_slots[idx].load(.Relaxed)
     let (piece, velocity) = unpack_piece_velocity(meta)
-    .Some(DrumHitEvent { piece, velocity, sample_offset, generation })
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision })
 }
 
 @budget(max_heap_allocs: 0)
@@ -252,9 +293,10 @@ pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
     let meta = r.meta_slots[idx].load(.Relaxed)
     let sample_offset = r.offset_slots[idx].load(.Relaxed)
     let generation = r.generation_slots[idx].load(.Relaxed)
+    let bar_revision = r.bar_revision_slots[idx].load(.Relaxed)
     r.read_pos.value.store(rd + 1, .Release)
     let (piece, velocity) = unpack_piece_velocity(meta)
-    .Some(DrumHitEvent { piece, velocity, sample_offset, generation })
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision })
 }
 
 // ============================================================================

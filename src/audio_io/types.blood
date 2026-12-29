@@ -65,6 +65,7 @@ pub struct DrumHitEvent {
     /// UI block-relative offset or arranger absolute render timestamp, according to the ring.
     pub sample_offset: u64 = 0
     pub generation: u64 = 0
+    pub bar_revision: u64 = 0
 }
 
 /// Trigger telemetry emitted by audio render thread -> UI consumer.
