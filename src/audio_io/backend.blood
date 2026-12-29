@@ -12,6 +12,7 @@ pub service AudioBackend {
     fn read_capture(mut dst: [f32]) -> u64
     fn write_playback(src: [f32]) -> u64
     fn playback_buffered_frames() -> u64
+    fn capture_overruns() -> u64
 }
 
 /// Stateless null backend for headless tests and non-audio environments.
@@ -59,6 +60,7 @@ pub layer AudioBackend.Null: AudioBackend {
     fn read_capture(mut _dst: [f32]) -> u64 { 0 }
     fn write_playback(src: [f32]) -> u64 { src.len() / 2 }
     fn playback_buffered_frames() -> u64 { 0 }
+    fn capture_overruns() -> u64 { 0 }
 }
 
 /// Filters a device list to devices that have at least one input channel.

@@ -1550,3 +1550,96 @@ test "run_riff_dsp_worker completes a 2-bar take over lock-free RiffRenderLink a
         }
     }
 }
+
+test "RiffControl and run_riff_dsp_worker preserve same-tick Listen-then-Stop and Stop-then-Listen ordering" {
+    // 1. Same-tick Listen -> Stop before worker polls: Stop must NOT be lost.
+    let link = bloodykit.audio_io.RiffRenderLink.new(1024)
+    let ctrl = RiffControl.new(.FourFour)
+    let mailbox = RiffSnapshotMailbox.new()
+    let takes_out: std.sync.Channel<RiffTake> = std.sync.Channel.new(2)
+    defer std.sync.Channel.release(move takes_out)
+    let stop_flag = Atomic.new(false)
+
+    let req1 = ctrl.request_listen(.FourFour)
+    assert req1 == 1
+    ctrl.request_stop()
+
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                run_riff_dsp_worker(link, ctrl, mailbox, takes_out, stop_flag)
+            }
+
+            loop {
+                if mailbox.try_read() is .Some(snap) {
+                    if snap.arm_revision >= 1 {
+                        assert snap.stage == .Idle
+                        break
+                    }
+                }
+            }
+            assert link.read_command() is .Some(.Cancel { .. })
+
+            // 2. Same-tick Stop -> Listen: newer Listen must start cleanly.
+            ctrl.request_stop()
+            let req2 = ctrl.request_listen(.ThreeFour)
+            assert req2 == 2
+
+            loop {
+                if mailbox.try_read() is .Some(snap) {
+                    if snap.request_id == 2 && snap.stage == .Acquiring {
+                        assert snap.meter == .ThreeFour
+                        break
+                    }
+                }
+            }
+
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "RiffCaptureSession enforces 40 to 240 BPM octave boundaries on pending locks" {
+    // High-tempo lock (~140 BPM): Double-time (280 BPM > 240) must be disabled; Half-time (~70 BPM) allowed.
+    let fast_riff = render_humanized_riff(140.0, .FourFour, 0)
+    let fast_session = RiffCaptureSession.new(.FourFour)
+    let _ = fast_session.start_listen(1, .FourFour)
+    let pos: u64 = 0
+    let locked_fast = false
+    while pos + 256 <= fast_riff.len() {
+        let step = fast_session.push_capture_chunk(pos, fast_riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(arm) {
+            assert (arm.bpm - 140.0).abs() <= 2.5
+            locked_fast = true
+            break
+        }
+    }
+    assert locked_fast
+    assert !fast_session.can_apply_octave(.Double)
+    assert fast_session.apply_octave_correction(.Double) is .None
+    assert fast_session.can_apply_octave(.Half)
+    assert fast_session.apply_octave_correction(.Half) is .Some(.Arm(_))
+
+    // Low-tempo lock (~60 BPM): Half-time (30 BPM < 40) must be disabled; Double-time (~120 BPM) allowed.
+    let slow_riff = render_humanized_riff(60.0, .FourFour, 0)
+    let slow_session = RiffCaptureSession.new(.FourFour)
+    let _ = slow_session.start_listen(1, .FourFour)
+    pos = 0
+    let locked_slow = false
+    while pos + 256 <= slow_riff.len() {
+        let step = slow_session.push_capture_chunk(pos, slow_riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(arm) {
+            assert (arm.bpm - 60.0).abs() <= 2.0
+            locked_slow = true
+            break
+        }
+    }
+    assert locked_slow
+    assert !slow_session.can_apply_octave(.Half)
+    assert slow_session.apply_octave_correction(.Half) is .None
+    assert slow_session.can_apply_octave(.Double)
+    assert slow_session.apply_octave_correction(.Double) is .Some(.Arm(_))
+}

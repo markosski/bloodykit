@@ -237,7 +237,13 @@ static OSStatus bk_ca_input_cb(
         return noErr;
     }
     if (inNumberFrames > eng->input_scratch_frames) {
-        atomic_fetch_add_explicit(&eng->capture_overruns, 1u, memory_order_relaxed);
+        double hw_sr = eng->hw_input_sr > 0.0 ? eng->hw_input_sr : (double)BK_TARGET_SAMPLE_RATE;
+        double scaled = ((double)inNumberFrames * (double)BK_TARGET_SAMPLE_RATE) / hw_sr;
+        uint64_t dropped = (scaled > 0.0 && isfinite(scaled)) ? (uint64_t)(scaled + 0.5) : (uint64_t)inNumberFrames;
+        if (dropped == 0u) {
+            dropped = (uint64_t)inNumberFrames;
+        }
+        atomic_fetch_add_explicit(&eng->capture_overruns, dropped, memory_order_relaxed);
         return noErr;
     }
 
@@ -694,7 +700,8 @@ static uint32_t bk_get_device_latency_engine_frames(
         && streams_size >= (UInt32)sizeof(AudioStreamID)) {
         AudioStreamID *streams = (AudioStreamID *)malloc(streams_size);
         if (streams) {
-            if (AudioObjectGetPropertyData(dev_id, &streams_addr, 0u, NULL, &streams_size, streams) == noErr) {
+            if (AudioObjectGetPropertyData(dev_id, &streams_addr, 0u, NULL, &streams_size, streams) == noErr
+                && streams_size >= (UInt32)sizeof(AudioStreamID)) {
                 UInt32 stream_lat = 0u;
                 UInt32 slat_size = (UInt32)sizeof(stream_lat);
                 AudioObjectPropertyAddress slat_addr = {
@@ -714,6 +721,9 @@ static uint32_t bk_get_device_latency_engine_frames(
     double scaled = ((double)hw_frames * (double)BK_TARGET_SAMPLE_RATE) / sr;
     if (!(scaled > 0.0) || !isfinite(scaled)) {
         return 0u;
+    }
+    if (scaled >= (double)UINT32_MAX) {
+        return UINT32_MAX;
     }
     return (uint32_t)(scaled + 0.5);
 }
@@ -1320,6 +1330,16 @@ uint64_t bk_ca_playback_buffered_frames(uint64_t handle) {
         return 0u;
     }
     return bk_playback_ring_buffered_safe(&eng->playback_ring);
+}
+
+// Lock-free, read-only atomic getter safe from the audio render worker thread.
+// Does NOT touch input_peak_bits, input_rms_bits, or any non-atomic stream fields.
+uint64_t bk_ca_capture_overruns(uint64_t handle) {
+    BkCoreAudioEngine *eng = (BkCoreAudioEngine *)(uintptr_t)handle;
+    if (!eng) {
+        return 0u;
+    }
+    return atomic_load_explicit(&eng->capture_overruns, memory_order_acquire);
 }
 
 #endif // __APPLE__

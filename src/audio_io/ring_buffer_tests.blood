@@ -942,3 +942,156 @@ test "RiffRenderLink and RiffCaptureRing round-trip commands, schedules, and tim
     assert s2 == 110 && n2 == 3
     assert (out[0] - 0.5).abs() < 0.0001 && (out[2] - 0.7).abs() < 0.0001
 }
+
+priv layer MockRiffBackend(
+    status_calls: Atomic<u64>,
+    backend_overruns: Atomic<u64>,
+    capture_phase: Atomic<u64>,
+): AudioBackend {
+    fn list_devices() -> Vec<AudioDeviceInfo> { [] }
+    fn start(_config: StreamConfig) -> () fails { AudioError } {}
+    fn stop() -> () {}
+    fn status() -> StreamStatus {
+        let _ = status_calls.fetch_add(1, .AcqRel)
+        StreamStatus { running: true, input_active: true, output_active: true }
+    }
+    fn read_capture(mut dst: [f32]) -> u64 {
+        let ph = capture_phase.load(.Acquire)
+        if ph == 0 && dst.len() >= 128 {
+            for i in 0u64..128 { dst[i] = 0.25 }
+            // Inject a 512-frame backend overrun immediately after chunk 1.
+            backend_overruns.store(512, .Release)
+            capture_phase.store(1, .Release)
+            return 128
+        }
+        if ph == 1 && dst.len() >= 128 {
+            for i in 0u64..128 { dst[i] = 0.75 }
+            capture_phase.store(2, .Release)
+            return 128
+        }
+        0
+    }
+    fn write_playback(src: [f32]) -> u64 { src.len() / 2 }
+    fn playback_buffered_frames() -> u64 { 0 }
+    fn capture_overruns() -> u64 { backend_overruns.load(.Acquire) }
+}
+
+priv fn run_mock_riff_render_test(
+    status_calls: Atomic<u64>,
+    backend_overruns: Atomic<u64>,
+    capture_phase: Atomic<u64>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    provide { MockRiffBackend(status_calls, backend_overruns, capture_phase) } {
+        let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+        let handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move handoff)
+        let _ = handoff.try_send(move sampler)
+
+        let ui_events = HitEventRing.new(32)
+        let arranger_events = HitEventRing.new(32)
+        let telemetry = TelemetryRing.new(32)
+        let capture = SpscF32Ring.new(4096)
+        let riff_link = RiffRenderLink.new(4096)
+        let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move kit_swap)
+        let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move kit_retire)
+        let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+        let render_clock = Atomic.new(0u64)
+        let drops = Atomic.new(0u64)
+        let stop_flag = Atomic.new(false)
+
+        // Start with stream inactive -> RiffArm must be rejected (timing.active == false).
+        riff_link.set_stream_state(false, 512)
+        riff_link.publish_command(.Arm(RiffArm {
+            request_id: 1,
+            arm_revision: 1,
+            meter: .FourFour,
+            bpm: 120.0,
+            period: 24000.0,
+            downbeat_capture: 0,
+        }))
+
+        scope {
+            let worker = fork {
+                if handoff.try_recv() is .Ok(ws) {
+                    run_audio_render_loop_with_riff(
+                        move ws,
+                        ui_events,
+                        arranger_events,
+                        telemetry,
+                        capture,
+                        riff_link,
+                        kit_swap,
+                        kit_retire,
+                        target_buf,
+                        render_clock,
+                        drops,
+                        stop_flag,
+                    )
+                }
+            }
+
+            // 1. Wait for Rejected reply while stream_active == false.
+            loop {
+                if riff_link.read_schedule() is .Some(.Rejected { request_id: 1, arm_revision: 1 }) {
+                    break
+                }
+            }
+
+            // 2. Activate stream with 512-frame duplex latency -> arm rev 2 must schedule.
+            riff_link.set_stream_state(true, 512)
+            riff_link.publish_command(.Arm(RiffArm {
+                request_id: 1,
+                arm_revision: 2,
+                meter: .FourFour,
+                bpm: 120.0,
+                period: 24000.0,
+                downbeat_capture: 0,
+            }))
+            let scheduled_grid: Option<RiffGrid> = .None
+            loop {
+                if riff_link.read_schedule() is .Some(.Scheduled(g)) {
+                    if g.arm_revision == 2 {
+                        scheduled_grid = .Some(g)
+                        break
+                    }
+                }
+            }
+            let .Some(grid) = scheduled_grid else { assert false; return }
+            assert grid.capture_start >= 512
+
+            // 3. Wait for both capture chunks to be drained and verify immediate 512-frame overrun gap.
+            loop {
+                if capture_phase.load(.Acquire) >= 2 && riff_link.capture.len() >= 256 {
+                    break
+                }
+            }
+
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+
+            let out: Vec<f32> = Vec.filled(256, 0.0f32)
+            let (s1, n1) = riff_link.capture.pop(mut out)
+            assert s1 == 0 && n1 == 128
+            assert (out[0] - 0.25).abs() < 0.001
+
+            let (s2, n2) = riff_link.capture.pop(mut out)
+            // Chunk 2 must start at 128 + 512 = 640 (overrun detected on the very next drain).
+            assert s2 == 640 && n2 == 128
+            assert (out[0] - 0.75).abs() < 0.001
+
+            // AudioBackend.status() must NEVER be called from the render worker thread.
+            assert status_calls.load(.Acquire) == 0
+        }
+    }
+}
+
+test "run_audio_render_loop_with_riff never calls status, polls overruns immediately, and honors stream_active" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let status_calls = Atomic.new(0u64)
+        let backend_overruns = Atomic.new(0u64)
+        let capture_phase = Atomic.new(0u64)
+        run_mock_riff_render_test(status_calls, backend_overruns, capture_phase)
+    }
+}

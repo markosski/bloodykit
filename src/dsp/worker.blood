@@ -293,6 +293,7 @@ priv const RIFF_SNAPSHOT_WORDS: u64 = 9
 pub struct RiffControl {
     priv listen_req_id: Atomic<u64>
     priv listen_meter_code: Atomic<u32>
+    priv stopped_req_id: Atomic<u64>
     priv stop_epoch: Atomic<u64>
     priv octave_seq: Atomic<u64>
     priv reset_epoch: Atomic<u64>
@@ -302,6 +303,7 @@ pub fn RiffControl.new(initial_meter: bloodykit.music.TimeSignature) -> RiffCont
     RiffControl {
         listen_req_id: Atomic.new(0u64),
         listen_meter_code: Atomic.new(initial_meter.to_code()),
+        stopped_req_id: Atomic.new(0u64),
         stop_epoch: Atomic.new(0u64),
         octave_seq: Atomic.new(0u64),
         reset_epoch: Atomic.new(0u64),
@@ -316,9 +318,12 @@ pub fn RiffControl.request_listen(ctrl: RiffControl, meter: bloodykit.music.Time
     ctrl.listen_req_id.fetch_add(1, .AcqRel) + 1
 }
 
-/// Cancels any active Listen, click, or 2-bar capture.
+/// Cancels any active Listen, click, or 2-bar capture, recording the latest `listen_req_id`
+/// covered by this Stop so a same-tick `Listen -> Stop` sequence can never be lost.
 @budget(max_heap_allocs: 0)
 pub fn RiffControl.request_stop(ctrl: RiffControl) {
+    let cur_listen = ctrl.listen_req_id.load(.Acquire)
+    ctrl.stopped_req_id.store(cur_listen, .Release)
     let _ = ctrl.stop_epoch.fetch_add(1, .AcqRel)
 }
 
@@ -460,10 +465,18 @@ pub fn run_riff_dsp_worker(
     while !stop_flag.load(.Acquire) {
         let dirty = false
 
-        // 1. Handle Stop requests before new Listen requests.
+        // 1. Handle Stop & Listen in causal order using `stopped_req_id` so a same-tick
+        //    `Listen -> Stop` never loses the Stop, and `Stop -> Listen` starts the newer Listen.
         let cur_stop = control.stop_epoch.load(.Acquire)
+        let cur_stopped_id = control.stopped_req_id.load(.Acquire)
+        let cur_listen = control.listen_req_id.load(.Acquire)
+
         if cur_stop != last_stop_epoch {
             last_stop_epoch = cur_stop
+            if cur_stopped_id >= cur_listen {
+                // Stop occurred at or after the latest Listen request: supersede it cleanly.
+                last_listen_id = cur_listen
+            }
             let cmd = session.stop()
             if !(cmd is .None) {
                 riff_link.publish_command(cmd)
@@ -482,9 +495,8 @@ pub fn run_riff_dsp_worker(
             dirty = true
         }
 
-        // 3. Handle new Listen requests (monotonic request_id).
-        let cur_listen = control.listen_req_id.load(.Acquire)
-        if cur_listen > last_listen_id {
+        // 3. Handle new Listen requests strictly newer than both `last_listen_id` and `stopped_req_id`.
+        if cur_listen > last_listen_id && cur_listen > cur_stopped_id {
             last_listen_id = cur_listen
             let meter = bloodykit.music.TimeSignature.from_code(control.listen_meter_code.load(.Acquire))
             let cmd = session.start_listen(cur_listen, meter)

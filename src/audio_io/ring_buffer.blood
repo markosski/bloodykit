@@ -612,6 +612,8 @@ pub struct RiffRenderLink {
     pub request: RiffMailbox
     pub schedule: RiffMailbox
     pub level: Atomic<u32>
+    pub duplex_latency_frames: Atomic<u64>
+    pub stream_active: Atomic<bool>
     pub capture: RiffCaptureRing
 }
 
@@ -620,8 +622,25 @@ pub fn RiffRenderLink.new(capacity: u64) -> RiffRenderLink {
         request: RiffMailbox.new(),
         schedule: RiffMailbox.new(),
         level: Atomic.new(MetronomeSettings {}.effective_gain().to_bits()),
+        duplex_latency_frames: Atomic.new(0u64),
+        stream_active: Atomic.new(false),
         capture: RiffCaptureRing.new(capacity),
     }
+}
+
+/// Control-thread helper: publishes stream active state (`running && input_active`) and
+/// duplex hardware latency frames lock-free for the audio render thread so the render
+/// thread never calls `AudioBackend.status()`.
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.set_stream_timing(link: RiffRenderLink, status: StreamStatus) {
+    link.duplex_latency_frames.store(status.duplex_latency_frames(), .Release)
+    link.stream_active.store(status.running && status.input_active, .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.set_stream_state(link: RiffRenderLink, active: bool, duplex_latency_frames: u64) {
+    link.duplex_latency_frames.store(duplex_latency_frames, .Release)
+    link.stream_active.store(active, .Release)
 }
 
 @budget(max_heap_allocs: 0)

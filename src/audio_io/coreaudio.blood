@@ -51,9 +51,9 @@ priv struct RawStreamStatus {
 
 /// Thin FFI binding to `c/coreaudio_shim.c` (macOS AUHAL).
 /// Marked `shareable` because ring buffer I/O (`read_capture`, `write_playback`,
-/// `playback_buffered_frames`) uses strictly SPSC C11 atomics on fixed inline storage,
-/// while control operations (`start`, `stop`, `get_status`, device enumeration) run on
-/// the control thread and preserve SPSC cursor ownership across reconfigurations.
+/// `playback_buffered_frames`, `capture_overruns`) uses strictly SPSC/read-only C11 atomics on
+/// fixed inline storage, while control operations (`start`, `stop`, `get_status`, device
+/// enumeration) run on the control thread and preserve SPSC cursor ownership across reconfigurations.
 pub shareable extern service CoreAudioShim {
     fn create() -> u64 = "bk_ca_create"
     fn destroy(handle: u64) -> () = "bk_ca_destroy"
@@ -71,6 +71,7 @@ pub shareable extern service CoreAudioShim {
     fn read_capture(handle: u64, mut dst: [f32]) -> u64 = "bk_ca_read_capture"
     fn write_playback(handle: u64, src: [f32]) -> u64 = "bk_ca_write_playback"
     fn playback_buffered_frames(handle: u64) -> u64 = "bk_ca_playback_buffered_frames"
+    fn capture_overruns(handle: u64) -> u64 = "bk_ca_capture_overruns"
 }
 
 priv fn decode_device_name(raw: [u8; 128], raw_len: u32) -> str {
@@ -204,5 +205,12 @@ pub layer AudioBackend.CoreAudio: AudioBackend needs { CoreAudioShim } {
             return 0
         }
         CoreAudioShim.playback_buffered_frames(handle)
+    }
+
+    fn capture_overruns() -> u64 {
+        if handle == 0 {
+            return 0
+        }
+        CoreAudioShim.capture_overruns(handle)
     }
 }
