@@ -1,15 +1,51 @@
 namespace bloodykit.audio_io
 
-/// Target playback ring pre-fill (stereo frames at 48 kHz; 384 frames = 8.0 ms headroom).
-pub const TARGET_PLAYBACK_BUFFER_FRAMES: u64 = 384
+/// Minimum playback ring pre-fill (stereo frames at 48 kHz; 384 frames = 8.0 ms headroom).
+pub const MIN_TARGET_PLAYBACK_BUFFER_FRAMES: u64 = 384
+
+/// Safe upper bound for dynamic playback ring target (well below CoreAudio's 16384-frame ring).
+pub const MAX_TARGET_PLAYBACK_BUFFER_FRAMES: u64 = 8192
 
 /// Render quantum per iteration on the audio render thread (128 stereo frames = 2.67 ms).
 pub const RENDER_QUANTUM_FRAMES: u64 = 128
+
+/// Maximum playback refill iterations per outer render-loop tick (prevents spinning under Null backend).
+pub const MAX_REFILL_ITERS_PER_TICK: u64 = 16
+
+/// Maximum capture drain iterations per outer render-loop tick.
+pub const MAX_CAPTURE_DRAIN_ITERS_PER_TICK: u64 = 32
+
+/// Computes the dynamic playback ring target (in 48 kHz stereo frames) from actual stream status:
+/// `clamp(max(384, ceil(buffer_frames * 48000 / hw_output_sr) * 2), 384, MAX_TARGET_PLAYBACK_BUFFER_FRAMES)`.
+/// This prevents continuous underruns on >384-frame hardware buffers (e.g., 512-frame Bluetooth/HDMI).
+pub fn target_playback_buffer_frames(status: StreamStatus) -> u64 {
+    let hw_buf = if status.buffer_frames > 0 {
+        status.buffer_frames.to_u64()
+    } else {
+        MIN_BUFFER_FRAMES.to_u64()
+    }
+    let hw_sr = if status.hw_output_sample_rate > 0 {
+        status.hw_output_sample_rate.to_u64()
+    } else {
+        ENGINE_SAMPLE_RATE.to_u64()
+    }
+    let buf_at_48k = (hw_buf * ENGINE_SAMPLE_RATE.to_u64() + hw_sr - 1) / hw_sr
+    let doubled = buf_at_48k * 2
+    if doubled < MIN_TARGET_PLAYBACK_BUFFER_FRAMES {
+        MIN_TARGET_PLAYBACK_BUFFER_FRAMES
+    } else if doubled > MAX_TARGET_PLAYBACK_BUFFER_FRAMES {
+        MAX_TARGET_PLAYBACK_BUFFER_FRAMES
+    } else {
+        doubled
+    }
+}
 
 /// Drains pending scheduled drum hit events from `events`, triggers them on `sampler`,
 /// publishes `HitTelemetry` to `telemetry`, and renders one interleaved stereo block
 /// into `mix_buf[0 .. frames * 2]`.
 ///
+/// Note: In Phase 1, `DrumHitEvent.sample_offset` is interpreted as a sub-block offset
+/// in `[0, frames)` (values `>= frames` are clamped to `frames - 1`).
 /// Real-time discipline: ZERO heap allocations, ZERO locks.
 pub fn render_block_with_rings(
     mut sampler: bloodykit.kit.Sampler,
@@ -45,29 +81,53 @@ pub fn render_block_with_rings(
 }
 
 /// Runs the dedicated audio render & capture pump loop until `stop_flag` becomes `true`.
-/// Keeps `AudioBackend`'s lock-free playback ring topped up with rendered drum blocks
-/// and forwards captured mono input frames into `capture_ring`.
+/// Keeps `AudioBackend`'s lock-free playback ring topped up to `target_buffer_frames`,
+/// drains captured mono frames into `capture_ring` (accounting drops in `capture_drops`),
+/// and bounds per-tick work so virtual/null backends never spin indefinitely.
 pub fn run_audio_render_loop(
     move sampler: bloodykit.kit.Sampler,
     events: HitEventRing,
     telemetry: TelemetryRing,
     capture_ring: SpscF32Ring,
+    target_buffer_frames: Atomic<u64>,
+    capture_drops: Atomic<u64>,
     stop_flag: Atomic<bool>,
 ) needs { AudioBackend, std.sys.Clock } {
     let mix_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 2, 0.0f32)
     let cap_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 4, 0.0f32)
 
     while !stop_flag.load(.Acquire) {
-        // Drain captured mono audio from OS backend into the lock-free capture SPSC ring.
-        let cap_n = AudioBackend.read_capture(mut cap_buf)
-        if cap_n > 0 {
+        // Drain captured mono audio from OS backend until empty (bounded per tick).
+        for _ in 0u64..MAX_CAPTURE_DRAIN_ITERS_PER_TICK {
+            if stop_flag.load(.Acquire) {
+                break
+            }
+            let cap_n = AudioBackend.read_capture(mut cap_buf)
+            if cap_n == 0 {
+                break
+            }
             let cap_slice = cap_buf.view_of()[0..cap_n]
-            let _ = capture_ring.push_slice(cap_slice)
+            let pushed = capture_ring.push_slice(cap_slice)
+            if pushed < cap_n {
+                let _ = capture_drops.fetch_add(cap_n - pushed, .Relaxed)
+            }
         }
 
-        // Render drum blocks until playback ring meets low-latency target fill.
-        let rendered_any = false
-        while AudioBackend.playback_buffered_frames() < TARGET_PLAYBACK_BUFFER_FRAMES {
+        // Render drum blocks until playback ring meets dynamic target fill, bounded per tick.
+        let raw_target = target_buffer_frames.load(.Relaxed)
+        let clamped_target = if raw_target < MIN_TARGET_PLAYBACK_BUFFER_FRAMES {
+            MIN_TARGET_PLAYBACK_BUFFER_FRAMES
+        } else if raw_target > MAX_TARGET_PLAYBACK_BUFFER_FRAMES {
+            MAX_TARGET_PLAYBACK_BUFFER_FRAMES
+        } else {
+            raw_target
+        }
+
+        let refill_iters: u64 = 0
+        while !stop_flag.load(.Acquire)
+            && refill_iters < MAX_REFILL_ITERS_PER_TICK
+            && AudioBackend.playback_buffered_frames() < clamped_target
+        {
             let _ = render_block_with_rings(
                 mut sampler,
                 events,
@@ -76,13 +136,13 @@ pub fn run_audio_render_loop(
                 RENDER_QUANTUM_FRAMES,
             )
             let written = AudioBackend.write_playback(mix_buf)
-            rendered_any = true
+            refill_iters += 1
             if written < RENDER_QUANTUM_FRAMES {
                 break
             }
         }
 
-        if !rendered_any {
+        if !stop_flag.load(.Acquire) && (refill_iters == 0 || refill_iters >= MAX_REFILL_ITERS_PER_TICK) {
             std.time.sleep(std.time.millis(1))
         }
     }

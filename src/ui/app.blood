@@ -36,13 +36,13 @@ pub struct UiState {
     pub selected_input_channel: u32 = 0
     pub selected_output_idx: u64 = 0
     pub buffer_frames: u32 = bloodykit.audio_io.MIN_BUFFER_FRAMES
+    pub active_config: bloodykit.audio_io.StreamConfig = bloodykit.audio_io.StreamConfig {}
     pub status: bloodykit.audio_io.StreamStatus = bloodykit.audio_io.StreamStatus {}
     pub kit_name: str = "BloodyKit Synth (Built-in)"
     pub last_hit_piece: Option<bloodykit.kit.DrumPiece> = .None
     pub last_hit_velocity: f32 = 0.0
     pub total_hits: u64 = 0
     pub last_error: str = ""
-    pub poll_scheduled: bool = false
 }
 
 /// Builds initial `UiState` from enumerated devices, defaulting to the OS default input/output devices.
@@ -69,7 +69,7 @@ pub fn UiState.from_devices(
         }
     }
 
-    UiState {
+    let st = UiState {
         input_devices: in_devs,
         output_devices: out_devs,
         selected_input_idx: sel_in,
@@ -85,20 +85,17 @@ pub fn UiState.from_devices(
         status,
         kit_name: kit_name.clone(),
     }
+    st.active_config = st.current_config()
+    st
 }
 
 /// Replaces device lists after a refresh while preserving currently selected device IDs when possible.
-pub fn UiState.sync_devices(mut s: UiState, devices: [bloodykit.audio_io.AudioDeviceInfo]) {
-    let prev_in_id: u32 = if s.selected_input_idx < s.input_devices.len() {
-        s.input_devices[s.selected_input_idx].id
-    } else {
-        0
-    }
-    let prev_out_id: u32 = if s.selected_output_idx < s.output_devices.len() {
-        s.output_devices[s.selected_output_idx].id
-    } else {
-        0
-    }
+/// Returns `true` if the selected input device, input channel, or output device changed (for example,
+/// when a previously active device was unplugged and audio should be reconfigured).
+pub fn UiState.sync_devices(mut s: UiState, devices: [bloodykit.audio_io.AudioDeviceInfo]) -> bool {
+    let prev_cfg = s.current_config()
+    let prev_in_id = prev_cfg.input_device_id
+    let prev_out_id = prev_cfg.output_device_id
 
     s.input_devices = bloodykit.audio_io.input_devices(devices)
     s.output_devices = bloodykit.audio_io.output_devices(devices)
@@ -137,6 +134,7 @@ pub fn UiState.sync_devices(mut s: UiState, devices: [bloodykit.audio_io.AudioDe
         }
     }
     s.selected_output_idx = next_out
+    s.current_config() != prev_cfg
 }
 
 /// Returns the channel count of the currently selected input device (at least 1 when unknown).
@@ -177,17 +175,17 @@ pub fn UiState.record_telemetry(mut s: UiState, tel: bloodykit.audio_io.HitTelem
 }
 
 /// Pure state transition function returning a `UiAction` for the host/audio layer.
-pub fn update_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> UiAction {
+/// Note: `total_hits` is incremented exclusively via `record_telemetry` (canonical audio-thread
+/// truth) so pad clicks are never double-counted.
+pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) -> UiAction {
     match move msg {
         .HitPad { piece } => {
             s.last_hit_piece = .Some(piece)
-            s.last_hit_velocity = DEFAULT_PAD_VELOCITY
-            s.total_hits += 1
             .TriggerHit { piece, velocity: DEFAULT_PAD_VELOCITY }
         }
         .PrevInputDevice => {
             let n = s.input_devices.len()
-            if n > 0 {
+            if n > 1 {
                 s.selected_input_idx = if s.selected_input_idx == 0 { n - 1 } else { s.selected_input_idx - 1 }
                 s.selected_input_channel = 0
                 .Reconfigure { config: s.current_config() }
@@ -197,7 +195,7 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -
         }
         .NextInputDevice => {
             let n = s.input_devices.len()
-            if n > 0 {
+            if n > 1 {
                 s.selected_input_idx = (s.selected_input_idx + 1) % n
                 s.selected_input_channel = 0
                 .Reconfigure { config: s.current_config() }
@@ -229,7 +227,7 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -
         }
         .PrevOutputDevice => {
             let n = s.output_devices.len()
-            if n > 0 {
+            if n > 1 {
                 s.selected_output_idx = if s.selected_output_idx == 0 { n - 1 } else { s.selected_output_idx - 1 }
                 .Reconfigure { config: s.current_config() }
             } else {
@@ -238,7 +236,7 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -
         }
         .NextOutputDevice => {
             let n = s.output_devices.len()
-            if n > 0 {
+            if n > 1 {
                 s.selected_output_idx = (s.selected_output_idx + 1) % n
                 .Reconfigure { config: s.current_config() }
             } else {
@@ -254,11 +252,7 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -
             .Reconfigure { config: s.current_config() }
         }
         .RefreshDevices => .RefreshDevices
-        .PollStatus => {
-            s.poll_scheduled = true
-            cmds.after(std.time.millis(50), .PollStatus)
-            .PollStatus
-        }
+        .PollStatus => .PollStatus
     }
 }
 
@@ -407,6 +401,16 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
         "Last Hit: None"
     }
 
+    let buf_label = if s.status.running && s.status.buffer_frames > 0 {
+        if s.status.buffer_frames != s.buffer_frames {
+            "Buf: ${s.status.buffer_frames} f (req ${s.buffer_frames})"
+        } else {
+            "Buf: ${s.status.buffer_frames} f"
+        }
+    } else {
+        "Buf: ${s.buffer_frames} f"
+    }
+
     v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
         // Header & status strip
         v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -416,7 +420,7 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
             }
             v.row("status_pills", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
                 v.label_styled("Rate: ${s.status.sample_rate} Hz", value_st)
-                v.button_styled("buf_toggle", "Buf: ${s.buffer_frames} f", ctrl_btn_st, .ToggleBufferFrames)
+                v.button_styled("buf_toggle", buf_label, ctrl_btn_st, .ToggleBufferFrames)
                 v.label_styled(sig_label, sig_style)
             }
         }

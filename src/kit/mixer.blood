@@ -23,6 +23,7 @@ pub struct Voice {
     pub age: u64 = 0
     pub choke_group: u32 = 0
     pub choking: bool = false
+    pub choke_delay_frames: u32 = 0
     pub choke_fade_remaining: u32 = 0
     pub choke_fade_total: u32 = CHOKE_FADE_FRAMES
 }
@@ -78,24 +79,33 @@ pub fn Sampler.choking_voice_count(s: Sampler) -> u64 {
 }
 
 /// Initiates a smooth click-free choke fade-out on all active voices whose `choke_group`
-/// matches `group_mask`.
-pub fn Sampler.choke_mask(mut s: Sampler, group_mask: u32) {
+/// matches `group_mask`, starting after `delay_frames` samples.
+pub fn Sampler.choke_mask_at(mut s: Sampler, group_mask: u32, delay_frames: u32) {
     if group_mask == 0 {
         return
     }
     for i in 0..s.voices.len() {
         let v = s.voices[i]
-        if v.active && v.choke_group != CHOKE_GROUP_NONE {
+        if v.active && v.choke_group != CHOKE_GROUP_NONE && v.delay_frames <= delay_frames {
             let bit = choke_bit(v.choke_group)
             if (group_mask & bit) != 0 {
                 if !v.choking {
                     s.voices[i].choking = true
+                    s.voices[i].choke_delay_frames = delay_frames
                     s.voices[i].choke_fade_remaining = CHOKE_FADE_FRAMES
                     s.voices[i].choke_fade_total = CHOKE_FADE_FRAMES
+                } else if delay_frames < v.choke_delay_frames {
+                    // An earlier choke in the same block supersedes a later pending choke.
+                    s.voices[i].choke_delay_frames = delay_frames
                 }
             }
         }
     }
+}
+
+/// Initiates an immediate smooth click-free choke fade-out on all active voices matching `group_mask`.
+pub fn Sampler.choke_mask(mut s: Sampler, group_mask: u32) {
+    s.choke_mask_at(group_mask, 0)
 }
 
 /// Initiates a smooth choke fade-out on all active voices in `group_id` (e.g., cymbal grab).
@@ -165,9 +175,9 @@ pub fn Sampler.trigger_at(mut s: Sampler, piece: DrumPiece, velocity: f32, delay
         return false
     }
 
-    // Apply choke groups before activating the new voice so the new voice itself is not choked.
+    // Apply choke groups at the triggering voice's exact sub-block offset before activating it.
     if chokes_mask != 0 {
-        s.choke_mask(chokes_mask)
+        s.choke_mask_at(chokes_mask, delay_frames)
     }
 
     // Round-robin selection (zero alloc, flat pre-allocated table).
@@ -197,6 +207,7 @@ pub fn Sampler.trigger_at(mut s: Sampler, piece: DrumPiece, velocity: f32, delay
         age: s.trigger_seq,
         choke_group,
         choking: false,
+        choke_delay_frames: 0,
         choke_fade_remaining: 0,
         choke_fade_total: CHOKE_FADE_FRAMES,
     }
@@ -248,6 +259,7 @@ pub fn Sampler.render_block(mut s: Sampler, mut out_stereo: [f32], frames: u64) 
         let cursor = v.cursor
         let delay = v.delay_frames
         let choking = v.choking
+        let choke_delay = v.choke_delay_frames
         let fade_rem = v.choke_fade_remaining
         let fade_tot_f = if v.choke_fade_total > 0 { v.choke_fade_total.to_f32() } else { 1.0 }
         let gl = v.gain_l
@@ -257,6 +269,9 @@ pub fn Sampler.render_block(mut s: Sampler, mut out_stereo: [f32], frames: u64) 
         for fi in 0..frames {
             if delay > 0 {
                 delay -= 1
+                if choking && choke_delay > 0 {
+                    choke_delay -= 1
+                }
                 continue
             }
             if cursor >= total_frames {
@@ -265,16 +280,20 @@ pub fn Sampler.render_block(mut s: Sampler, mut out_stereo: [f32], frames: u64) 
             }
 
             let env: f32 = if choking {
-                if fade_rem == 0 {
+                if choke_delay > 0 {
+                    choke_delay -= 1
+                    1.0
+                } else if fade_rem == 0 {
                     still_active = false
                     break
+                } else {
+                    let e = fade_rem.to_f32() / fade_tot_f
+                    fade_rem -= 1
+                    if fade_rem == 0 {
+                        still_active = false
+                    }
+                    e
                 }
-                let e = fade_rem.to_f32() / fade_tot_f
-                fade_rem -= 1
-                if fade_rem == 0 {
-                    still_active = false
-                }
-                e
             } else {
                 1.0
             }
@@ -294,6 +313,7 @@ pub fn Sampler.render_block(mut s: Sampler, mut out_stereo: [f32], frames: u64) 
         }
         s.voices[vi].cursor = cursor
         s.voices[vi].delay_frames = delay
+        s.voices[vi].choke_delay_frames = choke_delay
         s.voices[vi].choke_fade_remaining = fade_rem
         s.voices[vi].active = still_active
     }

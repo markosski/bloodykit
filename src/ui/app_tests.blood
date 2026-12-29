@@ -62,6 +62,7 @@ test "headless pkg/ui renders all 18 pads and selectors, and pad clicks trigger 
     let shell = ui.FakeShell {}
     let text = ui.OutlineText {}
     let event_ring = bloodykit.audio_io.HitEventRing.new(64)
+    let telemetry_ring = bloodykit.audio_io.TelemetryRing.new(64)
     let reconfig_count = Atomic.new(0u64)
 
     let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
@@ -100,16 +101,10 @@ test "headless pkg/ui renders all 18 pads and selectors, and pad clicks trigger 
         )
     }
 
-    assert state.total_hits == 5
+    // Clicking pads enqueues events without prematurely incrementing total_hits (canonical source is HitTelemetry)
+    assert state.total_hits == 0
     assert state.last_hit_piece is .Some(.Crash1)
     assert event_ring.len() == 5
-
-    for expected_p in clicked_pieces {
-        let .Some(ev) = event_ring.try_pop() else { assert false; return }
-        assert ev.piece == expected_p
-        assert (ev.velocity - DEFAULT_PAD_VELOCITY).abs() < 0.001f32
-    }
-    assert event_ring.is_empty()
 
     // Verify pointer Down/Up click on a pad rect also triggers a hit event
     let .Some(splash_rect) = scene.rect_of(pad_button_id(.Splash)) else { assert false; return }
@@ -141,9 +136,34 @@ test "headless pkg/ui renders all 18 pads and selectors, and pad clicks trigger 
             cmds
         },
     )
-    let .Some(splash_ev) = event_ring.try_pop() else { assert false; return }
-    assert splash_ev.piece == bloodykit.kit.DrumPiece.Splash
+    assert event_ring.len() == 6
+    assert state.total_hits == 0
+
+    // Render queued pad clicks through the real Sampler + TelemetryRing pipeline, then process PollStatus
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix_buf: Vec<f32> = Vec.filled(256, 0.0f32)
+    let rendered_hits = bloodykit.audio_io.render_block_with_rings(
+        mut sampler,
+        event_ring,
+        telemetry_ring,
+        mut mix_buf,
+        128,
+    )
+    assert rendered_hits == 6
+    assert event_ring.is_empty()
+    assert telemetry_ring.len() == 6
+
+    // PollStatus drains TelemetryRing and increments total_hits exactly once per hit (no double counting!)
+    let poll_cmds = ui.Cmds.new<UiMsg>()
+    let poll_action = update_state(mut state, .PollStatus, mut poll_cmds)
+    assert poll_action == .PollStatus
+    while telemetry_ring.try_pop() is .Some(tel) {
+        state.record_telemetry(tel)
+    }
     assert state.total_hits == 6
+    assert state.last_hit_piece is .Some(.Splash)
+    assert (state.last_hit_velocity - DEFAULT_PAD_VELOCITY).abs() < 0.001f32
+    assert telemetry_ring.is_empty()
 
     // Click input channel next, input device next, output device next, and buffer toggle
     let selector_ids: [ui.Id; 4] = [
@@ -194,4 +214,75 @@ test "headless ui.Window.headless renders pad-audition view cleanly" {
         assert scene.control(pad_button_id(.Kick)) is .Some(_)
         assert scene.control(pad_button_id(.Splash)) is .Some(_)
     }
+}
+
+test "single-device cycling does not reconfigure and sync_devices detects unplugged devices" {
+    let single_devs: Vec<bloodykit.audio_io.AudioDeviceInfo> = [
+        bloodykit.audio_io.AudioDeviceInfo {
+            id: 10,
+            name: "Built-in Mic",
+            input_channels: 1,
+            output_channels: 0,
+            nominal_sample_rate: 48000.0,
+            is_default_input: true,
+            is_default_output: false,
+        },
+        bloodykit.audio_io.AudioDeviceInfo {
+            id: 20,
+            name: "AirPods Pro",
+            input_channels: 0,
+            output_channels: 2,
+            nominal_sample_rate: 48000.0,
+            is_default_input: false,
+            is_default_output: true,
+        },
+    ]
+    let status = bloodykit.audio_io.StreamStatus {
+        running: true,
+        sample_rate: 48000,
+        buffer_frames: 512,
+    }
+    let state = UiState.from_devices(single_devs, move status, "Synth")
+    let cmds = ui.Cmds.new<UiMsg>()
+
+    // Only 1 input & 1 output device -> cycling must return .None (no spurious restarts)
+    assert update_state(mut state, .PrevInputDevice, mut cmds) == .None
+    assert update_state(mut state, .NextInputDevice, mut cmds) == .None
+    assert update_state(mut state, .PrevOutputDevice, mut cmds) == .None
+    assert update_state(mut state, .NextOutputDevice, mut cmds) == .None
+    assert update_state(mut state, .NextInputChannel, mut cmds) == .None
+
+    // Refresh with same devices -> no change
+    assert !state.sync_devices(single_devs)
+
+    // Unplug AirPods Pro (id 20), replace with MacBook Speakers (id 21) -> must report change
+    let after_unplug: Vec<bloodykit.audio_io.AudioDeviceInfo> = [
+        bloodykit.audio_io.AudioDeviceInfo {
+            id: 10,
+            name: "Built-in Mic",
+            input_channels: 1,
+            output_channels: 0,
+            nominal_sample_rate: 48000.0,
+            is_default_input: true,
+            is_default_output: false,
+        },
+        bloodykit.audio_io.AudioDeviceInfo {
+            id: 21,
+            name: "MacBook Speakers",
+            input_channels: 0,
+            output_channels: 2,
+            nominal_sample_rate: 48000.0,
+            is_default_input: false,
+            is_default_output: true,
+        },
+    ]
+    assert state.sync_devices(after_unplug)
+    assert state.current_config().output_device_id == 21
+
+    // Header renders cleanly even when actual hardware buffer (512) differs from requested (128)
+    let scene = ui.Scene.open<UiMsg>(512, 940.0, 600.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+    assert shell.presented >= 1
 }

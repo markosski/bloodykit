@@ -251,3 +251,64 @@ test "AudioBackend.Null and AudioBackend.CoreAudio enumerate devices cleanly" {
         assert st.sample_rate == ENGINE_SAMPLE_RATE
     }
 }
+
+test "target_playback_buffer_frames scales dynamically for >384-frame and non-48kHz hardware buffers" {
+    // 128 f @ 48 kHz -> 256 clamped up to minimum 384
+    assert target_playback_buffer_frames(StreamStatus { buffer_frames: 128, hw_output_sample_rate: 48000 }) == 384
+    // 256 f @ 48 kHz -> 512
+    assert target_playback_buffer_frames(StreamStatus { buffer_frames: 256, hw_output_sample_rate: 48000 }) == 512
+    // 512 f @ 48 kHz (e.g. AirPods / Bluetooth) -> 1024
+    assert target_playback_buffer_frames(StreamStatus { buffer_frames: 512, hw_output_sample_rate: 48000 }) == 1024
+    // 512 f @ 44.1 kHz -> ceil(512 * 48000 / 44100) * 2 = 558 * 2 = 1116
+    assert target_playback_buffer_frames(StreamStatus { buffer_frames: 512, hw_output_sample_rate: 44100 }) == 1116
+    // Very large buffer clamped safely below 16384-frame ring capacity
+    assert target_playback_buffer_frames(StreamStatus { buffer_frames: 16384, hw_output_sample_rate: 48000 }) == MAX_TARGET_PLAYBACK_BUFFER_FRAMES
+}
+
+test "run_audio_render_loop processes events and shuts down cleanly under AudioBackend.Null" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, AudioBackend.Null } {
+        let kit = bloodykit.kit.DrumKit.builtin_synth()
+        let sampler = bloodykit.kit.Sampler.new(move kit)
+        let events = HitEventRing.new(32)
+        let telemetry = TelemetryRing.new(32)
+        let capture = SpscF32Ring.new(256)
+        let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+        let drops = Atomic.new(0u64)
+        let stop_flag = Atomic.new(false)
+
+        let handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move handoff)
+        let _ = handoff.try_send(move sampler)
+
+        assert events.try_push(DrumHitEvent {
+            piece: bloodykit.kit.DrumPiece.Kick,
+            velocity: 0.9f32,
+            sample_offset: 0,
+        })
+
+        let got_kick = false
+        scope {
+            let worker = fork {
+                if handoff.try_recv() is .Ok(ws) {
+                    run_audio_render_loop(move ws, events, telemetry, capture, target_buf, drops, stop_flag)
+                }
+            }
+
+            // Wait on the telemetry ring event itself until the worker processes the queued Kick hit
+            while !got_kick {
+                if telemetry.try_pop() is .Some(tel) {
+                    if tel.piece == bloodykit.kit.DrumPiece.Kick {
+                        got_kick = true
+                    }
+                }
+            }
+
+            // Signal stop and confirm worker exits cleanly without spinning forever
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        assert got_kick
+        assert drops.load(.Acquire) == 0
+    }
+}

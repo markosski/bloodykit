@@ -172,3 +172,55 @@ test "Sampler enforces cymbal choke group smoothly and allocates zero heap memor
     let rt_buf: Vec<f32> = Vec.filled(256, 0.0f32)
     zero_alloc_trigger_and_render(mut sampler, mut rt_buf)
 }
+
+test "Sampler defers sub-block choke activation until triggering voice delay_frames reaches zero" {
+    let kit = make_constant_test_kit(4096)
+    kit.pieces[DrumPiece.HhClosed.index()].layers[0].samples[0] = StereoSample {
+        sample_rate: TARGET_SAMPLE_RATE,
+        samples: Vec.filled(32, 0.0f32),
+    }
+
+    let sampler = Sampler.new(move kit)
+    let out: Vec<f32> = Vec.filled(640, 0.0f32)
+
+    // Case 1: HhOpen already ringing, HhClosed scheduled at offset 64
+    assert sampler.trigger(.HhOpen, 1.0f32)
+    assert sampler.trigger_at(.HhClosed, 1.0f32, 64)
+    sampler.render_block(mut out, 320)
+
+    // Frames 0..63 must NOT be choked early (full 0.4 amplitude preserved)
+    for f in 0u64..64 {
+        assert (out[f * 2] - 0.4f32).abs() < 0.002f32
+    }
+    // Fade starts smoothly at frame 64; mid-fade at frame 64 + 120 = 184 is ~0.2
+    assert (out[64 * 2] - 0.4f32).abs() < 0.01f32
+    assert out[184 * 2] > 0.15f32 && out[184 * 2] < 0.25f32
+    // Monotonic click-free fade across frames 64..(64 + 240)
+    for f in 65u64..304 {
+        let prev = out[(f - 1) * 2]
+        let cur = out[f * 2]
+        assert cur <= prev + 0.0001f32
+        assert (prev - cur) < 0.005f32
+    }
+    // Completely muted after 64 + 240 = 304 frames
+    assert out[308 * 2].abs() < 0.0001f32
+    assert sampler.active_voice_count() == 0
+
+    // Case 2: Both HhOpen (offset 10) and HhClosed (offset 74) scheduled in the same block
+    assert sampler.trigger_at(.HhOpen, 1.0f32, 10)
+    assert sampler.trigger_at(.HhClosed, 1.0f32, 74)
+    sampler.render_block(mut out, 320)
+
+    // Silent before HhOpen offset (frames 0..9)
+    for f in 0u64..10 {
+        assert out[f * 2].abs() < 0.0001f32
+    }
+    // Full amplitude from HhOpen start (10) until HhClosed strike (73)
+    for f in 10u64..74 {
+        assert (out[f * 2] - 0.4f32).abs() < 0.002f32
+    }
+    // Smooth fade mid-point at 74 + 120 = 194 (~0.2) and muted after 74 + 240 = 314
+    assert out[194 * 2] > 0.15f32 && out[194 * 2] < 0.25f32
+    assert out[316 * 2].abs() < 0.0001f32
+    assert sampler.active_voice_count() == 0
+}

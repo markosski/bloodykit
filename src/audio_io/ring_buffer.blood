@@ -60,13 +60,16 @@ pub fn SpscF32Ring.capacity(r: SpscF32Ring) -> u64 {
 
 @overflow(wrap)
 pub fn SpscF32Ring.len(r: SpscF32Ring) -> u64 {
-    let w = r.write_pos.value.load(.Acquire)
+    // Load read_pos before write_pos so observer threads never see a negative delta.
     let rd = r.read_pos.value.load(.Acquire)
-    w - rd
+    let w = r.write_pos.value.load(.Acquire)
+    let diff = w - rd
+    if diff > r.capacity { 0 } else { diff }
 }
 
 pub fn SpscF32Ring.available_space(r: SpscF32Ring) -> u64 {
-    r.capacity - r.len()
+    let used = r.len()
+    if used >= r.capacity { 0 } else { r.capacity - used }
 }
 
 pub fn SpscF32Ring.is_empty(r: SpscF32Ring) -> bool {
@@ -174,9 +177,10 @@ pub fn HitEventRing.capacity(r: HitEventRing) -> u64 {
 
 @overflow(wrap)
 pub fn HitEventRing.len(r: HitEventRing) -> u64 {
-    let w = r.write_pos.value.load(.Acquire)
     let rd = r.read_pos.value.load(.Acquire)
-    w - rd
+    let w = r.write_pos.value.load(.Acquire)
+    let diff = w - rd
+    if diff > r.capacity { 0 } else { diff }
 }
 
 pub fn HitEventRing.is_empty(r: HitEventRing) -> bool {
@@ -254,9 +258,10 @@ pub fn TelemetryRing.capacity(r: TelemetryRing) -> u64 {
 
 @overflow(wrap)
 pub fn TelemetryRing.len(r: TelemetryRing) -> u64 {
-    let w = r.write_pos.value.load(.Acquire)
     let rd = r.read_pos.value.load(.Acquire)
-    w - rd
+    let w = r.write_pos.value.load(.Acquire)
+    let diff = w - rd
+    if diff > r.capacity { 0 } else { diff }
 }
 
 pub fn TelemetryRing.is_empty(r: TelemetryRing) -> bool {

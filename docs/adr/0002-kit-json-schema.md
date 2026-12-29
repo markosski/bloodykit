@@ -91,7 +91,7 @@ Any canonical piece omitted from `pieces` automatically falls back to BloodyKit'
 
 | Field | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `gain_db` | number | No | `0.0` | Linear gain derived via `10^(gain_db / 20)`. |
+| `gain_db` | number | No | `0.0` | Linear gain derived via `10^(gain_db / 20)`. Must be finite and in `[-120.0, +24.0]`. |
 | `pan` | number | No | Piece default | Stereo pan in `[-1.0, +1.0]` (`-1.0` hard left, `0.0` center, `+1.0` hard right), applied with equal-power panning. |
 | `choke_group` | string \| null | No | Piece default | Choke group membership name (e.g., `"hihat"`, `"crash_1"`, `"crash_2"`, `"china"`, `"splash"`, or custom name). |
 | `chokes` | string[] | No | Piece default | List of choke group names smoothly faded out (5 ms / 240 frames at 48 kHz) whenever this piece is struck. |

@@ -96,6 +96,16 @@ test "parse_kit_manifest rejects invalid version, unknown pieces, bad layers, an
 
     let bad_vel = try parse_kit_manifest(r#"{"schema_version": 1, "pieces": {"kick": {"layers": [{"min_velocity": 0.8, "max_velocity": 0.2, "samples": ["a.wav"]}]}}}"#)
     assert bad_vel is .Err(.InvalidLayer { .. })
+
+    // Reject gain_db values that overflow f32 or exceed valid [-120.0, 24.0] bounds
+    let inf_f32 = try parse_kit_manifest(r#"{"schema_version": 1, "pieces": {"kick": {"gain_db": 1e40, "layers": [{"samples": ["a.wav"]}]}}}"#)
+    assert inf_f32 is .Err(.InvalidJson { .. })
+
+    let huge_gain = try parse_kit_manifest(r#"{"schema_version": 1, "pieces": {"kick": {"gain_db": 100.0, "layers": [{"samples": ["a.wav"]}]}}}"#)
+    assert huge_gain is .Err(.InvalidJson { .. })
+
+    let tiny_gain = try parse_kit_manifest(r#"{"schema_version": 1, "pieces": {"kick": {"gain_db": -200.0, "layers": [{"samples": ["a.wav"]}]}}}"#)
+    assert tiny_gain is .Err(.InvalidJson { .. })
 }
 
 test "PieceKit.select_layer_index handles soft, boundary, loud, clamped, and gap velocities" {
@@ -215,5 +225,42 @@ test "load_kit_dir decodes WAV and FLAC, resamples non-48kHz to 48kHz, and cycle
             assert (out[0] - expected_amps[hit_i]).abs() < 0.01f32
             assert (out[1] - expected_amps[hit_i]).abs() < 0.01f32
         }
+    }
+}
+
+test "load_kit_dir preserves independent choke_group and chokes defaults when only one field is specified" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("chokekit")?
+        let wav = make_const_wav_bytes(64, 0.5)?
+        std.sys.Fs.write("chokekit/hh.wav", wav)?
+
+        // hh_closed sets ONLY choke_group -> must keep default chokes_mask (hihat)
+        // hh_pedal sets ONLY chokes -> must keep default choke_group (hihat)
+        let manifest = """
+        {
+          "schema_version": 1,
+          "name": "Choke Override Test",
+          "pieces": {
+            "hh_closed": {
+              "choke_group": "hihat",
+              "layers": [{ "samples": ["hh.wav"] }]
+            },
+            "hh_pedal": {
+              "chokes": ["crash_1"],
+              "layers": [{ "samples": ["hh.wav"] }]
+            }
+          }
+        }
+        """
+        std.sys.write_text("chokekit/kit.json", manifest)?
+
+        let kit = load_kit_dir("chokekit")?
+        let hhc = kit.piece_view(.HhClosed)
+        assert hhc.choke_group == CHOKE_GROUP_HIHAT
+        assert hhc.chokes_mask == choke_bit(CHOKE_GROUP_HIHAT)
+
+        let hhp = kit.piece_view(.HhPedal)
+        assert hhp.choke_group == CHOKE_GROUP_HIHAT
+        assert hhp.chokes_mask == choke_bit(CHOKE_GROUP_CRASH1)
     }
 }

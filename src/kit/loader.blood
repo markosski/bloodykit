@@ -3,6 +3,10 @@ namespace bloodykit.kit
 /// Supported `kit.json` schema version.
 pub const KIT_SCHEMA_VERSION: u64 = 1
 
+/// Valid bounds for per-piece `gain_db` in `kit.json` (prevents `db_to_lin` overflow to `+inf`).
+pub const MIN_GAIN_DB: f32 = -120.0
+pub const MAX_GAIN_DB: f32 = 24.0
+
 /// Parsed velocity layer entry from `kit.json` prior to loading audio files.
 @derive(Eq, Show)
 pub struct LayerManifest {
@@ -19,7 +23,8 @@ pub struct PieceManifest {
     pub pan: f32
     pub choke_group: Option<str>
     pub chokes: Vec<str>
-    pub has_choke_override: bool
+    pub has_choke_group_override: bool
+    pub has_chokes_override: bool
     pub layers: Vec<LayerManifest>
 }
 
@@ -56,10 +61,11 @@ priv fn json_as_f32(v: view std.json.Value, field_name: str) -> f32 fails { KitE
             } catch {
                 _ => fail .InvalidJson { detail: "invalid number in field '$field_name'" }
             }
-            if !parsed.is_finite() {
-                fail .InvalidJson { detail: "non-finite number in field '$field_name'" }
+            let as_f32 = parsed.to_f32()
+            if !parsed.is_finite() || !as_f32.is_finite() {
+                fail .InvalidJson { detail: "non-finite or out-of-range f32 in field '$field_name'" }
             }
-            parsed.to_f32()
+            as_f32
         }
         _ => fail .InvalidJson { detail: "expected number for field '$field_name'" }
     }
@@ -124,7 +130,7 @@ priv fn parse_layer_manifest(piece_name: str, val: view std.json.Value) -> Layer
     LayerManifest { min_velocity: min_v, max_velocity: max_v, samples }
 }
 
-priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> PieceManifest from {} fails { KitError } {
+priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> PieceManifest fails { KitError } {
     let .Some(piece) = DrumPiece.from_name(piece_name) else {
         fail .UnknownPiece { name: piece_name.clone() }
     }
@@ -133,7 +139,11 @@ priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> Piece
     }
 
     let gain_db: f32 = if val.get_view("gain_db") is .Some(gv) {
-        json_as_f32(gv, "gain_db")?
+        let g = json_as_f32(gv, "gain_db")?
+        if g < MIN_GAIN_DB || g > MAX_GAIN_DB {
+            fail .InvalidJson { detail: "'gain_db' must be in [-120.0, 24.0]" }
+        }
+        g
     } else {
         0.0
     }
@@ -143,10 +153,10 @@ priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> Piece
         piece.default_pan()
     }
 
-    let has_choke_override = false
+    let has_choke_group_override = false
     let choke_group: Option<str> = .None
     if val.get_view("choke_group") is .Some(cgv) {
-        has_choke_override = true
+        has_choke_group_override = true
         match cgv {
             .Null => choke_group = .None
             .Str(s) => {
@@ -158,9 +168,10 @@ priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> Piece
         }
     }
 
+    let has_chokes_override = false
     let chokes: Vec<str> = []
     if val.get_view("chokes") is .Some(cv) {
-        has_choke_override = true
+        has_chokes_override = true
         match cv {
             .List(items) => {
                 for i in 0..items.len() {
@@ -205,7 +216,7 @@ priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> Piece
         }
     }
 
-    PieceManifest { piece, gain_db, pan, choke_group, chokes, has_choke_override, layers }
+    PieceManifest { piece, gain_db, pan, choke_group, chokes, has_choke_group_override, has_chokes_override, layers }
 }
 
 /// Parses and validates a `kit.json` string into a `KitManifest`.
@@ -329,7 +340,7 @@ pub fn load_kit_dir(dir: str) -> DrumKit needs { std.sys.Fs } fails { KitError }
             })
         }
 
-        let choke_group = if pm.has_choke_override {
+        let choke_group = if pm.has_choke_group_override {
             match pm.choke_group {
                 .Some(gn) => resolve_choke_group_id(mut group_ids, mut next_group_id, gn)
                 .None => CHOKE_GROUP_NONE
@@ -338,7 +349,7 @@ pub fn load_kit_dir(dir: str) -> DrumKit needs { std.sys.Fs } fails { KitError }
             pm.piece.default_choke_group()
         }
 
-        let chokes_mask: u32 = if pm.has_choke_override {
+        let chokes_mask: u32 = if pm.has_chokes_override {
             let mask: u32 = 0
             for target_name in pm.chokes {
                 let gid = resolve_choke_group_id(mut group_ids, mut next_group_id, target_name)
@@ -349,7 +360,8 @@ pub fn load_kit_dir(dir: str) -> DrumKit needs { std.sys.Fs } fails { KitError }
             pm.piece.default_chokes_mask()
         }
 
-        let gain = audio.db_to_lin(pm.gain_db)
+        let clamped_db = audio.clamp_f32(pm.gain_db, MIN_GAIN_DB, MAX_GAIN_DB)
+        let gain = audio.db_to_lin(clamped_db)
         let piece_kit = PieceKit {
             piece: pm.piece,
             gain,

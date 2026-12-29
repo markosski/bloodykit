@@ -138,6 +138,47 @@ static inline uint32_t bk_f32_to_bits(float v) {
     return bits;
 }
 
+static inline float bk_bits_to_f32(uint32_t bits) {
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+// Lock-free monotonic peak-hold for non-negative finite floats (cleared on UI status read).
+static inline void bk_atomic_max_f32(_Atomic uint32_t *slot, float candidate) {
+    if (!(candidate > 0.0f) || !isfinite(candidate)) {
+        return;
+    }
+    uint32_t cur_bits = atomic_load_explicit(slot, memory_order_relaxed);
+    for (;;) {
+        float cur = bk_bits_to_f32(cur_bits);
+        if (candidate <= cur) {
+            return;
+        }
+        uint32_t next_bits = bk_f32_to_bits(candidate);
+        if (atomic_compare_exchange_weak_explicit(
+                slot,
+                &cur_bits,
+                next_bits,
+                memory_order_relaxed,
+                memory_order_relaxed
+            )) {
+            return;
+        }
+    }
+}
+
+// Observer-safe buffered frame count: loads read_pos before write_pos and clamps to [0, cap].
+static inline uint64_t bk_playback_ring_buffered_safe(const BkPlaybackRing *r) {
+    uint64_t rd = atomic_load_explicit(&r->read_pos, memory_order_acquire);
+    uint64_t w = atomic_load_explicit(&r->write_pos, memory_order_acquire);
+    if (w <= rd) {
+        return 0u;
+    }
+    uint64_t diff = w - rd;
+    return diff > BK_PLAYBACK_RING_CAP ? BK_PLAYBACK_RING_CAP : diff;
+}
+
 static inline void bk_capture_ring_reset(BkCaptureRing *r) {
     atomic_store_explicit(&r->write_pos, 0u, memory_order_relaxed);
     atomic_store_explicit(&r->read_pos, 0u, memory_order_relaxed);
@@ -219,8 +260,19 @@ static OSStatus bk_ca_input_cb(
         return status;
     }
 
-    uint32_t sel_ch = eng->input_channel < hw_ch ? eng->input_channel : 0u;
-    const float *buf = eng->input_scratch;
+    const float *buf = (const float *)abl.mBuffers[0].mData;
+    uint32_t actual_ch = abl.mBuffers[0].mNumberChannels > 0u ? abl.mBuffers[0].mNumberChannels : hw_ch;
+    if (!buf || actual_ch == 0u) {
+        return noErr;
+    }
+    uint32_t bytes_per_frame = actual_ch * (uint32_t)sizeof(float);
+    uint32_t avail_frames = bytes_per_frame > 0u ? (abl.mBuffers[0].mDataByteSize / bytes_per_frame) : 0u;
+    UInt32 frames_to_process = inNumberFrames < avail_frames ? inNumberFrames : avail_frames;
+    if (frames_to_process == 0u) {
+        return noErr;
+    }
+
+    uint32_t sel_ch = eng->input_channel < actual_ch ? eng->input_channel : 0u;
 
     float peak = 0.0f;
     double sum_sq = 0.0;
@@ -234,8 +286,8 @@ static OSStatus bk_ca_input_cb(
         uint64_t free_slots = BK_CAPTURE_RING_CAP - (w - rd);
         uint64_t pushed = 0u;
 
-        for (UInt32 i = 0u; i < inNumberFrames; ++i) {
-            float s = buf[(uint64_t)i * hw_ch + sel_ch];
+        for (UInt32 i = 0u; i < frames_to_process; ++i) {
+            float s = buf[(uint64_t)i * actual_ch + sel_ch];
             float a = fabsf(s);
             if (a > peak) {
                 peak = a;
@@ -258,8 +310,8 @@ static OSStatus bk_ca_input_cb(
         double phase = eng->in_resample_phase;
         float prev = eng->in_prev_sample;
 
-        for (UInt32 i = 0u; i < inNumberFrames; ++i) {
-            float cur = buf[(uint64_t)i * hw_ch + sel_ch];
+        for (UInt32 i = 0u; i < frames_to_process; ++i) {
+            float cur = buf[(uint64_t)i * actual_ch + sel_ch];
             float a = fabsf(cur);
             if (a > peak) {
                 peak = a;
@@ -287,9 +339,9 @@ static OSStatus bk_ca_input_cb(
         eng->in_prev_sample = prev;
     }
 
-    float rms = sqrtf((float)(sum_sq / (double)inNumberFrames));
-    atomic_store_explicit(&eng->input_peak_bits, bk_f32_to_bits(peak), memory_order_relaxed);
-    atomic_store_explicit(&eng->input_rms_bits, bk_f32_to_bits(rms), memory_order_relaxed);
+    float rms = sqrtf((float)(sum_sq / (double)frames_to_process));
+    bk_atomic_max_f32(&eng->input_peak_bits, peak);
+    bk_atomic_max_f32(&eng->input_rms_bits, rms);
     return noErr;
 }
 
@@ -327,6 +379,36 @@ static OSStatus bk_ca_output_cb(
     float *out_l_buf = (!interleaved && ioData->mNumberBuffers >= 1u) ? (float *)ioData->mBuffers[0].mData : NULL;
     float *out_r_buf = (!interleaved && ioData->mNumberBuffers >= 2u) ? (float *)ioData->mBuffers[1].mData : NULL;
 
+    // Bounds-guard against undersized AudioBufferList byte capacities.
+    UInt32 frames_to_write = inNumberFrames;
+    if (interleaved) {
+        if (!interleaved_out || out_ch == 0u) {
+            return noErr;
+        }
+        uint32_t cap_frames = ioData->mBuffers[0].mDataByteSize / (out_ch * (uint32_t)sizeof(float));
+        if (cap_frames < frames_to_write) {
+            frames_to_write = cap_frames;
+        }
+    } else {
+        uint32_t cap_frames = inNumberFrames;
+        if (out_l_buf) {
+            uint32_t lf = ioData->mBuffers[0].mDataByteSize / (uint32_t)sizeof(float);
+            if (lf < cap_frames) {
+                cap_frames = lf;
+            }
+        }
+        if (out_r_buf) {
+            uint32_t rf = ioData->mBuffers[1].mDataByteSize / (uint32_t)sizeof(float);
+            if (rf < cap_frames) {
+                cap_frames = rf;
+            }
+        }
+        frames_to_write = cap_frames;
+    }
+    if (frames_to_write == 0u) {
+        return noErr;
+    }
+
     const double hw_sr = eng->hw_output_sr > 0.0 ? eng->hw_output_sr : (double)BK_TARGET_SAMPLE_RATE;
     const bool direct_48k = fabs(hw_sr - (double)BK_TARGET_SAMPLE_RATE) < 0.5;
     uint64_t underrun_hit = 0u;
@@ -335,7 +417,7 @@ static OSStatus bk_ca_output_cb(
         uint64_t rd = atomic_load_explicit(&eng->playback_ring.read_pos, memory_order_relaxed);
         uint64_t w = atomic_load_explicit(&eng->playback_ring.write_pos, memory_order_acquire);
         uint64_t avail = w - rd;
-        uint64_t to_read = (uint64_t)inNumberFrames < avail ? (uint64_t)inNumberFrames : avail;
+        uint64_t to_read = (uint64_t)frames_to_write < avail ? (uint64_t)frames_to_write : avail;
 
         for (uint64_t i = 0u; i < to_read; ++i) {
             uint64_t idx = ((rd + i) & BK_PLAYBACK_RING_MASK) * 2u;
@@ -361,7 +443,7 @@ static OSStatus bk_ca_output_cb(
         if (to_read > 0u) {
             atomic_store_explicit(&eng->playback_ring.read_pos, rd + to_read, memory_order_release);
         }
-        if (to_read < (uint64_t)inNumberFrames) {
+        if (to_read < (uint64_t)frames_to_write) {
             underrun_hit = 1u;
         }
     } else {
@@ -369,7 +451,7 @@ static OSStatus bk_ca_output_cb(
         const double step = (double)BK_TARGET_SAMPLE_RATE / hw_sr;
         double phase = eng->out_resample_phase;
 
-        for (UInt32 i = 0u; i < inNumberFrames; ++i) {
+        for (UInt32 i = 0u; i < frames_to_write; ++i) {
             if (!eng->out_has_pair) {
                 float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
                 if (bk_playback_ring_pop_one(&eng->playback_ring, &l0, &r0)) {
@@ -433,7 +515,7 @@ static OSStatus bk_ca_output_cb(
     if (underrun_hit) {
         atomic_fetch_add_explicit(&eng->playback_underruns, 1u, memory_order_relaxed);
     }
-    atomic_fetch_add_explicit(&eng->output_frames_played, (uint64_t)inNumberFrames, memory_order_relaxed);
+    atomic_fetch_add_explicit(&eng->output_frames_played, (uint64_t)frames_to_write, memory_order_relaxed);
     return noErr;
 }
 
@@ -657,12 +739,12 @@ static int32_t bk_setup_output_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id
         hw_fmt.mSampleRate = bk_get_device_sample_rate(dev_id);
         hw_fmt.mChannelsPerFrame = 2u;
     }
-    eng->hw_output_sr = hw_fmt.mSampleRate > 0.0 ? hw_fmt.mSampleRate : (double)BK_TARGET_SAMPLE_RATE;
-    eng->output_channel_count = hw_fmt.mChannelsPerFrame > 0u ? hw_fmt.mChannelsPerFrame : 2u;
+    double hw_out_sr = hw_fmt.mSampleRate > 0.0 ? hw_fmt.mSampleRate : (double)BK_TARGET_SAMPLE_RATE;
+    uint32_t out_ch_count = hw_fmt.mChannelsPerFrame > 0u ? hw_fmt.mChannelsPerFrame : 2u;
 
     AudioStreamBasicDescription client_fmt;
     memset(&client_fmt, 0, sizeof(client_fmt));
-    client_fmt.mSampleRate = eng->hw_output_sr;
+    client_fmt.mSampleRate = hw_out_sr;
     client_fmt.mFormatID = kAudioFormatLinearPCM;
     client_fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
     client_fmt.mBitsPerChannel = 32u;
@@ -718,6 +800,8 @@ static int32_t bk_setup_output_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id
 
     eng->output_unit = unit;
     eng->output_device_id = dev_id;
+    eng->hw_output_sr = hw_out_sr;
+    eng->output_channel_count = out_ch_count;
     return 0;
 }
 
@@ -796,13 +880,12 @@ static int32_t bk_setup_input_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id,
     if (channels > BK_MAX_INPUT_CHANNELS) {
         channels = BK_MAX_INPUT_CHANNELS;
     }
-    eng->hw_input_sr = hw_fmt.mSampleRate > 0.0 ? hw_fmt.mSampleRate : (double)BK_TARGET_SAMPLE_RATE;
-    eng->input_channel_count = channels;
-    eng->input_channel = input_channel < channels ? input_channel : 0u;
+    double hw_in_sr = hw_fmt.mSampleRate > 0.0 ? hw_fmt.mSampleRate : (double)BK_TARGET_SAMPLE_RATE;
+    uint32_t sel_in_ch = input_channel < channels ? input_channel : 0u;
 
     AudioStreamBasicDescription client_fmt;
     memset(&client_fmt, 0, sizeof(client_fmt));
-    client_fmt.mSampleRate = eng->hw_input_sr;
+    client_fmt.mSampleRate = hw_in_sr;
     client_fmt.mFormatID = kAudioFormatLinearPCM;
     client_fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
     client_fmt.mBitsPerChannel = 32u;
@@ -859,6 +942,8 @@ static int32_t bk_setup_input_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id,
     if (err != noErr) {
         free(eng->input_scratch);
         eng->input_scratch = NULL;
+        eng->input_scratch_frames = 0u;
+        eng->input_scratch_channels = 0u;
         AudioComponentInstanceDispose(unit);
         return -18;
     }
@@ -867,12 +952,17 @@ static int32_t bk_setup_input_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id,
     if (err != noErr) {
         free(eng->input_scratch);
         eng->input_scratch = NULL;
+        eng->input_scratch_frames = 0u;
+        eng->input_scratch_channels = 0u;
         AudioComponentInstanceDispose(unit);
         return -19;
     }
 
     eng->input_unit = unit;
     eng->input_device_id = dev_id;
+    eng->hw_input_sr = hw_in_sr;
+    eng->input_channel_count = channels;
+    eng->input_channel = sel_in_ch;
     return 0;
 }
 
@@ -919,6 +1009,15 @@ void bk_ca_stop(uint64_t handle) {
     eng->running = 0u;
     eng->input_active = 0u;
     eng->output_active = 0u;
+    eng->input_device_id = 0u;
+    eng->input_channel = 0u;
+    eng->input_channel_count = 0u;
+    eng->output_device_id = 0u;
+    eng->output_channel_count = 0u;
+    eng->hw_input_sr = (double)BK_TARGET_SAMPLE_RATE;
+    eng->hw_output_sr = (double)BK_TARGET_SAMPLE_RATE;
+    atomic_store_explicit(&eng->input_peak_bits, 0u, memory_order_relaxed);
+    atomic_store_explicit(&eng->input_rms_bits, 0u, memory_order_relaxed);
 }
 
 void bk_ca_destroy(uint64_t handle) {
@@ -1037,7 +1136,15 @@ int32_t bk_ca_start(
             eng->input_unit = NULL;
             free(eng->input_scratch);
             eng->input_scratch = NULL;
+            eng->input_scratch_frames = 0u;
+            eng->input_scratch_channels = 0u;
             eng->input_active = 0u;
+            eng->input_device_id = 0u;
+            eng->input_channel = 0u;
+            eng->input_channel_count = 0u;
+            eng->hw_input_sr = (double)BK_TARGET_SAMPLE_RATE;
+            atomic_store_explicit(&eng->input_peak_bits, 0u, memory_order_relaxed);
+            atomic_store_explicit(&eng->input_rms_bits, 0u, memory_order_relaxed);
         }
     }
 
@@ -1055,8 +1162,7 @@ int32_t bk_ca_get_status(uint64_t handle, BkStreamStatus *out_status) {
         return -2;
     }
 
-    uint64_t pb_w = atomic_load_explicit(&eng->playback_ring.write_pos, memory_order_acquire);
-    uint64_t pb_r = atomic_load_explicit(&eng->playback_ring.read_pos, memory_order_acquire);
+    uint64_t pb_buffered = bk_playback_ring_buffered_safe(&eng->playback_ring);
 
     out_status->running = (uint8_t)(eng->running ? 1u : 0u);
     out_status->input_active = (uint8_t)(eng->input_active ? 1u : 0u);
@@ -1070,12 +1176,13 @@ int32_t bk_ca_get_status(uint64_t handle, BkStreamStatus *out_status) {
     out_status->input_channel_count = eng->input_channel_count;
     out_status->output_device_id = eng->output_device_id;
     out_status->output_channel_count = eng->output_channel_count;
-    out_status->input_peak_bits = atomic_load_explicit(&eng->input_peak_bits, memory_order_relaxed);
-    out_status->input_rms_bits = atomic_load_explicit(&eng->input_rms_bits, memory_order_relaxed);
+    // Peak-hold / RMS-hold cleared atomically on UI read so short transients are never missed.
+    out_status->input_peak_bits = atomic_exchange_explicit(&eng->input_peak_bits, 0u, memory_order_relaxed);
+    out_status->input_rms_bits = atomic_exchange_explicit(&eng->input_rms_bits, 0u, memory_order_relaxed);
     out_status->capture_overruns = atomic_load_explicit(&eng->capture_overruns, memory_order_relaxed);
     out_status->playback_underruns = atomic_load_explicit(&eng->playback_underruns, memory_order_relaxed);
     out_status->output_frames_played = atomic_load_explicit(&eng->output_frames_played, memory_order_relaxed);
-    out_status->playback_buffered_frames = (uint32_t)(pb_w - pb_r);
+    out_status->playback_buffered_frames = (uint32_t)pb_buffered;
     return 0;
 }
 
@@ -1127,9 +1234,7 @@ uint64_t bk_ca_playback_buffered_frames(uint64_t handle) {
     if (!eng) {
         return 0u;
     }
-    uint64_t w = atomic_load_explicit(&eng->playback_ring.write_pos, memory_order_acquire);
-    uint64_t rd = atomic_load_explicit(&eng->playback_ring.read_pos, memory_order_acquire);
-    return w - rd;
+    return bk_playback_ring_buffered_safe(&eng->playback_ring);
 }
 
 #endif // __APPLE__

@@ -17,6 +17,50 @@ priv fn load_startup_kit(args: [str]) -> (bloodykit.kit.DrumKit, str) needs { st
     (bloodykit.kit.DrumKit.builtin_synth(), "")
 }
 
+/// Applies a requested `StreamConfig` to `AudioBackend`, updating the dynamic playback
+/// target buffer size and rolling back to `s.active_config` if reconfiguration fails.
+priv fn apply_stream_config(
+    mut s: bloodykit.ui.UiState,
+    config: bloodykit.audio_io.StreamConfig,
+    target_buffer_frames: Atomic<u64>,
+) needs { bloodykit.audio_io.AudioBackend } {
+    let prev_cfg = s.active_config
+    try {
+        bloodykit.audio_io.AudioBackend.start(config)?
+        s.active_config = config
+        s.status = bloodykit.audio_io.AudioBackend.status()
+        target_buffer_frames.store(
+            bloodykit.audio_io.target_playback_buffer_frames(s.status),
+            .Release,
+        )
+        s.last_error = ""
+    } catch {
+        e => {
+            // Refresh status immediately and attempt rollback to last working stream config.
+            let rollback_err = if prev_cfg != config {
+                try {
+                    bloodykit.audio_io.AudioBackend.start(prev_cfg)?
+                    ""
+                } catch {
+                    re => "$re"
+                }
+            } else {
+                "no previous config"
+            }
+            s.status = bloodykit.audio_io.AudioBackend.status()
+            if rollback_err.is_empty() {
+                target_buffer_frames.store(
+                    bloodykit.audio_io.target_playback_buffer_frames(s.status),
+                    .Release,
+                )
+                s.last_error = "Reconfigure failed ($e); restored previous audio device"
+            } else {
+                s.last_error = "Reconfigure failed ($e); rollback: $rollback_err"
+            }
+        }
+    }
+}
+
 /// Runs the Phase 1 BloodyKit audio engine and pad-audition desktop window.
 priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
     needs {
@@ -32,6 +76,8 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
     let events = bloodykit.audio_io.HitEventRing.new(256)
     let telemetry = bloodykit.audio_io.TelemetryRing.new(256)
     let capture = bloodykit.audio_io.SpscF32Ring.new(16384)
+    let target_buffer_frames = Atomic.new(bloodykit.audio_io.MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+    let capture_drops = Atomic.new(0u64)
     let stop_flag = Atomic.new(false)
 
     // One-time startup handoff of the owned Sampler into the audio render worker.
@@ -48,10 +94,19 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
     let initial_cfg = state.current_config()
     try {
         bloodykit.audio_io.AudioBackend.start(initial_cfg)?
+        state.active_config = initial_cfg
         state.status = bloodykit.audio_io.AudioBackend.status()
+        target_buffer_frames.store(
+            bloodykit.audio_io.target_playback_buffer_frames(state.status),
+            .Release,
+        )
     } catch {
-        e => state.last_error = "Audio start warning: $e"
+        e => {
+            state.status = bloodykit.audio_io.AudioBackend.status()
+            state.last_error = "Audio start warning: $e"
+        }
     }
+    defer bloodykit.audio_io.AudioBackend.stop()
 
     let exit_code: u8 = 0
     scope {
@@ -62,22 +117,26 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
                     events,
                     telemetry,
                     capture,
+                    target_buffer_frames,
+                    capture_drops,
                     stop_flag,
                 )
             }
         }
 
-        exit_code = ui.app.run(
-            "BloodyKit",
-            940.0,
-            600.0,
-            move state,
-            { s, mut v => bloodykit.ui.draw_view(s, mut v) },
+        let runner = ui.app.Runner.open<ui.app.Main, bloodykit.ui.UiMsg>()
+        defer runner.close()
+        let opened = false
+
+        while runner.next(
+            mut state,
+            { _s, mut sh =>
+                sh.window(ui.app.MAIN, "BloodyKit", 940.0, 600.0)
+                // Repeating 50 ms status & telemetry timer starts immediately on launch.
+                sh.every("poll_status", std.time.millis(50), .PollStatus)
+            },
+            { _wid, s, mut v => bloodykit.ui.draw_view(s, mut v) },
             { mut s, move msg, mut cmds =>
-                if !s.poll_scheduled {
-                    s.poll_scheduled = true
-                    cmds.after(std.time.millis(50), .PollStatus)
-                }
                 let action = bloodykit.ui.update_state(mut s, move msg, mut cmds)
                 match action {
                     .None => ()
@@ -90,17 +149,15 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
                         let _ = events.try_push(ev)
                     }
                     .Reconfigure { config } => {
-                        try {
-                            bloodykit.audio_io.AudioBackend.start(config)?
-                            s.status = bloodykit.audio_io.AudioBackend.status()
-                            s.last_error = ""
-                        } catch {
-                            e => s.last_error = "Reconfigure failed: $e"
-                        }
+                        apply_stream_config(mut s, config, target_buffer_frames)
                     }
                     .RefreshDevices => {
                         let fresh = bloodykit.audio_io.AudioBackend.list_devices()
-                        s.sync_devices(fresh)
+                        let changed = s.sync_devices(fresh)
+                        if changed {
+                            let next_cfg = s.current_config()
+                            apply_stream_config(mut s, next_cfg, target_buffer_frames)
+                        }
                     }
                     .PollStatus => {
                         s.status = bloodykit.audio_io.AudioBackend.status()
@@ -113,13 +170,23 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
                     }
                 }
             },
-        )
+        ) {
+            if !opened {
+                if !runner.is_open(ui.app.MAIN) {
+                    exit_code = 2
+                    break
+                }
+                opened = true
+            }
+        }
+        if !opened && runner.has_open_error(ui.app.MAIN) {
+            exit_code = 2
+        }
 
         stop_flag.store(true, .Release)
         std.tasks.Task.join_ok(move audio_task)
     }
 
-    bloodykit.audio_io.AudioBackend.stop()
     exit_code
 }
 

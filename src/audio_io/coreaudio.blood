@@ -133,6 +133,9 @@ pub layer AudioBackend.CoreAudio: AudioBackend needs { CoreAudioShim } {
             config.output_device_id,
             buf_frames,
         )
+        if rc == -2 {
+            fail .DeviceNotFound
+        }
         if rc != 0 {
             fail .StartFailed
         }
