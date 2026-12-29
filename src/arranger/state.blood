@@ -210,3 +210,109 @@ pub fn PlayAlongMachine.silence_samples(m: PlayAlongMachine, sample_clock: u64) 
         sample_clock - m.last_activity_sample
     }
 }
+
+// ============================================================================
+// ADR 0002 Phase 4: Fixed Playback & Pending-Attempt Lifecycle State
+// ============================================================================
+
+/// Active drum playback state (ADR 0002 Decision 5: once Playing, loops indefinitely until Stop).
+@derive(Copy, Eq, Hash, Show)
+pub enum ActivePlaybackStage {
+    Idle
+    Playing
+}
+
+pub fn ActivePlaybackStage.label(st: ActivePlaybackStage) -> str {
+    match st {
+        .Idle => "Idle"
+        .Playing => "Playback"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ActivePlaybackStage.to_code(st: ActivePlaybackStage) -> u32 {
+    match st {
+        .Idle => 0
+        .Playing => 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ActivePlaybackStage.from_code(code: u32) -> ActivePlaybackStage {
+    if code == 1 { .Playing } else { .Idle }
+}
+
+/// Lifecycle stage of a pending Listen / Capture / Compose / Boundary-Switch attempt.
+/// Runs independently of active playback so re-Listen keeps the current loop playing.
+@derive(Copy, Eq, Show)
+pub enum PendingAttemptStage {
+    None
+    Acquiring
+    Armed
+    RecordingBar1
+    RecordingBar2
+    Composing
+    WaitingForBoundary
+    Failed(bloodykit.dsp.RiffFailure)
+}
+
+pub fn PendingAttemptStage.label(st: PendingAttemptStage) -> str {
+    match st {
+        .None => ""
+        .Acquiring => "Listen (Acquiring)"
+        .Armed => "Listen (Armed)"
+        .RecordingBar1 => "Listen (Bar 1)"
+        .RecordingBar2 => "Listen (Bar 2)"
+        .Composing => "Compose"
+        .WaitingForBoundary => "Waiting for Bar"
+        .Failed(reason) => reason.label()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PendingAttemptStage.to_code(st: PendingAttemptStage) -> u32 {
+    match st {
+        .None => 0
+        .Acquiring => 1
+        .Armed => 2
+        .RecordingBar1 => 3
+        .RecordingBar2 => 4
+        .Composing => 5
+        .WaitingForBoundary => 6
+        .Failed(reason) => 7 + reason.to_code()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PendingAttemptStage.from_code(code: u32) -> PendingAttemptStage {
+    match code {
+        1 => .Acquiring
+        2 => .Armed
+        3 => .RecordingBar1
+        4 => .RecordingBar2
+        5 => .Composing
+        6 => .WaitingForBoundary
+        c if c >= 8 => .Failed(bloodykit.dsp.RiffFailure.from_code(c - 7))
+        _ => .None
+    }
+}
+
+/// Combined snapshot of active fixed-tempo playback and any concurrent pending Listen attempt.
+@derive(Eq, Show)
+pub struct RiffArrangerSnapshot {
+    pub active_stage: ActivePlaybackStage = .Idle
+    pub active_meter: bloodykit.music.TimeSignature = .FourFour
+    pub active_bpm: f32 = 0.0
+    pub active_style: GenreStyle = .Rock
+    pub active_bar_count: u32 = 4
+    pub active_bar_index: u32 = 0
+    pub active_phrase_gen: u64 = 0
+    pub active_origin: u64 = 0
+    pub dispatched_hits: u64 = 0
+    pub pending_stage: PendingAttemptStage = .None
+    pub pending_request_id: u64 = 0
+    pub pending_arm_revision: u64 = 0
+    pub pending_meter: bloodykit.music.TimeSignature = .FourFour
+    pub pending_bpm: Option<f32> = .None
+    pub pending_cut_sample: u64 = 0
+}

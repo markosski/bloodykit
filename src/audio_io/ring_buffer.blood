@@ -146,6 +146,7 @@ pub fn SpscF32Ring.pop_slice(r: SpscF32Ring, mut dst: [f32]) -> u64 {
 // Cancellation history uses monotonic revision watermarks. Reusing a bucket
 // cancels older revisions in that bucket, including ones from a stalled renderer.
 priv const BAR_REVISION_BUCKETS: u64 = 256
+priv const PHRASE_CUT_BUCKETS: u64 = 16
 priv const METER_EPOCH_BITS: u64 = 24
 priv const METER_EPOCH_MASK: u64 = (1u64 << METER_EPOCH_BITS) - 1
 pub const ARRANGER_TIMING_SLOTS: u64 = 256
@@ -161,6 +162,8 @@ pub struct HitEventRing {
     priv generation_slots: Vec<Atomic<u64>>
     priv bar_revision_slots: Vec<Atomic<u64>>
     priv cancelled_revisions: Vec<Atomic<u64>>
+    priv phrase_cut_epochs: Vec<Atomic<u64>>
+    priv phrase_cut_samples: Vec<Atomic<u64>>
     priv render_cursor: Atomic<u64>
     priv timing_slots: Vec<Atomic<u64>>
     priv timing_candidates: Vec<Atomic<u64>>
@@ -185,6 +188,12 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
     for _ in 0u64..BAR_REVISION_BUCKETS {
         cancelled_revisions.push(Atomic.new(0u64))
     }
+    let phrase_cut_epochs: Vec<Atomic<u64>> = Vec.with_capacity(PHRASE_CUT_BUCKETS)
+    let phrase_cut_samples: Vec<Atomic<u64>> = Vec.with_capacity(PHRASE_CUT_BUCKETS)
+    for _ in 0u64..PHRASE_CUT_BUCKETS {
+        phrase_cut_epochs.push(Atomic.new(0u64))
+        phrase_cut_samples.push(Atomic.new(0u64))
+    }
     for _ in 0..cap {
         meta_slots.push(Atomic.new(0u64))
         offset_slots.push(Atomic.new(0u64))
@@ -202,6 +211,8 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
         generation_slots,
         bar_revision_slots,
         cancelled_revisions,
+        phrase_cut_epochs,
+        phrase_cut_samples,
         render_cursor: Atomic.new(0u64),
         timing_slots,
         timing_candidates,
@@ -291,6 +302,41 @@ pub fn HitEventRing.reserve_render_block(r: HitEventRing, end: u64) -> u64 {
     cursor & METER_EPOCH_MASK
 }
 
+/// Atomically retires all hits belonging to `outgoing_phrase_gen` (carried in `bar_revision`)
+/// at or after `cut_sample`, while leaving hits strictly before `cut_sample` playable.
+/// Succeeds only if the renderer's reservation frontier has not already passed `cut_sample`;
+/// returns `.None` if `frontier > cut_sample` so the arranger defers cleanly to the next bar end.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.try_commit_phrase_cut(
+    r: HitEventRing,
+    outgoing_phrase_gen: u64,
+    cut_sample: u64,
+) -> Option<u64> {
+    if outgoing_phrase_gen == 0 {
+        return .None
+    }
+    let bucket = outgoing_phrase_gen % PHRASE_CUT_BUCKETS
+    let prev_epoch_word = r.phrase_cut_epochs[bucket].load(.SeqCst)
+    let prev_sample = r.phrase_cut_samples[bucket].load(.SeqCst)
+    while true {
+        let cursor = r.render_cursor.load(.SeqCst)
+        let frontier = cursor >> METER_EPOCH_BITS
+        if frontier > cut_sample {
+            return .None
+        }
+        let epoch = next_render_epoch(cursor) & METER_EPOCH_MASK
+        r.phrase_cut_samples[bucket].store(cut_sample, .SeqCst)
+        r.phrase_cut_epochs[bucket].store((outgoing_phrase_gen << METER_EPOCH_BITS) | epoch, .SeqCst)
+        let (_, published) = r.render_cursor.compare_exchange(cursor, next_render_epoch(cursor), .SeqCst, .SeqCst)
+        if published {
+            return .Some(frontier)
+        }
+        r.phrase_cut_epochs[bucket].store(prev_epoch_word, .SeqCst)
+        r.phrase_cut_samples[bucket].store(prev_sample, .SeqCst)
+    }
+    .None
+}
+
 @budget(max_heap_allocs: 0)
 pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent, epoch: u64) -> bool {
     if ev.generation != r.generation() {
@@ -300,7 +346,18 @@ pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent, epoch: u64) ->
         return true
     }
     let cancel = r.cancelled_revisions[ev.bar_revision % BAR_REVISION_BUCKETS].load(.SeqCst)
-    ev.bar_revision > (cancel >> METER_EPOCH_BITS) || !render_epoch_visible(cancel & METER_EPOCH_MASK, epoch)
+    if ev.bar_revision <= (cancel >> METER_EPOCH_BITS) && render_epoch_visible(cancel & METER_EPOCH_MASK, epoch) {
+        return false
+    }
+    let cut_word = r.phrase_cut_epochs[ev.bar_revision % PHRASE_CUT_BUCKETS].load(.SeqCst)
+    let cut_gen = cut_word >> METER_EPOCH_BITS
+    if cut_gen != 0 && ev.bar_revision == cut_gen && render_epoch_visible(cut_word & METER_EPOCH_MASK, epoch) {
+        let cut_sample = r.phrase_cut_samples[ev.bar_revision % PHRASE_CUT_BUCKETS].load(.SeqCst)
+        if ev.sample_offset >= cut_sample {
+            return false
+        }
+    }
+    true
 }
 
 pub fn HitEventRing.timing_available(r: HitEventRing, slot: u64) -> bool {

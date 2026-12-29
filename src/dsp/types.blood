@@ -183,6 +183,7 @@ pub fn RiffStage.from_code(code: u32) -> RiffStage {
 @derive(Eq, Show)
 pub struct RiffTake {
     pub request_id: u64
+    pub arm_revision: u64 = 0
     pub meter: bloodykit.music.TimeSignature
     /// Locked BPM (quarter notes in 4/4 & 3/4, dotted quarters in 6/8).
     pub bpm: f32

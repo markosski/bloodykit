@@ -286,3 +286,291 @@ pub fn run_arranger_worker(
         }
     }
 }
+
+// ============================================================================
+// ADR 0002 Phase 4: Background Composer & Fixed-Playback Arranger Worker
+// ============================================================================
+
+priv const RIFF_ARRANGER_SNAPSHOT_WORDS: u64 = 10
+
+/// Background phrase-composition job dispatched off the arranger's scheduling critical path.
+pub struct ComposeJob {
+    pub request_id: u64
+    pub arm_revision: u64
+    pub take: bloodykit.dsp.RiffTake
+    pub length: PhraseLength
+    pub style_override: bloodykit.music.StyleOverride
+}
+
+/// Completed phrase returned from the background composer worker, tagged with `(request_id, arm_revision)`.
+pub struct ComposeResult {
+    pub request_id: u64
+    pub arm_revision: u64
+    pub phrase: ComposedPhrase
+}
+
+/// Dedicated background composition worker that runs `compose_phrase_from_take` off the
+/// arranger's real-time scheduling loop so active playback is never stalled while composing.
+pub fn run_phrase_composer_worker(
+    jobs_in: std.sync.Channel<ComposeJob>,
+    results_out: std.sync.Channel<ComposeResult>,
+    stop_flag: Atomic<bool>,
+) needs { std.sys.Clock } {
+    while !stop_flag.load(.Acquire) {
+        if jobs_in.try_recv() is .Ok(job) {
+            let phrase = compose_phrase_from_take(job.take, job.length, job.style_override)
+            let result = ComposeResult {
+                request_id: job.request_id,
+                arm_revision: job.arm_revision,
+                phrase,
+            }
+            let _ = results_out.try_send(move result)
+        } else {
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+}
+
+/// Lock-free UI -> Riff Arranger control channel with causal `Listen` / `Stop` ordering.
+pub struct RiffArrangerControl {
+    priv listen_req_id: Atomic<u64>
+    priv listen_config_word: Atomic<u64>
+    priv stopped_req_id: Atomic<u64>
+    priv stop_epoch: Atomic<u64>
+    priv style_override_code: Atomic<u32>
+}
+
+pub fn RiffArrangerControl.new(
+    initial_style_override: bloodykit.music.StyleOverride = .Auto,
+) -> RiffArrangerControl {
+    RiffArrangerControl {
+        listen_req_id: Atomic.new(0u64),
+        listen_config_word: Atomic.new(0u64),
+        stopped_req_id: Atomic.new(0u64),
+        stop_epoch: Atomic.new(0u64),
+        style_override_code: Atomic.new(initial_style_override.to_code()),
+    }
+}
+
+/// Publishes a new Listen request (using the monotonic `request_id` allocated by `RiffControl`)
+/// along with the pre-Listen meter, loop length (4 or 8 bars), and style override.
+@budget(max_heap_allocs: 0)
+pub fn RiffArrangerControl.request_listen(
+    ctrl: RiffArrangerControl,
+    request_id: u64,
+    meter: bloodykit.music.TimeSignature,
+    length: PhraseLength,
+    style_override: bloodykit.music.StyleOverride,
+) {
+    let len_code: u64 = if length == .EightBars { 1u64 } else { 0u64 }
+    let cfg = (meter.to_code().to_u64() & 0x3u64)
+        | (len_code << 2)
+        | ((style_override.to_code().to_u64() & 0xfu64) << 4)
+    ctrl.listen_config_word.store(cfg, .Release)
+    ctrl.listen_req_id.store(request_id, .Release)
+}
+
+/// Cancels both any pending attempt and active playback, recording `stopped_req_id` so a
+/// same-tick `Listen -> Stop` sequence can never be lost.
+@budget(max_heap_allocs: 0)
+pub fn RiffArrangerControl.request_stop(ctrl: RiffArrangerControl) {
+    let cur_listen = ctrl.listen_req_id.load(.Acquire)
+    ctrl.stopped_req_id.store(cur_listen, .Release)
+    let _ = ctrl.stop_epoch.fetch_add(1, .AcqRel)
+}
+
+/// Updates the manual style override applied to the next composition.
+@budget(max_heap_allocs: 0)
+pub fn RiffArrangerControl.set_style_override(
+    ctrl: RiffArrangerControl,
+    ov: bloodykit.music.StyleOverride,
+) {
+    ctrl.style_override_code.store(ov.to_code(), .Release)
+}
+
+/// Lock-free SPMC seqlock mailbox publishing `RiffArrangerSnapshot` from the arranger worker.
+pub struct RiffArrangerSnapshotMailbox {
+    priv seq: std.sync.CachePadded<Atomic<u64>>
+    priv words: Vec<Atomic<u64>>
+}
+
+pub fn RiffArrangerSnapshotMailbox.new() -> RiffArrangerSnapshotMailbox {
+    let words: Vec<Atomic<u64>> = Vec.with_capacity(RIFF_ARRANGER_SNAPSHOT_WORDS)
+    for _ in 0u64..RIFF_ARRANGER_SNAPSHOT_WORDS {
+        words.push(Atomic.new(0u64))
+    }
+    let mb = RiffArrangerSnapshotMailbox {
+        seq: std.sync.CachePadded.new(Atomic.new(0u64)),
+        words,
+    }
+    mb.publish(RiffArrangerSnapshot {})
+    mb
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RiffArrangerSnapshotMailbox.publish(mb: RiffArrangerSnapshotMailbox, snap: RiffArrangerSnapshot) {
+    let (has_pending_bpm, pending_bpm_bits) = match snap.pending_bpm {
+        .Some(b) => (true, b.to_bits())
+        .None => (false, 0u32)
+    }
+    let flags: u32 = (snap.active_stage.to_code() & 0x1u32)
+        | ((snap.active_meter.to_code() & 0x3u32) << 1)
+        | ((snap.active_style.to_code() & 0x7u32) << 3)
+        | ((snap.pending_stage.to_code() & 0xffu32) << 8)
+        | ((snap.pending_meter.to_code() & 0x3u32) << 16)
+        | (if has_pending_bpm { 1u32 << 18 } else { 0u32 })
+
+    let s = mb.seq.value.load(.Relaxed)
+    mb.seq.value.store(s + 1, .Relaxed)
+    std.sync.fence(.Release)
+
+    mb.words[0].store(pack_u32_pair(flags, snap.active_bpm.to_bits()), .Relaxed)
+    mb.words[1].store(pack_u32_pair(snap.active_bar_count, snap.active_bar_index), .Relaxed)
+    mb.words[2].store(pack_u32_pair(pending_bpm_bits, 0u32), .Relaxed)
+    mb.words[3].store(snap.active_phrase_gen, .Relaxed)
+    mb.words[4].store(snap.active_origin, .Relaxed)
+    mb.words[5].store(snap.dispatched_hits, .Relaxed)
+    mb.words[6].store(snap.pending_request_id, .Relaxed)
+    mb.words[7].store(snap.pending_arm_revision, .Relaxed)
+    mb.words[8].store(snap.pending_cut_sample, .Relaxed)
+    mb.words[9].store(0u64, .Relaxed)
+
+    mb.seq.value.store(s + 2, .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffArrangerSnapshotMailbox.try_read(mb: RiffArrangerSnapshotMailbox) -> Option<RiffArrangerSnapshot> {
+    for _ in 0u64..ARRANGER_SEQLOCK_MAX_RETRIES {
+        let s1 = mb.seq.value.load(.Acquire)
+        if (s1 & 1u64) != 0 {
+            continue
+        }
+        let w0 = mb.words[0].load(.Relaxed)
+        let w1 = mb.words[1].load(.Relaxed)
+        let w2 = mb.words[2].load(.Relaxed)
+        let w3 = mb.words[3].load(.Relaxed)
+        let w4 = mb.words[4].load(.Relaxed)
+        let w5 = mb.words[5].load(.Relaxed)
+        let w6 = mb.words[6].load(.Relaxed)
+        let w7 = mb.words[7].load(.Relaxed)
+        let w8 = mb.words[8].load(.Relaxed)
+        std.sync.fence(.Acquire)
+        let s2 = mb.seq.value.load(.Relaxed)
+        if s1 == s2 {
+            let flags = unpack_lo_u32(w0)
+            let active_bpm = std.f32.from_bits(unpack_hi_u32(w0))
+            let has_pending_bpm = ((flags >> 18) & 0x1u32) != 0
+            let pending_bpm: Option<f32> = if has_pending_bpm {
+                .Some(std.f32.from_bits(unpack_lo_u32(w2)))
+            } else {
+                .None
+            }
+            return .Some(RiffArrangerSnapshot {
+                active_stage: ActivePlaybackStage.from_code(flags & 0x1u32),
+                active_meter: bloodykit.music.TimeSignature.from_code((flags >> 1) & 0x3u32),
+                active_bpm,
+                active_style: GenreStyle.from_code((flags >> 3) & 0x7u32),
+                active_bar_count: unpack_lo_u32(w1),
+                active_bar_index: unpack_hi_u32(w1),
+                active_phrase_gen: w3,
+                active_origin: w4,
+                dispatched_hits: w5,
+                pending_stage: PendingAttemptStage.from_code((flags >> 8) & 0xffu32),
+                pending_request_id: w6,
+                pending_arm_revision: w7,
+                pending_meter: bloodykit.music.TimeSignature.from_code((flags >> 16) & 0x3u32),
+                pending_bpm,
+                pending_cut_sample: w8,
+            })
+        }
+    }
+    .None
+}
+
+/// Dedicated Phase 4 fixed-playback arranger worker: sole producer of timed `DrumHitEvent`s
+/// on `arranger_events`, driving `RiffLoopScheduler` while offloading `compose_phrase_from_take`
+/// to `run_phrase_composer_worker` via `compose_jobs` / `compose_results`.
+pub fn run_riff_arranger_worker(
+    dsp_mailbox: bloodykit.dsp.RiffSnapshotMailbox,
+    takes_in: std.sync.Channel<bloodykit.dsp.RiffTake>,
+    compose_jobs: std.sync.Channel<ComposeJob>,
+    compose_results: std.sync.Channel<ComposeResult>,
+    arranger_events: bloodykit.audio_io.HitEventRing,
+    control: RiffArrangerControl,
+    mailbox: RiffArrangerSnapshotMailbox,
+    render_sample_clock: Atomic<u64>,
+    target_buffer_frames: Atomic<u64>,
+    stop_flag: Atomic<bool>,
+) needs { std.sys.Clock } {
+    let scheduler = RiffLoopScheduler.new()
+    let last_listen_id: u64 = 0
+    let last_stop_epoch: u64 = 0
+    let last_published = RiffArrangerSnapshot {}
+
+    while !stop_flag.load(.Acquire) {
+        // 1. Apply Stop and Listen in causal order using `stopped_req_id`.
+        let cur_stop = control.stop_epoch.load(.Acquire)
+        let cur_stopped_id = control.stopped_req_id.load(.Acquire)
+        let cur_listen = control.listen_req_id.load(.Acquire)
+
+        if cur_stop != last_stop_epoch {
+            last_stop_epoch = cur_stop
+            if cur_stopped_id >= cur_listen {
+                last_listen_id = cur_listen
+            }
+            scheduler.on_stop(arranger_events)
+        }
+
+        if cur_listen > last_listen_id && cur_listen > cur_stopped_id {
+            last_listen_id = cur_listen
+            let cfg = control.listen_config_word.load(.Acquire)
+            let meter = bloodykit.music.TimeSignature.from_code((cfg & 0x3u64).to_u32())
+            let length: PhraseLength = if ((cfg >> 2) & 0x1u64) != 0 { .EightBars } else { .FourBars }
+            let style_ov = bloodykit.music.StyleOverride.from_code(((cfg >> 4) & 0xfu64).to_u32())
+            let _ = scheduler.on_listen(cur_listen, meter, length, style_ov)
+        }
+
+        // 2. Observe DSP riff session snapshots (tracks Acquiring/Recording/Failed & octave rearms).
+        if dsp_mailbox.try_read() is .Some(dsp_snap) {
+            scheduler.on_dsp_snapshot(dsp_snap)
+        }
+
+        // 3. Forward any completed 2-bar RiffTake to the background composer worker.
+        while takes_in.try_recv() is .Ok(take) {
+            let req_id = take.request_id
+            let arm_rev = take.arm_revision
+            if scheduler.accept_take_for_compose(req_id, arm_rev) {
+                let job = ComposeJob {
+                    request_id: req_id,
+                    arm_revision: arm_rev,
+                    take,
+                    length: scheduler.pending_length,
+                    style_override: scheduler.pending_style_override,
+                }
+                let _ = compose_jobs.try_send(move job)
+            }
+        }
+
+        // 4. Receive completed phrases from the background composer worker (rejects stale replies).
+        while compose_results.try_recv() is .Ok(res) {
+            let _ = scheduler.on_composed_phrase(res.request_id, res.arm_revision, move res.phrase)
+        }
+
+        // 5. Schedule active loop hits and commit initial start or bar-boundary replacement.
+        let render_head = render_sample_clock.load(.Acquire)
+        let playback_target = target_buffer_frames.load(.Acquire)
+        let window = arranger_submission_window(playback_target)
+        let _ = scheduler.dispatch(render_head, window, arranger_events)
+
+        let next_snap = scheduler.snapshot()
+        if next_snap != last_published {
+            mailbox.publish(next_snap)
+            last_published = next_snap
+        }
+
+        if !stop_flag.load(.Acquire) {
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+}

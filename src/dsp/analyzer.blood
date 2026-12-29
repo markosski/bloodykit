@@ -354,6 +354,7 @@ priv fn RiffCaptureSession.finalize_take_if_complete(mut s: RiffCaptureSession, 
     if s.captured_next_sample >= bar3_start && s.take_buf.len() >= take_len {
         let take = RiffTake {
             request_id: grid.request_id,
+            arm_revision: grid.arm_revision,
             meter: grid.meter,
             bpm: grid.bpm,
             beat_period_samples: grid.period,

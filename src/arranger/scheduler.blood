@@ -911,3 +911,407 @@ pub fn LiveArranger.step(
     }
     a.dispatch_due_hits(snap.sample_clock, RenderClockBridge {}, arranger_events, window_samples)
 }
+
+// ============================================================================
+// ADR 0002 Phase 4: Fixed-Tempo Loop Scheduler & Bar-Boundary Replacement
+// ============================================================================
+
+/// Pure-Blood fixed-tempo loop scheduler and pending-attempt coordinator (ADR 0002 Phase 4).
+///
+/// - Loops the active `ComposedPhrase` indefinitely from its frozen `active_origin` with
+///   zero accumulated rounding drift (no auto-stop on silence).
+/// - Starts initial playback at the earliest click-grid downbeat `>= max(render_head, frontier)`.
+/// - Commits re-Listen replacements atomically at the earliest unreserved active bar end
+///   using `HitEventRing.try_commit_phrase_cut`, deferring cleanly to the following bar end
+///   if the renderer has already reserved through the candidate boundary.
+/// - Keeps active playback undisturbed while a pending Listen/Capture/Compose attempt runs,
+///   fails, or rearms via Half-time / Double-time octave correction.
+pub struct RiffLoopScheduler {
+    pub active_phrase: Option<ComposedPhrase> = .None
+    pub active_origin: u64 = 0
+    pub active_phrase_gen: u64 = 0
+    pub active_phrase_wrap: u64 = 0
+    pub active_hit_cursor: u64 = 0
+    pub active_bar_index: u32 = 0
+    pub dispatched_hits: u64 = 0
+
+    pub pending_request_id: u64 = 0
+    pub pending_arm_revision: u64 = 0
+    pub pending_stage: PendingAttemptStage = .None
+    pub pending_meter: bloodykit.music.TimeSignature = .FourFour
+    pub pending_length: PhraseLength = .FourBars
+    pub pending_style_override: bloodykit.music.StyleOverride = .Auto
+    pub pending_bpm: Option<f32> = .None
+    pub pending_phrase: Option<ComposedPhrase> = .None
+    pub pending_cut_sample: Option<u64> = .None
+}
+
+pub fn RiffLoopScheduler.new() -> RiffLoopScheduler {
+    RiffLoopScheduler {}
+}
+
+/// Exact engine-sample position of bar `total_bar` (0-indexed from `origin`) on `phrase`'s fixed grid.
+@budget(max_heap_allocs: 0)
+pub fn phrase_bar_downbeat(origin: u64, phrase: ComposedPhrase, total_bar: u64) -> u64 {
+    let bar_len_f = phrase.meter.beats_per_bar().to_f64() * phrase.pulse_period_samples()
+    origin + (total_bar.to_f64() * bar_len_f).round().to_u64()
+}
+
+/// Exact engine-sample position of `hit` on loop iteration `wrap` from `origin` (zero drift).
+@budget(max_heap_allocs: 0)
+pub fn phrase_hit_render_sample(
+    origin: u64,
+    phrase: ComposedPhrase,
+    wrap: u64,
+    hit: PhraseHit,
+) -> u64 {
+    let bar_pulses = phrase.meter.beats_per_bar().to_f64()
+    let pulse_period = phrase.pulse_period_samples()
+    let total_bar = wrap * phrase.bar_count + hit.bar_index
+    let nominal = ((total_bar.to_f64() * bar_pulses + hit.beat_pos.to_f64()) * pulse_period).round().to_i64()
+    let raw = origin.to_i64() + nominal + hit.timing_offset_samples
+    if raw < origin.to_i64() { origin } else { raw.to_u64() }
+}
+
+/// Begins tracking a new pending Listen attempt. Leaves any active loop playing undisturbed.
+pub fn RiffLoopScheduler.on_listen(
+    mut s: RiffLoopScheduler,
+    request_id: u64,
+    meter: bloodykit.music.TimeSignature,
+    length: PhraseLength,
+    style_override: bloodykit.music.StyleOverride,
+) -> bool {
+    if request_id == 0 || request_id <= s.pending_request_id {
+        return false
+    }
+    s.pending_request_id = request_id
+    s.pending_arm_revision = 0
+    s.pending_stage = .Acquiring
+    s.pending_meter = meter
+    s.pending_length = length
+    s.pending_style_override = style_override
+    s.pending_bpm = .None
+    s.pending_phrase = .None
+    s.pending_cut_sample = .None
+    true
+}
+
+/// Cancels both any pending Listen/Compose attempt and active playback, invalidating queued hits.
+pub fn RiffLoopScheduler.on_stop(
+    mut s: RiffLoopScheduler,
+    arranger_events: bloodykit.audio_io.HitEventRing,
+) {
+    s.active_phrase = .None
+    s.active_origin = 0
+    s.active_phrase_wrap = 0
+    s.active_hit_cursor = 0
+    s.active_bar_index = 0
+    s.pending_arm_revision += 1
+    s.pending_stage = .None
+    s.pending_bpm = .None
+    s.pending_phrase = .None
+    s.pending_cut_sample = .None
+    arranger_events.invalidate()
+}
+
+/// Updates the pending attempt from a DSP `RiffSessionSnapshot`.
+/// Automatically invalidates any in-flight composition or pending switch if an octave
+/// correction bumped `arm_revision`, while leaving active playback untouched.
+pub fn RiffLoopScheduler.on_dsp_snapshot(
+    mut s: RiffLoopScheduler,
+    snap: bloodykit.dsp.RiffSessionSnapshot,
+) {
+    if snap.request_id == 0 || snap.request_id != s.pending_request_id {
+        return
+    }
+    if s.pending_stage == .None {
+        return
+    }
+    if snap.arm_revision > s.pending_arm_revision {
+        s.pending_arm_revision = snap.arm_revision
+        if s.pending_stage == .Composing || s.pending_stage == .WaitingForBoundary {
+            s.pending_phrase = .None
+            s.pending_cut_sample = .None
+        }
+    } else if snap.arm_revision < s.pending_arm_revision {
+        return
+    }
+    s.pending_bpm = snap.bpm
+    match snap.stage {
+        .Idle => ()
+        .Acquiring => s.pending_stage = .Acquiring
+        .Armed => {
+            s.pending_phrase = .None
+            s.pending_cut_sample = .None
+            s.pending_stage = .Armed
+        }
+        .RecordingBar1 => {
+            s.pending_phrase = .None
+            s.pending_cut_sample = .None
+            s.pending_stage = .RecordingBar1
+        }
+        .RecordingBar2 => {
+            s.pending_phrase = .None
+            s.pending_cut_sample = .None
+            s.pending_stage = .RecordingBar2
+        }
+        .Captured => {
+            if s.pending_stage != .WaitingForBoundary {
+                s.pending_stage = .Composing
+            }
+        }
+        .Failed(reason) => {
+            s.pending_phrase = .None
+            s.pending_cut_sample = .None
+            s.pending_stage = .Failed(reason)
+        }
+    }
+}
+
+/// Directly invalidates a pending composition or boundary switch when Half-time / Double-time
+/// octave correction restarts the pending take (keeps active playback uninterrupted).
+pub fn RiffLoopScheduler.on_octave_rearm(
+    mut s: RiffLoopScheduler,
+    request_id: u64,
+    new_arm_revision: u64,
+) -> bool {
+    if request_id != s.pending_request_id || new_arm_revision <= s.pending_arm_revision {
+        return false
+    }
+    if s.pending_stage == .None {
+        return false
+    }
+    s.pending_arm_revision = new_arm_revision
+    s.pending_phrase = .None
+    s.pending_cut_sample = .None
+    s.pending_stage = .Armed
+    true
+}
+
+/// Marks a completed 2-bar take as accepted for background composition if its `(request_id, arm_revision)`
+/// matches the current pending attempt. Returns `false` for stale takes.
+pub fn RiffLoopScheduler.accept_take_for_compose(
+    mut s: RiffLoopScheduler,
+    request_id: u64,
+    arm_revision: u64,
+) -> bool {
+    if request_id == 0 || request_id != s.pending_request_id || s.pending_stage == .None {
+        return false
+    }
+    if arm_revision < s.pending_arm_revision {
+        return false
+    }
+    if s.pending_stage is .Failed(_) {
+        return false
+    }
+    s.pending_arm_revision = arm_revision
+    s.pending_stage = .Composing
+    true
+}
+
+/// Accepts a background-composed `ComposedPhrase` if its `(request_id, arm_revision)` still
+/// matches the current pending attempt and `phrase.validate()` passes. Rejects stale replies.
+pub fn RiffLoopScheduler.on_composed_phrase(
+    mut s: RiffLoopScheduler,
+    request_id: u64,
+    arm_revision: u64,
+    move phrase: ComposedPhrase,
+) -> bool {
+    if request_id == 0
+        || request_id != s.pending_request_id
+        || arm_revision != s.pending_arm_revision
+        || s.pending_stage != .Composing
+    {
+        return false
+    }
+    if !phrase.validate() {
+        return false
+    }
+    s.pending_bpm = .Some(phrase.bpm)
+    s.pending_phrase = .Some(move phrase)
+    s.pending_stage = .WaitingForBoundary
+    true
+}
+
+priv fn RiffLoopScheduler.install_active_phrase(
+    mut s: RiffLoopScheduler,
+    move phrase: ComposedPhrase,
+    origin: u64,
+) {
+    s.active_phrase_gen += 1
+    s.active_origin = origin
+    s.active_phrase_wrap = 0
+    s.active_hit_cursor = 0
+    s.active_bar_index = 0
+    s.active_phrase = .Some(move phrase)
+    s.pending_stage = .None
+    s.pending_cut_sample = .None
+}
+
+priv fn RiffLoopScheduler.dispatch_active_until(
+    mut s: RiffLoopScheduler,
+    render_head: u64,
+    horizon: u64,
+    limit_exclusive: Option<u64>,
+    arranger_events: bloodykit.audio_io.HitEventRing,
+) -> u64 {
+    let .Some(phrase) = s.active_phrase else { return 0 }
+    if phrase.hits.is_empty() {
+        return 0
+    }
+    let stop_at = match limit_exclusive {
+        .Some(lim) => std.num.min(horizon, lim)
+        .None => horizon
+    }
+    let stop_gen = arranger_events.generation()
+    let tolerance = bloodykit.audio_io.MAX_OVERDUE_TOLERANCE_SAMPLES
+    let emitted: u64 = 0
+    let max_steps: u64 = 256
+
+    for _ in 0u64..max_steps {
+        let h = phrase.hits[s.active_hit_cursor]
+        let target = phrase_hit_render_sample(s.active_origin, phrase, s.active_phrase_wrap, h)
+        if target >= stop_at {
+            break
+        }
+        if target < render_head && render_head - target > tolerance {
+            s.active_hit_cursor += 1
+            if s.active_hit_cursor >= phrase.hits.len() {
+                s.active_hit_cursor = 0
+                s.active_phrase_wrap += 1
+            }
+            continue
+        }
+        let pushed = arranger_events.try_push(bloodykit.audio_io.DrumHitEvent {
+            piece: h.piece,
+            velocity: h.velocity,
+            sample_offset: target,
+            generation: stop_gen,
+            bar_revision: s.active_phrase_gen,
+            timing_slot: 0,
+        })
+        if !pushed {
+            break
+        }
+        emitted += 1
+        s.dispatched_hits += 1
+        s.active_hit_cursor += 1
+        if s.active_hit_cursor >= phrase.hits.len() {
+            s.active_hit_cursor = 0
+            s.active_phrase_wrap += 1
+        }
+    }
+
+    if render_head >= s.active_origin {
+        let bar_s = phrase.bar_samples()
+        if bar_s > 0 {
+            let elapsed_bars = (render_head - s.active_origin) / bar_s
+            s.active_bar_index = (elapsed_bars % phrase.bar_count).to_u32()
+        }
+    }
+
+    emitted
+}
+
+/// Advances fixed-tempo scheduling and commits initial starts or bar-boundary replacements
+/// atomically against `arranger_events.render_frontier()`. Returns total drum hits dispatched.
+pub fn RiffLoopScheduler.dispatch(
+    mut s: RiffLoopScheduler,
+    render_head: u64,
+    window_samples: u64,
+    arranger_events: bloodykit.audio_io.HitEventRing,
+) -> u64 {
+    let horizon = render_head + window_samples
+    let emitted: u64 = 0
+
+    // Case 1: Initial entry from Idle -> start incoming Bar 1 on the earliest click-grid
+    // downbeat `>= max(render_head, frontier)` (at or after Bar 3 of the click grid).
+    if s.active_phrase is .None && s.pending_stage == .WaitingForBoundary {
+        if s.pending_phrase.take() is .Some(next_phrase) {
+            let earliest = std.num.max(render_head, arranger_events.render_frontier())
+            let bar_len_f = next_phrase.meter.beats_per_bar().to_f64() * next_phrase.pulse_period_samples()
+            let origin = next_phrase.fixed_grid_origin
+            let k: u64 = if earliest <= origin {
+                2u64
+            } else {
+                let raw = ((earliest - origin).to_f64() / bar_len_f).ceil().to_u64()
+                std.num.max(2u64, raw)
+            }
+            let start_sample = origin + (k.to_f64() * bar_len_f).round().to_u64()
+            if start_sample < earliest {
+                start_sample = origin + ((k + 1).to_f64() * bar_len_f).round().to_u64()
+            }
+            s.install_active_phrase(move next_phrase, start_sample)
+        }
+    }
+
+    // Case 2: Replacement while Playing -> commit at the earliest unreserved active bar end.
+    if s.active_phrase is .Some(cur_phrase) && s.pending_stage == .WaitingForBoundary && s.pending_phrase.is_some() {
+        let earliest = std.num.max(render_head, arranger_events.render_frontier())
+        let cur_bar_len_f = cur_phrase.meter.beats_per_bar().to_f64() * cur_phrase.pulse_period_samples()
+        let cut_bar: u64 = if earliest <= s.active_origin {
+            1u64
+        } else {
+            let raw = ((earliest - s.active_origin).to_f64() / cur_bar_len_f).ceil().to_u64()
+            std.num.max(1u64, raw)
+        }
+        let cut_sample = phrase_bar_downbeat(s.active_origin, cur_phrase, cut_bar)
+        if cut_sample < earliest {
+            cut_bar += 1
+            cut_sample = phrase_bar_downbeat(s.active_origin, cur_phrase, cut_bar)
+        }
+        s.pending_cut_sample = .Some(cut_sample)
+
+        if cut_sample <= horizon {
+            // Dispatch all remaining outgoing hits strictly before `cut_sample` first.
+            emitted += s.dispatch_active_until(render_head, horizon, .Some(cut_sample), arranger_events)
+            // Atomically commit the cut against the renderer's reservation frontier.
+            if arranger_events.try_commit_phrase_cut(s.active_phrase_gen, cut_sample).is_some() {
+                if s.pending_phrase.take() is .Some(next_phrase) {
+                    s.install_active_phrase(move next_phrase, cut_sample)
+                    emitted += s.dispatch_active_until(render_head, horizon, .None, arranger_events)
+                    return emitted
+                }
+            } else {
+                // Missed boundary: renderer reserved through `cut_sample`. Defer cleanly to the
+                // following active bar end and keep dispatching the full current bar.
+                let next_cut = phrase_bar_downbeat(s.active_origin, cur_phrase, cut_bar + 1)
+                s.pending_cut_sample = .Some(next_cut)
+                emitted += s.dispatch_active_until(render_head, horizon, .Some(next_cut), arranger_events)
+                return emitted
+            }
+        } else {
+            emitted += s.dispatch_active_until(render_head, horizon, .Some(cut_sample), arranger_events)
+            return emitted
+        }
+    }
+
+    // Case 3: Steady-state fixed-tempo looping (no pending boundary in horizon).
+    emitted += s.dispatch_active_until(render_head, horizon, .None, arranger_events)
+    emitted
+}
+
+/// Builds a snapshot of both active playback and any concurrent pending Listen attempt.
+pub fn RiffLoopScheduler.snapshot(s: RiffLoopScheduler) -> RiffArrangerSnapshot {
+    let (active_stage, active_meter, active_bpm, active_style, active_bar_count) = match s.active_phrase {
+        .Some(p) => (ActivePlaybackStage.Playing, p.meter, p.bpm, p.style, p.bar_count.to_u32())
+        .None => (ActivePlaybackStage.Idle, bloodykit.music.TimeSignature.FourFour, 0.0f32, GenreStyle.Rock, 4u32)
+    }
+    RiffArrangerSnapshot {
+        active_stage,
+        active_meter,
+        active_bpm,
+        active_style,
+        active_bar_count,
+        active_bar_index: s.active_bar_index,
+        active_phrase_gen: s.active_phrase_gen,
+        active_origin: s.active_origin,
+        dispatched_hits: s.dispatched_hits,
+        pending_stage: s.pending_stage,
+        pending_request_id: s.pending_request_id,
+        pending_arm_revision: s.pending_arm_revision,
+        pending_meter: s.pending_meter,
+        pending_bpm: s.pending_bpm,
+        pending_cut_sample: s.pending_cut_sample ?? 0u64,
+    }
+}

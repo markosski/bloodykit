@@ -1095,3 +1095,37 @@ test "run_audio_render_loop_with_riff never calls status, polls overruns immedia
         run_mock_riff_render_test(status_calls, backend_overruns, capture_phase)
     }
 }
+
+test "HitEventRing.try_commit_phrase_cut retires outgoing hits at/after cut while preserving earlier hits and respecting frontier" {
+    let ui_ring = HitEventRing.new(16)
+    let ring = HitEventRing.new(32)
+    let telemetry = TelemetryRing.new(32)
+    let pending = ArrangerRenderQueue.new()
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+    let gen = ring.generation()
+
+    // Outgoing phrase (bar_revision = 1): hits at 100 (before cut), 256 (at cut), 300 (after cut).
+    assert ring.try_push(DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 100, generation: gen, bar_revision: 1 })
+    assert ring.try_push(DrumHitEvent { piece: .SnareCenter, velocity: 0.8, sample_offset: 256, generation: gen, bar_revision: 1 })
+    assert ring.try_push(DrumHitEvent { piece: .TomHigh, velocity: 0.8, sample_offset: 300, generation: gen, bar_revision: 1 })
+    // Incoming phrase (bar_revision = 2): Bar 1 downbeat anchored at exact cut = 256.
+    assert ring.try_push(DrumHitEvent { piece: .China, velocity: 0.9, sample_offset: 256, generation: gen, bar_revision: 2 })
+
+    // Commit cut for outgoing phrase 1 at 256 while frontier == 0 <= 256.
+    assert ring.try_commit_phrase_cut(1, 256).is_some()
+
+    assert render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+    assert render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 0
+    assert render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+
+    let .Some(h1) = telemetry.try_pop() else { assert false; return }
+    let .Some(h2) = telemetry.try_pop() else { assert false; return }
+    assert h1.piece == .Kick && h1.sample_time == 100
+    assert h2.piece == .China && h2.sample_time == 256
+    assert telemetry.try_pop() is .None
+
+    // Frontier is now 384: attempting to cut phrase 2 at 256 (< 384) must fail; cut at 384 succeeds.
+    assert ring.try_commit_phrase_cut(2, 256) is .None
+    assert ring.try_commit_phrase_cut(2, 384).is_some()
+}
