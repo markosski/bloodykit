@@ -1133,3 +1133,420 @@ test "riff tempo locks jittered syncopated bars in three-four and six-eight" {
     assert_humanized_riff_lock(.ThreeFour, 5)
     assert_humanized_riff_lock(.SixEight, 5)
 }
+
+// ============================================================================
+// ADR 0002 Phase 2: Fixed Grid, Click, Two-Bar Capture & Octave Rearm Tests
+// ============================================================================
+
+priv fn drive_render_step(
+    mut click: bloodykit.audio_io.MetronomeClickRenderer,
+    mut render_head: u64,
+    target_render_head: u64,
+    mut mix: [f32],
+    gain: f32,
+) -> (u64, f32) {
+    let fired: u64 = 0
+    let post_bar3_peak: f32 = 0.0
+    while render_head < target_render_head {
+        for i in 0u64..mix.len() { mix[i] = 0.0 }
+        let c = click.mix_block(mut mix, render_head, 128, gain)
+        fired += c
+        if click.active_grid is .None && click.last_completed_grid is .Some(done) {
+            if render_head >= done.bar3_render_sample() {
+                for s in mix {
+                    let a = s.abs()
+                    if a > post_bar3_peak { post_bar3_peak = a }
+                }
+            }
+        }
+        render_head += 128
+    }
+    (fired, post_bar3_peak)
+}
+
+test "RiffCaptureSession captures exact [bar1_start, bar3_start) across all meters with synthetic latency and uneven chunks" {
+    let meters: [bloodykit.music.TimeSignature; 3] = [.FourFour, .ThreeFour, .SixEight]
+    let bpms: [f32; 3] = [104.0, 112.0, 94.0]
+    let expected_clicks: [u64; 3] = [8, 6, 12]
+    let chunk_sizes: [u64; 6] = [73, 191, 37, 256, 113, 64]
+    let playback_queued: u64 = 384
+    let duplex_latency: u64 = 512
+
+    for m_idx in 0u64..3 {
+        let meter = meters[m_idx]
+        let bpm = bpms[m_idx]
+        let riff = render_humanized_riff(bpm, meter, 0)
+        let session = RiffCaptureSession.new(meter)
+        let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+        let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+
+        let init_cmd = session.start_listen(m_idx + 1, meter)
+        let init_timing = bloodykit.audio_io.DuplexTiming {
+            capture_head: 0,
+            playback_queued,
+            duplex_latency,
+            active: true,
+        }
+        let _ = click.apply_command(init_cmd, 0, 0, init_timing)
+
+        // Build a long capture stream (~16 seconds) by repeating the riff buffer.
+        let total_stream_len: u64 = riff.len() * 2
+        let stream: Vec<f32> = Vec.with_capacity(total_stream_len)
+        for i in 0u64..total_stream_len {
+            stream.push(riff[i % riff.len()])
+        }
+
+        let pos: u64 = 0
+        let render_head: u64 = 0
+        let chunk_idx: u64 = 0
+        let total_clicks: u64 = 0
+        let markers_injected = false
+        let scheduled_grid: Option<bloodykit.audio_io.RiffGrid> = .None
+        let got_take: Option<RiffTake> = .None
+
+        while pos < total_stream_len {
+            let sz = std.num.min(chunk_sizes[chunk_idx % chunk_sizes.len()], total_stream_len - pos)
+            chunk_idx += 1
+            let step = session.push_capture_chunk(pos, stream.view_of()[pos..(pos + sz)])
+            pos += sz
+
+            // Advance renderer alongside capture clock.
+            let (c_fired, post_pk) = drive_render_step(mut click, mut render_head, pos, mut mix, 1.0)
+            total_clicks += c_fired
+            assert post_pk == 0.0
+
+            if !(step.command is .None) {
+                let timing = bloodykit.audio_io.DuplexTiming {
+                    capture_head: pos,
+                    playback_queued,
+                    duplex_latency,
+                    active: true,
+                }
+                // Simulate a 128-frame already-reserved block at `render_head`!
+                let frontier = render_head + 128
+                let .Some(sched) = click.apply_command(step.command, render_head, frontier, timing) else {
+                    assert false
+                    return
+                }
+                if sched is .Scheduled(grid) {
+                    assert grid.origin >= frontier
+                    assert grid.capture_start >= pos + playback_queued + duplex_latency
+                    scheduled_grid = .Some(grid)
+                    // Inject exact sample markers around `[bar1_start, bar3_start)`!
+                    let b1 = grid.capture_start
+                    let b2 = b1 + grid.bar1_len()
+                    let b3 = grid.capture_end()
+                    assert b3 + 1 < stream.len()
+                    stream[b1 - 1] = -0.99
+                    stream[b1] = 0.91
+                    stream[b2] = 0.82
+                    stream[b3 - 1] = 0.73
+                    stream[b3] = -0.88
+                    markers_injected = true
+                }
+                let _ = session.on_schedule(sched)
+            }
+
+            if step.take_ready {
+                got_take = session.take_completed()
+                break
+            }
+        }
+
+        assert markers_injected
+        let .Some(grid) = scheduled_grid else { assert false; return }
+        let .Some(take) = got_take else { assert false; return }
+
+        // Advance renderer well past Bar 3 to verify all clicks fire and stop cleanly at Bar 3.
+        let (tail_clicks, post_pk) = drive_render_step(
+            mut click,
+            mut render_head,
+            grid.bar3_render_sample() + 4096,
+            mut mix,
+            1.0,
+        )
+        total_clicks += tail_clicks
+        assert post_pk == 0.0
+        assert total_clicks == expected_clicks[m_idx]
+        assert click.active_grid is .None
+        let .Some(done_grid) = click.last_completed_grid else { assert false; return }
+        assert done_grid.origin == take.fixed_grid_origin
+
+        // Verify exact `[bar1_start, bar3_start)` take metadata and sample-for-sample alignment!
+        assert take.request_id == m_idx + 1
+        assert take.meter == meter
+        assert (take.bpm - bpm).abs() <= 2.0
+        assert take.sample_rate == DSP_SAMPLE_RATE
+        assert take.fixed_grid_origin == grid.origin
+        assert take.bar1_capture_sample == grid.capture_start
+        assert take.bar3_capture_sample == grid.capture_end()
+        assert take.samples.len() == grid.take_len()
+        assert (take.samples[0] - 0.91).abs() < 0.0001
+        assert (take.samples[take.bar1_len] - 0.82).abs() < 0.0001
+        assert (take.samples[take.samples.len() - 1] - 0.73).abs() < 0.0001
+    }
+}
+
+test "RiffCaptureSession fails cleanly on capture dropout inside take and cancels clicks" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let session = RiffCaptureSession.new(.FourFour)
+    let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+    let _ = session.start_listen(1, .FourFour)
+
+    let pos: u64 = 0
+    let scheduled: Option<bloodykit.audio_io.RiffGrid> = .None
+    while pos + 256 <= riff.len() {
+        let step = session.push_capture_chunk(pos, riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(_) {
+            let timing = bloodykit.audio_io.DuplexTiming {
+                capture_head: pos,
+                playback_queued: 384,
+                duplex_latency: 256,
+                active: true,
+            }
+            let .Some(sched) = click.apply_command(step.command, pos, pos, timing) else { assert false; return }
+            if sched is .Scheduled(g) { scheduled = .Some(g) }
+            let _ = session.on_schedule(sched)
+            break
+        }
+    }
+    let .Some(grid) = scheduled else { assert false; return }
+    assert grid.capture_start > pos + 512
+
+    // A gap strictly BEFORE `bar1_start` must NOT falsely fail the take.
+    let pre_gap_chunk: Vec<f32> = Vec.filled(128, 0.1f32)
+    let gap_before = session.push_capture_chunk(pos + 64, pre_gap_chunk.view_of())
+    assert gap_before.failed is .None
+    assert session.stage == .Armed
+
+    // Advance cleanly into Bar 1, then inject a 256-sample dropout inside `[bar1_start, bar3_start)`.
+    let b1 = grid.capture_start
+    let fill_chunk: Vec<f32> = Vec.filled(512, 0.25f32)
+    let r1 = session.push_capture_chunk(b1, fill_chunk.view_of())
+    assert r1.failed is .None
+    assert session.stage == .RecordingBar1
+
+    let r2 = session.push_capture_chunk(b1 + 512 + 256, fill_chunk.view_of())
+    assert r2.failed == .Some(.Dropout)
+    assert session.stage == .Failed(.Dropout)
+    assert session.take_completed() is .None
+    assert r2.command is .Cancel { .. }
+
+    // Applying the cancel command stops all remaining clicks on the renderer.
+    let timing = bloodykit.audio_io.DuplexTiming { capture_head: b1 + 1024, active: true }
+    let _ = click.apply_command(r2.command, grid.origin, grid.origin, timing)
+    assert click.active_grid is .None
+}
+
+test "RiffCaptureSession cancellation via Stop and newer request ID invalidates stale clicks and schedules" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let session = RiffCaptureSession.new(.FourFour)
+    let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+    let _ = session.start_listen(10, .FourFour)
+    // Non-monotonic request ID must be ignored.
+    assert session.start_listen(10, .ThreeFour) is .None
+    assert session.start_listen(9, .ThreeFour) is .None
+    assert session.request_id == 10
+
+    let pos: u64 = 0
+    let arm_cmd: bloodykit.audio_io.RiffRenderCommand = .None
+    while pos + 256 <= riff.len() {
+        let step = session.push_capture_chunk(pos, riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(_) {
+            arm_cmd = step.command
+            break
+        }
+    }
+    assert arm_cmd is .Arm(_)
+    let timing = bloodykit.audio_io.DuplexTiming { capture_head: pos, playback_queued: 384, active: true }
+    let .Some(sched10) = click.apply_command(arm_cmd, pos, pos, timing) else { assert false; return }
+
+    // Start a newer Listen (request_id = 11) BEFORE schedule reply for request 10 arrives!
+    let cancel_cmd = session.start_listen(11, .ThreeFour)
+    assert cancel_cmd is .Cancel { .. }
+    let _ = click.apply_command(cancel_cmd, pos, pos, timing)
+    assert click.active_grid is .None
+
+    // Late schedule reply for stale request 10 must be completely ignored.
+    let _ = session.on_schedule(sched10)
+    assert session.active_grid is .None
+    assert session.stage == .Acquiring
+    assert session.request_id == 11
+
+    // Stop cancels everything cleanly.
+    let stop_cmd = session.stop()
+    assert stop_cmd is .Cancel { .. }
+    assert session.stage == .Idle
+    assert session.take_completed() is .None
+}
+
+test "RiffCaptureSession octave correction rearms before capture starts and mid-recording with round-trip" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let session = RiffCaptureSession.new(.FourFour)
+    let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+    let _ = session.start_listen(1, .FourFour)
+
+    let pos: u64 = 0
+    let orig_bpm: f32 = 0.0
+    let orig_grid: Option<bloodykit.audio_io.RiffGrid> = .None
+    while pos + 256 <= riff.len() {
+        let step = session.push_capture_chunk(pos, riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(arm) {
+            orig_bpm = arm.bpm
+            let timing = bloodykit.audio_io.DuplexTiming {
+                capture_head: pos,
+                playback_queued: 384,
+                duplex_latency: 256,
+                active: true,
+            }
+            let .Some(sched) = click.apply_command(step.command, pos, pos, timing) else { assert false; return }
+            if sched is .Scheduled(g) { orig_grid = .Some(g) }
+            let _ = session.on_schedule(sched)
+            break
+        }
+    }
+    let .Some(g_orig) = orig_grid else { assert false; return }
+    assert session.stage == .Armed
+    assert session.can_apply_octave(.Double)
+    assert session.can_apply_octave(.Half)
+
+    // 1. Apply Double-time BEFORE capture starts (while Armed).
+    let .Some(double_cmd) = session.apply_octave_correction(.Double) else { assert false; return }
+    assert !session.can_apply_octave(.Double) // Active direction disabled
+    assert session.can_apply_octave(.Half)    // Opposite direction restores original
+    // Stale old-revision schedule reply must be ignored.
+    let _ = session.on_schedule(.Scheduled(g_orig))
+    assert session.active_grid is .None
+
+    let timing2 = bloodykit.audio_io.DuplexTiming {
+        capture_head: pos,
+        playback_queued: 384,
+        duplex_latency: 256,
+        active: true,
+    }
+    let .Some(.Scheduled(g_double)) = click.apply_command(double_cmd, pos, pos, timing2) else {
+        assert false
+        return
+    }
+    assert (g_double.bpm - orig_bpm * 2.0).abs() < 0.01
+    let _ = session.on_schedule(.Scheduled(g_double))
+    assert session.stage == .Armed
+
+    // 2. Start recording Bar 1 at doubled tempo, then press Half-time MID-RECORDING
+    //    (restores original BPM), then Half-time again (half-time BPM ~52 BPM).
+    let chunk: Vec<f32> = Vec.filled(512, 0.3f32)
+    let _ = session.push_capture_chunk(g_double.capture_start, chunk.view_of())
+    assert session.stage == .RecordingBar1
+
+    let .Some(restore_cmd) = session.apply_octave_correction(.Half) else { assert false; return }
+    let .Arm(restore_arm) = restore_cmd else { assert false; return }
+    assert (restore_arm.bpm - orig_bpm).abs() < 0.01
+    assert session.stage == .Armed
+
+    let .Some(half_cmd) = session.apply_octave_correction(.Half) else { assert false; return }
+    let .Arm(half_arm) = half_cmd else { assert false; return }
+    assert (half_arm.bpm - orig_bpm * 0.5).abs() < 0.01
+    let rec_pos = g_double.capture_start + 512
+    let timing3 = bloodykit.audio_io.DuplexTiming {
+        capture_head: rec_pos,
+        playback_queued: 384,
+        duplex_latency: 256,
+        active: true,
+    }
+    let .Some(.Scheduled(g_half)) = click.apply_command(half_cmd, rec_pos, rec_pos, timing3) else {
+        assert false
+        return
+    }
+    let _ = session.on_schedule(.Scheduled(g_half))
+    assert session.stage == .Armed
+
+    // Complete 2 full bars at the half-time tempo and verify exact length & BPM!
+    let cur = g_half.capture_start
+    let end = g_half.capture_end()
+    let got_take: Option<RiffTake> = .None
+    while cur < end {
+        let n = std.num.min(1024, end - cur)
+        let block: Vec<f32> = Vec.filled(n, 0.42f32)
+        let res = session.push_capture_chunk(cur, block.view_of())
+        cur += n
+        if res.take_ready {
+            got_take = session.take_completed()
+        }
+    }
+    let .Some(take) = got_take else { assert false; return }
+    assert take.request_id == 1
+    assert (take.bpm - orig_bpm * 0.5).abs() < 0.01
+    assert take.samples.len() == g_half.take_len()
+}
+
+test "run_riff_dsp_worker completes a 2-bar take over lock-free RiffRenderLink and RiffControl" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let link = bloodykit.audio_io.RiffRenderLink.new(32768)
+    let ctrl = RiffControl.new(.FourFour)
+    let mailbox = RiffSnapshotMailbox.new()
+    let takes_out: std.sync.Channel<RiffTake> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move takes_out)
+    let stop_flag = Atomic.new(false)
+
+    let req_id = ctrl.request_listen(.FourFour)
+    assert req_id == 1
+
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                run_riff_dsp_worker(link, ctrl, mailbox, takes_out, stop_flag)
+            }
+
+            let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+            let pos: u64 = 0
+            let max_samples = riff.len() * 2
+            let completed: Option<RiffTake> = .None
+
+            while pos < max_samples {
+                // Feed capture in 256-sample chunks, waiting briefly if ring is full.
+                let chunk: Vec<f32> = Vec.with_capacity(256)
+                for i in 0u64..256 {
+                    chunk.push(riff[(pos + i) % riff.len()])
+                }
+                while !link.capture.push(pos, chunk.view_of()) {
+                    let timing = bloodykit.audio_io.DuplexTiming {
+                        capture_head: pos,
+                        playback_queued: 384,
+                        duplex_latency: 256,
+                        active: true,
+                    }
+                    click.sync_link(link, pos, pos, timing)
+                }
+                pos += 256
+
+                // Simulate render worker polling commands & publishing schedules.
+                let timing = bloodykit.audio_io.DuplexTiming {
+                    capture_head: pos,
+                    playback_queued: 384,
+                    duplex_latency: 256,
+                    active: true,
+                }
+                click.sync_link(link, pos, pos, timing)
+
+                if takes_out.try_recv() is .Ok(take) {
+                    completed = .Some(move take)
+                    break
+                }
+            }
+
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+
+            let .Some(take) = completed else { assert false; return }
+            assert take.request_id == 1
+            assert take.meter == .FourFour
+            assert (take.bpm - 104.0).abs() <= 2.0
+            assert take.samples.len() == take.bar3_capture_sample - take.bar1_capture_sample
+            let .Some(snap) = mailbox.try_read() else { assert false; return }
+            assert snap.stage == .Captured
+        }
+    }
+}

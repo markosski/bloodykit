@@ -151,3 +151,403 @@ pub fn DspAnalyzer.snapshot(a: DspAnalyzer) -> DspSnapshot {
         reset_epoch: a.reset_epoch,
     }
 }
+
+// ============================================================================
+// ADR 0002 Phase 2: Fixed-Grid Lock-to-Click & Two-Bar Capture Session
+// ============================================================================
+
+/// Pre-roll ring capacity (power-of-2, ~170 ms at 48 kHz) used to recover samples seamlessly
+/// if a `RiffGrid` schedule reply arrives slightly after `bar1_start` has entered capture.
+priv const RIFF_PREROLL_CAP: u64 = 8192
+priv const RIFF_PREROLL_MASK: u64 = RIFF_PREROLL_CAP - 1
+
+/// Initial take buffer capacity (~5.5 seconds at 48 kHz; covers 2 bars down to ~88 BPM without
+/// reallocation, and grows automatically for slower tempos down to 40 BPM).
+priv const RIFF_TAKE_INITIAL_CAP: u64 = 262144
+
+/// Stateful Phase 2 coordinator owned by the DSP worker (and driven directly in deterministic
+/// tests). Ties `RiffTempoEstimator` acquisition, `RiffTempoCorrection` half/double-time rearm,
+/// monotonic request IDs, and exact `[bar1_start, bar3_start)` two-bar capture with dropout
+/// detection into a single state machine.
+pub struct RiffCaptureSession {
+    priv estimator: RiffTempoEstimator
+    priv preroll_samples: Vec<f32>
+    priv preroll_stamps: Vec<u64>
+    priv preroll_write: u64 = 0
+    priv preroll_count: u64 = 0
+    priv take_buf: Vec<f32>
+    pub request_id: u64 = 0
+    pub arm_revision: u64 = 0
+    pub meter: bloodykit.music.TimeSignature = .FourFour
+    pub stage: RiffStage = .Idle
+    priv correction: Option<RiffTempoCorrection> = .None
+    priv attempt_capture_origin: u64 = 0
+    priv attempt_origin_set: bool = false
+    priv has_capture_cursor: bool = false
+    priv next_capture_sample: u64 = 0
+    priv pending_arm_revision: u64 = 0
+    pub active_grid: Option<bloodykit.audio_io.RiffGrid> = .None
+    priv captured_next_sample: u64 = 0
+    priv completed_take: Option<RiffTake> = .None
+}
+
+pub fn RiffCaptureSession.new(meter: bloodykit.music.TimeSignature) -> RiffCaptureSession {
+    RiffCaptureSession {
+        estimator: RiffTempoEstimator.new(meter),
+        preroll_samples: Vec.filled(RIFF_PREROLL_CAP, 0.0f32),
+        preroll_stamps: Vec.filled(RIFF_PREROLL_CAP, 0u64),
+        take_buf: Vec.with_capacity(RIFF_TAKE_INITIAL_CAP),
+        meter,
+    }
+}
+
+/// Begins a new Listen attempt with a strictly monotonic `request_id` and selected `meter`.
+/// Invalidates any prior clicks or in-progress capture and returns a `Cancel` command for the
+/// render worker (or `.None` if `request_id` is stale / non-monotonic).
+pub fn RiffCaptureSession.start_listen(
+    mut s: RiffCaptureSession,
+    request_id: u64,
+    meter: bloodykit.music.TimeSignature,
+) -> bloodykit.audio_io.RiffRenderCommand {
+    if request_id == 0 || request_id <= s.request_id {
+        return .None
+    }
+    let prev_id = s.request_id
+    s.request_id = request_id
+    s.arm_revision += 1
+    s.meter = meter
+    s.stage = .Acquiring
+    s.estimator.reset(meter)
+    s.correction = .None
+    s.attempt_capture_origin = 0
+    s.attempt_origin_set = false
+    s.pending_arm_revision = 0
+    s.active_grid = .None
+    s.captured_next_sample = 0
+    s.completed_take = .None
+    s.take_buf.clear()
+    .Cancel { request_id: prev_id, arm_revision: s.arm_revision }
+}
+
+/// Stops any active Listen, click, or 2-bar capture and returns a `Cancel` command for the
+/// render worker.
+pub fn RiffCaptureSession.stop(mut s: RiffCaptureSession) -> bloodykit.audio_io.RiffRenderCommand {
+    s.arm_revision += 1
+    s.stage = .Idle
+    s.correction = .None
+    s.attempt_origin_set = false
+    s.pending_arm_revision = 0
+    s.active_grid = .None
+    s.captured_next_sample = 0
+    s.completed_take = .None
+    s.take_buf.clear()
+    .Cancel { request_id: s.request_id, arm_revision: s.arm_revision }
+}
+
+/// Fails an active capture cleanly if the audio stream is reconfigured or reset mid-attempt.
+pub fn RiffCaptureSession.on_stream_reset(mut s: RiffCaptureSession) -> bloodykit.audio_io.RiffRenderCommand {
+    s.preroll_write = 0
+    s.preroll_count = 0
+    s.has_capture_cursor = false
+    s.next_capture_sample = 0
+    match s.stage {
+        .Acquiring | .Armed | .RecordingBar1 | .RecordingBar2 => {
+            s.arm_revision += 1
+            s.pending_arm_revision = 0
+            s.active_grid = .None
+            s.captured_next_sample = 0
+            s.completed_take = .None
+            s.take_buf.clear()
+            s.stage = .Failed(.StreamReset)
+            .Cancel { request_id: s.request_id, arm_revision: s.arm_revision }
+        }
+        _ => .None
+    }
+}
+
+/// Queries whether Half-time or Double-time correction is currently enabled on the pending lock.
+pub fn RiffCaptureSession.can_apply_octave(s: RiffCaptureSession, octave: RiffTempoOctave) -> bool {
+    match s.stage {
+        .Armed | .RecordingBar1 | .RecordingBar2 | .Captured => {
+            if s.correction is .Some(corr) {
+                corr.can_apply(octave)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Applies Half-time or Double-time correction on a pending lock (ADR 0002 Decisions 10–11):
+/// - Before capture starts (`.Armed`): rearms click + capture on the corrected tempo.
+/// - Mid-recording (`.RecordingBar1`/`.RecordingBar2`) or post-capture (`.Captured`):
+///   cancels the current take/clicks and restarts the metronome and 2-bar capture at the
+///   corrected tempo, retaining the acquired lock's BPM and phase reference for round trips.
+/// Returns `.Some(RiffRenderCommand.Arm(...))` when applied, or `.None` if disallowed/out-of-range.
+pub fn RiffCaptureSession.apply_octave_correction(
+    mut s: RiffCaptureSession,
+    octave: RiffTempoOctave,
+) -> Option<bloodykit.audio_io.RiffRenderCommand> {
+    if !s.can_apply_octave(octave) {
+        return .None
+    }
+    let .Some(corr) = s.correction else { return .None }
+    if !corr.apply(octave) {
+        return .None
+    }
+    s.correction = .Some(corr)
+    let lock = corr.lock()
+    s.arm_revision += 1
+    s.pending_arm_revision = s.arm_revision
+    s.active_grid = .None
+    s.captured_next_sample = 0
+    s.completed_take = .None
+    s.take_buf.clear()
+    s.stage = .Armed
+    .Some(.Arm(bloodykit.audio_io.RiffArm {
+        request_id: s.request_id,
+        arm_revision: s.arm_revision,
+        meter: s.meter,
+        bpm: lock.bpm,
+        period: lock.beat_period_samples,
+        downbeat_capture: s.attempt_capture_origin + lock.downbeat_sample,
+    }))
+}
+
+priv fn RiffCaptureSession.record_preroll(mut s: RiffCaptureSession, chunk_start: u64, samples: [f32]) {
+    for i in 0u64..samples.len() {
+        let slot = s.preroll_write & RIFF_PREROLL_MASK
+        s.preroll_samples[slot] = samples[i]
+        s.preroll_stamps[slot] = chunk_start + i
+        s.preroll_write += 1
+        if s.preroll_count < RIFF_PREROLL_CAP {
+            s.preroll_count += 1
+        }
+    }
+}
+
+priv fn RiffCaptureSession.lookup_preroll(s: RiffCaptureSession, target_stamp: u64) -> Option<f32> {
+    if s.preroll_count == 0 {
+        return .None
+    }
+    // Search backward from the newest sample; most lookups hit near the tail.
+    let newest_idx = s.preroll_write - 1
+    for back in 0u64..s.preroll_count {
+        let slot = (newest_idx - back) & RIFF_PREROLL_MASK
+        let stamp = s.preroll_stamps[slot]
+        if stamp == target_stamp {
+            return .Some(s.preroll_samples[slot])
+        }
+        if stamp < target_stamp {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn RiffCaptureSession.finalize_take_if_complete(mut s: RiffCaptureSession, grid: bloodykit.audio_io.RiffGrid) -> bool {
+    let bar1_start = grid.capture_start
+    let bar3_start = grid.capture_end()
+    let bar1_len = grid.bar1_len()
+    let take_len = grid.take_len()
+    if s.captured_next_sample >= bar3_start && s.take_buf.len() >= take_len {
+        let take = RiffTake {
+            request_id: grid.request_id,
+            meter: grid.meter,
+            bpm: grid.bpm,
+            beat_period_samples: grid.period,
+            fixed_grid_origin: grid.origin,
+            bar1_capture_sample: bar1_start,
+            bar3_capture_sample: bar3_start,
+            bar1_len,
+            sample_rate: DSP_SAMPLE_RATE,
+            samples: s.take_buf.slice(0, take_len),
+        }
+        s.completed_take = .Some(move take)
+        s.stage = .Captured
+        return true
+    }
+    if s.take_buf.len() >= bar1_len {
+        s.stage = .RecordingBar2
+    } else if s.take_buf.len() > 0 {
+        s.stage = .RecordingBar1
+    } else {
+        s.stage = .Armed
+    }
+    false
+}
+
+/// Applies the render worker's `RiffScheduleStatus` reply for the pending arm revision.
+/// Ignores stale replies from superseded requests or octave revisions.
+pub fn RiffCaptureSession.on_schedule(
+    mut s: RiffCaptureSession,
+    status: bloodykit.audio_io.RiffScheduleStatus,
+) -> RiffStepResult {
+    match status {
+        .Idle => RiffStepResult {}
+        .Rejected { request_id, arm_revision } => {
+            if request_id == s.request_id && arm_revision == s.pending_arm_revision && s.pending_arm_revision != 0 {
+                s.pending_arm_revision = 0
+                s.active_grid = .None
+                s.stage = .Failed(.InvalidSchedule)
+                return RiffStepResult { failed: .Some(.InvalidSchedule) }
+            }
+            RiffStepResult {}
+        }
+        .Scheduled(grid) => {
+            if grid.request_id != s.request_id || grid.arm_revision != s.pending_arm_revision || s.pending_arm_revision == 0 {
+                return RiffStepResult {}
+            }
+            s.pending_arm_revision = 0
+            s.active_grid = .Some(grid)
+            s.take_buf.clear()
+            s.captured_next_sample = grid.capture_start
+            s.stage = .Armed
+
+            // If capture has already advanced past `bar1_start` while waiting for the reply,
+            // recover contiguous samples from pre-roll or fail cleanly on a gap.
+            if s.has_capture_cursor && s.next_capture_sample > grid.capture_start {
+                let backfill_end = std.num.min(s.next_capture_sample, grid.capture_end())
+                for stamp in grid.capture_start..backfill_end {
+                    let .Some(val) = s.lookup_preroll(stamp) else {
+                        s.arm_revision += 1
+                        s.active_grid = .None
+                        s.take_buf.clear()
+                        s.stage = .Failed(.Dropout)
+                        return RiffStepResult {
+                            command: .Cancel { request_id: s.request_id, arm_revision: s.arm_revision },
+                            failed: .Some(.Dropout),
+                        }
+                    }
+                    s.take_buf.push(val)
+                    s.captured_next_sample = stamp + 1
+                }
+                let ready = s.finalize_take_if_complete(grid)
+                return RiffStepResult { take_ready: ready }
+            }
+            RiffStepResult {}
+        }
+    }
+}
+
+/// Feeds one contiguous timestamped capture chunk `(chunk_start, samples)` into the session.
+/// Drives tempo acquisition during `.Acquiring`, arms before `bar1_start`, captures the exact
+/// half-open interval `[bar1_start, bar3_start)`, and fails cleanly on any dropout inside the take.
+pub fn RiffCaptureSession.push_capture_chunk(
+    mut s: RiffCaptureSession,
+    chunk_start: u64,
+    samples: [f32],
+) -> RiffStepResult {
+    if samples.len() == 0 {
+        return RiffStepResult {}
+    }
+
+    s.record_preroll(chunk_start, samples)
+    let had_gap = s.has_capture_cursor && chunk_start > s.next_capture_sample
+    let prev_end = s.next_capture_sample
+    let chunk_end = chunk_start + samples.len()
+    s.has_capture_cursor = true
+    s.next_capture_sample = chunk_end
+
+    match s.stage {
+        .Acquiring => {
+            if !s.attempt_origin_set {
+                s.attempt_capture_origin = chunk_start
+                s.attempt_origin_set = true
+            } else if had_gap {
+                s.attempt_capture_origin += chunk_start - prev_end
+            }
+            match s.estimator.process_block(samples) {
+                .Acquiring => RiffStepResult {}
+                .TimedOut => {
+                    s.stage = .Failed(.TimedOut)
+                    RiffStepResult { failed: .Some(.TimedOut) }
+                }
+                .Locked(lock) => {
+                    s.correction = .Some(lock.correction())
+                    s.arm_revision += 1
+                    s.pending_arm_revision = s.arm_revision
+                    s.stage = .Armed
+                    RiffStepResult {
+                        command: .Arm(bloodykit.audio_io.RiffArm {
+                            request_id: s.request_id,
+                            arm_revision: s.arm_revision,
+                            meter: s.meter,
+                            bpm: lock.bpm,
+                            period: lock.beat_period_samples,
+                            downbeat_capture: s.attempt_capture_origin + lock.downbeat_sample,
+                        }),
+                    }
+                }
+            }
+        }
+        .Armed | .RecordingBar1 | .RecordingBar2 => {
+            let .Some(grid) = s.active_grid else {
+                return RiffStepResult {}
+            }
+            let bar1_start = grid.capture_start
+            let bar3_start = grid.capture_end()
+            if chunk_end <= bar1_start {
+                return RiffStepResult {}
+            }
+            if chunk_start > s.captured_next_sample {
+                // Gap inside `[bar1_start, bar3_start)` — fail cleanly and cancel clicks.
+                s.arm_revision += 1
+                s.active_grid = .None
+                s.take_buf.clear()
+                s.stage = .Failed(.Dropout)
+                return RiffStepResult {
+                    command: .Cancel { request_id: s.request_id, arm_revision: s.arm_revision },
+                    failed: .Some(.Dropout),
+                }
+            }
+            let copy_start = s.captured_next_sample
+            let copy_end = std.num.min(chunk_end, bar3_start)
+            if copy_end > copy_start {
+                let rel_start = copy_start - chunk_start
+                let rel_end = copy_end - chunk_start
+                for i in rel_start..rel_end {
+                    s.take_buf.push(samples[i])
+                }
+                s.captured_next_sample = copy_end
+            }
+            let ready = s.finalize_take_if_complete(grid)
+            RiffStepResult { take_ready: ready }
+        }
+        _ => RiffStepResult {}
+    }
+}
+
+/// Takes ownership of the completed 2-bar `RiffTake`, if one is ready.
+pub fn RiffCaptureSession.take_completed(mut s: RiffCaptureSession) -> Option<RiffTake> {
+    s.completed_take.take()
+}
+
+/// Builds a copy-only snapshot of the current riff-lock session state.
+pub fn RiffCaptureSession.snapshot(s: RiffCaptureSession) -> RiffSessionSnapshot {
+    let bpm: Option<f32> = if s.correction is .Some(corr) {
+        .Some(corr.lock().bpm)
+    } else {
+        .None
+    }
+    let (origin, bar1, bar3, target) = if s.active_grid is .Some(g) {
+        (g.origin, g.capture_start, g.capture_end(), g.take_len())
+    } else {
+        (0u64, 0u64, 0u64, 0u64)
+    }
+    RiffSessionSnapshot {
+        request_id: s.request_id,
+        arm_revision: s.arm_revision,
+        stage: s.stage,
+        meter: s.meter,
+        bpm,
+        can_half_time: s.can_apply_octave(.Half),
+        can_double_time: s.can_apply_octave(.Double),
+        fixed_grid_origin: origin,
+        bar1_capture_sample: bar1,
+        bar3_capture_sample: bar3,
+        captured_samples: s.take_buf.len(),
+        target_samples: target,
+    }
+}

@@ -37,6 +37,8 @@ priv struct RawStreamStatus {
     input_peak_bits: u32 = 0
     input_rms_bits: u32 = 0
     playback_buffered_frames: u32 = 0
+    input_latency_frames: u32 = 0
+    output_latency_frames: u32 = 0
     running: u8 = 0
     input_active: u8 = 0
     output_active: u8 = 0
@@ -178,6 +180,8 @@ pub layer AudioBackend.CoreAudio: AudioBackend needs { CoreAudioShim } {
             playback_underruns: raw.playback_underruns,
             output_frames_played: raw.output_frames_played,
             playback_buffered_frames: raw.playback_buffered_frames,
+            input_latency_frames: raw.input_latency_frames,
+            output_latency_frames: raw.output_latency_frames,
         }
     }
 

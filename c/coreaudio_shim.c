@@ -66,6 +66,8 @@ typedef struct {
     uint32_t input_peak_bits;
     uint32_t input_rms_bits;
     uint32_t playback_buffered_frames;
+    uint32_t input_latency_frames;
+    uint32_t output_latency_frames;
     uint8_t running;
     uint8_t input_active;
     uint8_t output_active;
@@ -105,6 +107,8 @@ typedef struct {
     uint32_t input_channel_count;
     uint32_t output_device_id;
     uint32_t output_channel_count;
+    uint32_t input_latency_frames;
+    uint32_t output_latency_frames;
     double hw_input_sr;
     double hw_output_sr;
 
@@ -650,6 +654,70 @@ static uint32_t bk_get_device_name(AudioDeviceID dev_id, uint8_t *dst, uint32_t 
     return (uint32_t)strlen((const char *)dst);
 }
 
+static uint32_t bk_get_device_latency_engine_frames(
+    AudioDeviceID dev_id,
+    AudioObjectPropertyScope scope,
+    double hw_sr,
+    uint32_t io_buf_frames
+) {
+    uint64_t hw_frames = (uint64_t)io_buf_frames;
+
+    UInt32 dev_latency = 0u;
+    UInt32 size = (UInt32)sizeof(dev_latency);
+    AudioObjectPropertyAddress lat_addr = {
+        kAudioDevicePropertyLatency,
+        scope,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(dev_id, &lat_addr, 0u, NULL, &size, &dev_latency) == noErr) {
+        hw_frames += (uint64_t)dev_latency;
+    }
+
+    UInt32 safety = 0u;
+    size = (UInt32)sizeof(safety);
+    AudioObjectPropertyAddress safety_addr = {
+        kAudioDevicePropertySafetyOffset,
+        scope,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(dev_id, &safety_addr, 0u, NULL, &size, &safety) == noErr) {
+        hw_frames += (uint64_t)safety;
+    }
+
+    AudioObjectPropertyAddress streams_addr = {
+        kAudioDevicePropertyStreams,
+        scope,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 streams_size = 0u;
+    if (AudioObjectGetPropertyDataSize(dev_id, &streams_addr, 0u, NULL, &streams_size) == noErr
+        && streams_size >= (UInt32)sizeof(AudioStreamID)) {
+        AudioStreamID *streams = (AudioStreamID *)malloc(streams_size);
+        if (streams) {
+            if (AudioObjectGetPropertyData(dev_id, &streams_addr, 0u, NULL, &streams_size, streams) == noErr) {
+                UInt32 stream_lat = 0u;
+                UInt32 slat_size = (UInt32)sizeof(stream_lat);
+                AudioObjectPropertyAddress slat_addr = {
+                    kAudioStreamPropertyLatency,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                if (AudioObjectGetPropertyData(streams[0], &slat_addr, 0u, NULL, &slat_size, &stream_lat) == noErr) {
+                    hw_frames += (uint64_t)stream_lat;
+                }
+            }
+            free(streams);
+        }
+    }
+
+    double sr = hw_sr > 0.0 ? hw_sr : (double)BK_TARGET_SAMPLE_RATE;
+    double scaled = ((double)hw_frames * (double)BK_TARGET_SAMPLE_RATE) / sr;
+    if (!(scaled > 0.0) || !isfinite(scaled)) {
+        return 0u;
+    }
+    return (uint32_t)(scaled + 0.5);
+}
+
 static AudioDeviceID *bk_list_all_device_ids(uint32_t *out_count) {
     *out_count = 0u;
     AudioObjectPropertyAddress addr = {
@@ -802,6 +870,12 @@ static int32_t bk_setup_output_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id
     eng->output_device_id = dev_id;
     eng->hw_output_sr = hw_out_sr;
     eng->output_channel_count = out_ch_count;
+    eng->output_latency_frames = bk_get_device_latency_engine_frames(
+        dev_id,
+        kAudioDevicePropertyScopeOutput,
+        hw_out_sr,
+        eng->buffer_frames
+    );
     return 0;
 }
 
@@ -867,7 +941,7 @@ static int32_t bk_setup_input_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id,
     }
 
     bk_try_set_device_sample_rate(dev_id, (double)BK_TARGET_SAMPLE_RATE);
-    (void)bk_try_set_buffer_frames(dev_id, preferred_buf);
+    uint32_t in_buf_frames = bk_try_set_buffer_frames(dev_id, preferred_buf);
 
     AudioStreamBasicDescription hw_fmt;
     memset(&hw_fmt, 0, sizeof(hw_fmt));
@@ -963,6 +1037,12 @@ static int32_t bk_setup_input_unit(BkCoreAudioEngine *eng, AudioDeviceID dev_id,
     eng->hw_input_sr = hw_in_sr;
     eng->input_channel_count = channels;
     eng->input_channel = sel_in_ch;
+    eng->input_latency_frames = bk_get_device_latency_engine_frames(
+        dev_id,
+        kAudioDevicePropertyScopeInput,
+        hw_in_sr,
+        in_buf_frames
+    );
     return 0;
 }
 
@@ -1014,6 +1094,8 @@ void bk_ca_stop(uint64_t handle) {
     eng->input_channel_count = 0u;
     eng->output_device_id = 0u;
     eng->output_channel_count = 0u;
+    eng->input_latency_frames = 0u;
+    eng->output_latency_frames = 0u;
     eng->hw_input_sr = (double)BK_TARGET_SAMPLE_RATE;
     eng->hw_output_sr = (double)BK_TARGET_SAMPLE_RATE;
     atomic_store_explicit(&eng->input_peak_bits, 0u, memory_order_relaxed);
@@ -1142,6 +1224,7 @@ int32_t bk_ca_start(
             eng->input_device_id = 0u;
             eng->input_channel = 0u;
             eng->input_channel_count = 0u;
+            eng->input_latency_frames = 0u;
             eng->hw_input_sr = (double)BK_TARGET_SAMPLE_RATE;
             atomic_store_explicit(&eng->input_peak_bits, 0u, memory_order_relaxed);
             atomic_store_explicit(&eng->input_rms_bits, 0u, memory_order_relaxed);
@@ -1183,6 +1266,8 @@ int32_t bk_ca_get_status(uint64_t handle, BkStreamStatus *out_status) {
     out_status->playback_underruns = atomic_load_explicit(&eng->playback_underruns, memory_order_relaxed);
     out_status->output_frames_played = atomic_load_explicit(&eng->output_frames_played, memory_order_relaxed);
     out_status->playback_buffered_frames = (uint32_t)pb_buffered;
+    out_status->input_latency_frames = eng->input_latency_frames;
+    out_status->output_latency_frames = eng->output_latency_frames;
     return 0;
 }
 

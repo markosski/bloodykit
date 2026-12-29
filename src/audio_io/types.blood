@@ -55,6 +55,14 @@ pub struct StreamStatus {
     pub playback_underruns: u64 = 0
     pub output_frames_played: u64 = 0
     pub playback_buffered_frames: u32 = 0
+    pub input_latency_frames: u32 = 0
+    pub output_latency_frames: u32 = 0
+}
+
+/// Total estimated round-trip duplex hardware latency in 48 kHz engine frames.
+@budget(max_heap_allocs: 0)
+pub fn StreamStatus.duplex_latency_frames(status: StreamStatus) -> u64 {
+    status.input_latency_frames.to_u64() + status.output_latency_frames.to_u64()
 }
 
 /// Scheduled drum hit event sent from UI/arranger -> audio render thread.
@@ -85,4 +93,178 @@ pub enum AudioError {
     StartFailed
     UnsupportedPlatform
     InvalidConfig
+}
+
+/// Snapshot of the backend's render/capture clock relationship, in engine frames.
+@derive(Copy, Eq, Show)
+pub struct DuplexTiming {
+    pub capture_head: u64 = 0
+    pub playback_queued: u64 = 0
+    pub duplex_latency: u64 = 0
+    pub capture_overruns: u64 = 0
+    pub playback_underruns: u64 = 0
+    pub stream_epoch: u64 = 0
+    pub active: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct RiffArm {
+    pub request_id: u64
+    pub arm_revision: u64
+    pub meter: bloodykit.music.TimeSignature
+    pub bpm: f32
+    pub period: f64
+    pub downbeat_capture: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RiffGrid {
+    pub request_id: u64
+    pub arm_revision: u64
+    pub meter: bloodykit.music.TimeSignature
+    pub bpm: f32
+    pub period: f64
+    pub origin: u64
+    pub capture_start: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RiffClick {
+    pub sample: u64
+    pub accent: bool
+}
+
+/// Command published from DSP worker to render worker for metronome click scheduling.
+@derive(Copy, Eq, Show)
+pub enum RiffRenderCommand {
+    None
+    Cancel { request_id: u64, arm_revision: u64 }
+    Arm(RiffArm)
+}
+
+/// Schedule reply published from render worker back to DSP worker.
+@derive(Copy, Eq, Show)
+pub enum RiffScheduleStatus {
+    Idle
+    Scheduled(RiffGrid)
+    Rejected { request_id: u64, arm_revision: u64 }
+}
+
+/// Independent metronome gain and mute settings (ADR 0002).
+@derive(Copy, Eq, Show)
+pub struct MetronomeSettings {
+    pub volume: f32 = 0.5
+    pub muted: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MetronomeSettings.effective_gain(s: MetronomeSettings) -> f32 {
+    if s.muted || !s.volume.is_finite() {
+        return 0.0
+    }
+    audio.clamp_f32(s.volume, 0.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.pulses_per_bar(grid: RiffGrid) -> u64 {
+    grid.meter.beats_per_bar().to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.pulse_period(grid: RiffGrid) -> f64 {
+    if grid.meter == .SixEight { grid.period / 3.0 } else { grid.period }
+}
+
+/// Exact sample offset of `pulse` from the frozen fixed grid origin (no accumulated rounding drift).
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.offset(grid: RiffGrid, pulse: u64) -> u64 {
+    (pulse.to_f64() * grid.pulse_period()).round().to_u64()
+}
+
+/// Render sample of the downbeat of `bar_index` (0 = Bar 1, 2 = Bar 3, etc.) on the fixed grid.
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.downbeat_sample(grid: RiffGrid, bar_index: u64) -> u64 {
+    grid.origin + grid.offset(bar_index * grid.pulses_per_bar())
+}
+
+/// Exact sample length of Bar 1 on this fixed grid.
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.bar1_len(grid: RiffGrid) -> u64 {
+    grid.offset(grid.pulses_per_bar())
+}
+
+/// Exact sample length of the 2-bar capture window `[bar1_start, bar3_start)`.
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.take_len(grid: RiffGrid) -> u64 {
+    grid.offset(2 * grid.pulses_per_bar())
+}
+
+/// Exclusive end of the 2-bar capture window in capture coordinates (`bar3_start`).
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.capture_end(grid: RiffGrid) -> u64 {
+    grid.capture_start + grid.take_len()
+}
+
+/// Render sample at which Bar 3 begins and clicks have cleanly ended.
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.bar3_render_sample(grid: RiffGrid) -> u64 {
+    grid.origin + grid.take_len()
+}
+
+/// Returns the metronome click for `pulse` in `[0, 2 * pulses_per_bar)` and `.None` at Bar 3+.
+/// - `4/4`: 4 clicks/bar, accent on beat 1 (slot 0)
+/// - `3/4`: 3 clicks/bar, accent on beat 1 (slot 0)
+/// - `6/8`: 6 clicks/bar at 1/3 dotted-quarter period, accents on pulses 1 and 4 (slots 0 and 3)
+@budget(max_heap_allocs: 0)
+pub fn RiffGrid.click(grid: RiffGrid, pulse: u64) -> Option<RiffClick> {
+    let count = grid.pulses_per_bar()
+    if pulse >= 2 * count {
+        return .None
+    }
+    let slot = pulse % count
+    .Some(RiffClick {
+        sample: grid.origin + grid.offset(pulse),
+        accent: slot == 0 || (grid.meter == .SixEight && slot == 3),
+    })
+}
+
+/// Computes the frozen `RiffGrid` from a `RiffArm` at a render block boundary.
+/// Guarantees `origin >= max(render_head, frontier)` so the first click is never scheduled
+/// inside an already-reserved render block, and maps `capture_start` to the click's
+/// presentation time accounting for queued playback audio and duplex device latency.
+@budget(max_heap_allocs: 0)
+pub fn RiffArm.grid(arm: RiffArm, render_head: u64, frontier: u64, timing: DuplexTiming) -> Option<RiffGrid> {
+    if !timing.active
+        || arm.request_id == 0
+        || arm.arm_revision == 0
+        || !arm.period.is_finite()
+        || !arm.bpm.is_finite()
+        || !(arm.period >= 11999.0 && arm.period <= 72001.0)
+        || !(arm.bpm >= 40.0 && arm.bpm <= 240.0)
+    {
+        return .None
+    }
+    let capture_at_render = timing.capture_head + timing.playback_queued + timing.duplex_latency
+    let mapped = arm.downbeat_capture.to_i64() + render_head.to_i64() - capture_at_render.to_i64()
+    let earliest_u64 = std.num.max(render_head, frontier)
+    let earliest = earliest_u64.to_i64()
+    let beats = if arm.meter == .SixEight { 2.0 } else { arm.meter.beats_per_bar().to_f64() }
+    let bar = arm.period * beats
+    let bars = ((earliest - mapped).to_f64() / bar).ceil()
+    let candidate = (mapped.to_f64() + bars * bar).round().to_i64()
+    let origin_i64 = if candidate < earliest {
+        (mapped.to_f64() + (bars + 1.0) * bar).round().to_i64()
+    } else {
+        candidate
+    }
+    let origin = origin_i64.to_u64()
+    .Some(RiffGrid {
+        request_id: arm.request_id,
+        arm_revision: arm.arm_revision,
+        meter: arm.meter,
+        bpm: arm.bpm,
+        period: arm.period,
+        origin,
+        capture_start: capture_at_render + (origin - render_head),
+    })
 }

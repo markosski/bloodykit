@@ -572,3 +572,233 @@ pub fn TelemetryRing.try_pop(r: TelemetryRing) -> Option<HitTelemetry> {
     let (piece, velocity) = unpack_piece_velocity(meta)
     .Some(HitTelemetry { piece, velocity, sample_time })
 }
+
+/// One writer and one reader per mailbox. Readers make one bounded attempt;
+/// a busy writer is observed as an empty read and retried on the next tick.
+pub struct RiffMailbox {
+    priv sequence: Atomic<u64>
+    priv words: Vec<Atomic<u64>>
+}
+
+pub fn RiffMailbox.new() -> RiffMailbox {
+    let words: Vec<Atomic<u64>> = Vec.with_capacity(6)
+    for _ in 0u64..6 { words.push(Atomic.new(0u64)) }
+    RiffMailbox { sequence: Atomic.new(0u64), words }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RiffMailbox.publish(box: RiffMailbox, words: [u64; 6]) {
+    let seq = box.sequence.load(.Relaxed)
+    box.sequence.store(seq + 1, .Relaxed)
+    std.sync.fence(.Release)
+    for i in 0u64..6 { box.words[i].store(words[i], .Relaxed) }
+    box.sequence.store(seq + 2, .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffMailbox.read(box: RiffMailbox) -> Option<[u64; 6]> {
+    let seq = box.sequence.load(.Acquire)
+    if seq == 0 || (seq & 1u64) != 0 { return .None }
+    let words: [u64; 6] = [0; 6]
+    for i in 0u64..6 { words[i] = box.words[i].load(.Relaxed) }
+    std.sync.fence(.Acquire)
+    if seq != box.sequence.load(.Acquire) { return .None }
+    .Some(words)
+}
+
+/// Phase 2 lock-free transport shared by DSP and render workers, independent of the live hit queue.
+pub struct RiffRenderLink {
+    pub request: RiffMailbox
+    pub schedule: RiffMailbox
+    pub level: Atomic<u32>
+    pub capture: RiffCaptureRing
+}
+
+pub fn RiffRenderLink.new(capacity: u64) -> RiffRenderLink {
+    RiffRenderLink {
+        request: RiffMailbox.new(),
+        schedule: RiffMailbox.new(),
+        level: Atomic.new(MetronomeSettings {}.effective_gain().to_bits()),
+        capture: RiffCaptureRing.new(capacity),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.set_metronome(link: RiffRenderLink, settings: MetronomeSettings) {
+    link.level.store(settings.effective_gain().to_bits(), .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.metronome_gain(link: RiffRenderLink) -> f32 {
+    std.f32.from_bits(link.level.load(.Acquire))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.publish_command(link: RiffRenderLink, cmd: RiffRenderCommand) {
+    let words: [u64; 6] = match cmd {
+        .None => [0u64; 6]
+        .Cancel { request_id, arm_revision } => [
+            arm_revision,
+            request_id,
+            1u64 << 32,
+            0,
+            0,
+            0,
+        ]
+        .Arm(arm) => {
+            let meta = 2u32 | ((arm.meter.to_code() & 0x3u32) << 2)
+            let word2 = arm.bpm.to_bits().to_u64() | (meta.to_u64() << 32)
+            [
+                arm.arm_revision,
+                arm.request_id,
+                word2,
+                arm.period.to_bits(),
+                arm.downbeat_capture,
+                0,
+            ]
+        }
+    }
+    link.request.publish(words)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.read_command(link: RiffRenderLink) -> Option<RiffRenderCommand> {
+    let .Some(words) = link.request.read() else { return .None }
+    let arm_revision = words[0]
+    let request_id = words[1]
+    let bpm = std.f32.from_bits((words[2] & 0xffff_ffffu64).to_u32())
+    let meta = ((words[2] >> 32) & 0xffff_ffffu64).to_u32()
+    let kind = meta & 0x3u32
+    match kind {
+        1 => .Some(.Cancel { request_id, arm_revision })
+        2 => {
+            let meter = bloodykit.music.TimeSignature.from_code((meta >> 2) & 0x3u32)
+            let period = std.f64.from_bits(words[3])
+            .Some(.Arm(RiffArm {
+                request_id,
+                arm_revision,
+                meter,
+                bpm,
+                period,
+                downbeat_capture: words[4],
+            }))
+        }
+        _ => .Some(.None)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.publish_schedule(link: RiffRenderLink, status: RiffScheduleStatus) {
+    let words: [u64; 6] = match status {
+        .Idle => [0u64; 6]
+        .Scheduled(grid) => {
+            let meta = 1u32 | ((grid.meter.to_code() & 0x3u32) << 2)
+            let word2 = grid.bpm.to_bits().to_u64() | (meta.to_u64() << 32)
+            [
+                grid.arm_revision,
+                grid.request_id,
+                word2,
+                grid.period.to_bits(),
+                grid.origin,
+                grid.capture_start,
+            ]
+        }
+        .Rejected { request_id, arm_revision } => [
+            arm_revision,
+            request_id,
+            2u64 << 32,
+            0,
+            0,
+            0,
+        ]
+    }
+    link.schedule.publish(words)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.read_schedule(link: RiffRenderLink) -> Option<RiffScheduleStatus> {
+    let .Some(words) = link.schedule.read() else { return .None }
+    let arm_revision = words[0]
+    let request_id = words[1]
+    let bpm = std.f32.from_bits((words[2] & 0xffff_ffffu64).to_u32())
+    let meta = ((words[2] >> 32) & 0xffff_ffffu64).to_u32()
+    let kind = meta & 0x3u32
+    match kind {
+        1 => {
+            let meter = bloodykit.music.TimeSignature.from_code((meta >> 2) & 0x3u32)
+            let period = std.f64.from_bits(words[3])
+            .Some(.Scheduled(RiffGrid {
+                request_id,
+                arm_revision,
+                meter,
+                bpm,
+                period,
+                origin: words[4],
+                capture_start: words[5],
+            }))
+        }
+        2 => .Some(.Rejected { request_id, arm_revision })
+        _ => .Some(.Idle)
+    }
+}
+
+/// Preallocated mono samples paired with their backend capture positions.
+/// Publish the two words together with the SPSC write cursor.
+pub struct RiffCaptureRing {
+    priv values: SpscF32Ring
+    priv stamps: Vec<Atomic<u64>>
+}
+
+pub fn RiffCaptureRing.new(capacity: u64) -> RiffCaptureRing {
+    let values = SpscF32Ring.new(capacity)
+    let stamps: Vec<Atomic<u64>> = Vec.with_capacity(values.capacity)
+    for _ in 0..values.capacity { stamps.push(Atomic.new(0u64)) }
+    RiffCaptureRing { values, stamps }
+}
+
+pub fn RiffCaptureRing.capacity(ring: RiffCaptureRing) -> u64 {
+    ring.values.capacity()
+}
+
+pub fn RiffCaptureRing.len(ring: RiffCaptureRing) -> u64 {
+    ring.values.len()
+}
+
+pub fn RiffCaptureRing.available_space(ring: RiffCaptureRing) -> u64 {
+    ring.values.available_space()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RiffCaptureRing.push(ring: RiffCaptureRing, start: u64, samples: [f32]) -> bool {
+    let w = ring.values.write_pos.value.load(.Relaxed)
+    let rd = ring.values.read_pos.value.load(.Acquire)
+    if samples.len() > ring.values.capacity - (w - rd) { return false }
+    for i in 0u64..samples.len() {
+        let slot = (w + i) & ring.values.mask
+        ring.stamps[slot].store(start + i, .Relaxed)
+        ring.values.slots[slot].store(samples[i].to_bits(), .Relaxed)
+    }
+    ring.values.write_pos.value.store(w + samples.len(), .Release)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RiffCaptureRing.pop(ring: RiffCaptureRing, mut dst: [f32]) -> (u64, u64) {
+    let rd = ring.values.read_pos.value.load(.Relaxed)
+    let w = ring.values.write_pos.value.load(.Acquire)
+    let count = std.num.min(w - rd, dst.len())
+    if count == 0 { return (0, 0) }
+    let start = ring.stamps[rd & ring.values.mask].load(.Relaxed)
+    let size: u64 = 0
+    for i in 0u64..count {
+        let slot = (rd + i) & ring.values.mask
+        if ring.stamps[slot].load(.Relaxed) != start + i { break }
+        dst[i] = std.f32.from_bits(ring.values.slots[slot].load(.Relaxed))
+        size += 1
+    }
+    ring.values.read_pos.value.store(rd + size, .Release)
+    (start, size)
+}

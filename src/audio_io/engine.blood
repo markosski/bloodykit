@@ -193,6 +193,266 @@ pub fn render_block_with_rings(
     triggered
 }
 
+/// Duration of one synthesized metronome click burst (15 ms at 48 kHz; strictly shorter than
+/// the 83.3 ms minimum pulse spacing at 240 BPM in 6/8 so clicks never overlap and always finish
+/// well before Bar 3 starts).
+pub const CLICK_DURATION_SAMPLES: u32 = 720
+priv const CLICK_ATTACK_SAMPLES: u32 = 32
+priv const CLICK_CANCEL_FADE_SAMPLES: u32 = 48
+priv const CLICK_ACCENT_FREQ_HZ: f32 = 1500.0
+priv const CLICK_REGULAR_FREQ_HZ: f32 = 960.0
+priv const CLICK_ACCENT_GAIN: f32 = 0.85
+priv const CLICK_REGULAR_GAIN: f32 = 0.50
+priv const CLICK_TAU_SAMPLES: f32 = 144.0
+
+/// Zero-allocation, lock-free metronome click scheduler and synthesizer owned by the Blood
+/// audio render worker. Mixes clicks at exact engine sample offsets derived from the frozen
+/// `RiffGrid` origin, respects the renderer's reservation frontier for both arming and
+/// cancellation, ends cleanly when the 2-bar capture completes, and retains the frozen grid
+/// origin so Phase 4 can start drums on a grid downbeat.
+pub struct MetronomeClickRenderer {
+    pub active_grid: Option<RiffGrid> = .None
+    pub pending_grid: Option<RiffGrid> = .None
+    pub last_completed_grid: Option<RiffGrid> = .None
+    pub cancel_at_sample: Option<u64> = .None
+    pub next_pulse: u64 = 0
+    pub last_command_rev: u64 = 0
+    pub clicks_emitted: u64 = 0
+    priv voice_remaining: u32 = 0
+    priv voice_elapsed: u32 = 0
+    priv voice_freq_hz: f32 = 0.0
+    priv voice_gain: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MetronomeClickRenderer.new() -> MetronomeClickRenderer {
+    MetronomeClickRenderer {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn MetronomeClickRenderer.transition_to(
+    mut r: MetronomeClickRenderer,
+    next_grid: Option<RiffGrid>,
+    render_head: u64,
+    frontier: u64,
+) {
+    if frontier > render_head && r.active_grid is .Some(_) {
+        // Respect already-reserved samples in `[render_head, frontier)`: let any click strictly
+        // before `frontier` finish, then cut over cleanly at `frontier`.
+        r.cancel_at_sample = .Some(frontier)
+        r.pending_grid = next_grid
+        return
+    }
+    r.cancel_at_sample = .None
+    r.pending_grid = .None
+    r.active_grid = next_grid
+    r.next_pulse = 0
+    if next_grid is .Some(_) {
+        r.clicks_emitted = 0
+    }
+    if r.voice_remaining > CLICK_CANCEL_FADE_SAMPLES {
+        r.voice_remaining = CLICK_CANCEL_FADE_SAMPLES
+    }
+}
+
+/// Applies one `RiffRenderCommand` at a render block boundary against `render_head`,
+/// `frontier` (`arranger_events.render_frontier()`), and `timing`.
+/// Returns `.Some(status)` when a new revision was processed and should be published to DSP.
+@budget(max_heap_allocs: 0)
+pub fn MetronomeClickRenderer.apply_command(
+    mut r: MetronomeClickRenderer,
+    cmd: RiffRenderCommand,
+    render_head: u64,
+    frontier: u64,
+    timing: DuplexTiming,
+) -> Option<RiffScheduleStatus> {
+    match cmd {
+        .None => .None
+        .Cancel { request_id, arm_revision } => {
+            if arm_revision <= r.last_command_rev {
+                return .None
+            }
+            r.last_command_rev = arm_revision
+            let should_cancel_active = match r.active_grid {
+                .Some(g) => request_id == 0 || g.request_id <= request_id
+                .None => false
+            }
+            if should_cancel_active {
+                r.transition_to(.None, render_head, frontier)
+            } else if r.pending_grid is .Some(pg) {
+                if request_id == 0 || pg.request_id <= request_id {
+                    r.pending_grid = .None
+                }
+            }
+            if r.last_completed_grid is .Some(g) {
+                if request_id == 0 || g.request_id <= request_id {
+                    r.last_completed_grid = .None
+                }
+            }
+            .Some(.Idle)
+        }
+        .Arm(arm) => {
+            if arm.arm_revision <= r.last_command_rev {
+                return .None
+            }
+            r.last_command_rev = arm.arm_revision
+            match arm.grid(render_head, frontier, timing) {
+                .Some(grid) => {
+                    r.transition_to(.Some(grid), render_head, frontier)
+                    .Some(.Scheduled(grid))
+                }
+                .None => {
+                    r.transition_to(.None, render_head, frontier)
+                    .Some(.Rejected { request_id: arm.request_id, arm_revision: arm.arm_revision })
+                }
+            }
+        }
+    }
+}
+
+/// Polls `RiffRenderLink.request` once (non-blocking, zero-alloc) and publishes any resulting
+/// schedule status back to `RiffRenderLink.schedule`.
+@budget(max_heap_allocs: 0)
+pub fn MetronomeClickRenderer.sync_link(
+    mut r: MetronomeClickRenderer,
+    link: RiffRenderLink,
+    render_head: u64,
+    frontier: u64,
+    timing: DuplexTiming,
+) {
+    if link.read_command() is .Some(cmd) {
+        if r.apply_command(cmd, render_head, frontier, timing) is .Some(status) {
+            link.publish_schedule(status)
+        }
+    }
+}
+
+/// Synthesizes and additively mixes metronome clicks for `[block_start, block_start + frames)`
+/// into interleaved stereo `mix_buf[0 .. frames * 2]`. Returns the number of clicks triggered.
+/// Hard real-time guarantee: ZERO heap allocations, bounded work, ZERO locks.
+@budget(max_heap_allocs: 0)
+pub fn MetronomeClickRenderer.mix_block(
+    mut r: MetronomeClickRenderer,
+    mut mix_buf: [f32],
+    block_start: u64,
+    frames: u64,
+    metronome_gain: f32,
+) -> u64 {
+    let gain = if metronome_gain.is_finite() {
+        audio.clamp_f32(metronome_gain, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let max_frames = std.num.min(frames, mix_buf.len() / 2)
+    let triggered: u64 = 0
+    let sr_f32 = ENGINE_SAMPLE_RATE.to_f32()
+    let two_pi: f32 = 6.2831853
+
+    for i in 0u64..max_frames {
+        let sample_pos = block_start + i
+        if r.cancel_at_sample is .Some(cut) && sample_pos >= cut {
+            r.cancel_at_sample = .None
+            r.active_grid = r.pending_grid
+            r.pending_grid = .None
+            r.next_pulse = 0
+            if r.active_grid is .Some(_) {
+                r.clicks_emitted = 0
+            }
+            if r.voice_remaining > CLICK_CANCEL_FADE_SAMPLES {
+                r.voice_remaining = CLICK_CANCEL_FADE_SAMPLES
+            }
+        }
+
+        if r.active_grid is .Some(grid) {
+            if grid.click(r.next_pulse) is .Some(click) {
+                let blocked_by_cut = match r.cancel_at_sample {
+                    .Some(cut) => click.sample >= cut
+                    .None => false
+                }
+                if !blocked_by_cut && click.sample <= sample_pos {
+                    r.voice_remaining = CLICK_DURATION_SAMPLES
+                    r.voice_elapsed = 0
+                    r.voice_freq_hz = if click.accent {
+                        CLICK_ACCENT_FREQ_HZ
+                    } else {
+                        CLICK_REGULAR_FREQ_HZ
+                    }
+                    r.voice_gain = if click.accent {
+                        CLICK_ACCENT_GAIN
+                    } else {
+                        CLICK_REGULAR_GAIN
+                    }
+                    r.next_pulse += 1
+                    r.clicks_emitted += 1
+                    triggered += 1
+                    if grid.click(r.next_pulse) is .None {
+                        r.last_completed_grid = .Some(grid)
+                        r.active_grid = .None
+                    }
+                }
+            } else {
+                r.last_completed_grid = .Some(grid)
+                r.active_grid = .None
+            }
+        }
+
+        if r.voice_remaining > 0 {
+            if gain > 0.0 {
+                let t = r.voice_elapsed.to_f32()
+                let attack = if r.voice_elapsed < CLICK_ATTACK_SAMPLES {
+                    t / CLICK_ATTACK_SAMPLES.to_f32()
+                } else {
+                    1.0
+                }
+                let decay = std.f32.exp(-t / CLICK_TAU_SAMPLES)
+                let fade = if r.voice_remaining < CLICK_CANCEL_FADE_SAMPLES {
+                    r.voice_remaining.to_f32() / CLICK_CANCEL_FADE_SAMPLES.to_f32()
+                } else {
+                    1.0
+                }
+                let phase = two_pi * r.voice_freq_hz * (t / sr_f32)
+                let val = std.f32.sin(phase) * attack * decay * fade * r.voice_gain * gain
+                let idx = i * 2
+                mix_buf[idx] += val
+                mix_buf[idx + 1] += val
+            }
+            r.voice_elapsed += 1
+            r.voice_remaining -= 1
+        }
+    }
+
+    triggered
+}
+
+/// Renders one stereo block of drums (`render_block_with_rings`) and additively mixes
+/// any due metronome clicks at their exact sample offsets with zero heap allocations.
+/// Returns `(drum_hits_triggered, clicks_triggered)`.
+@budget(max_heap_allocs: 0)
+pub fn render_block_with_click(
+    mut sampler: bloodykit.kit.Sampler,
+    ui_events: HitEventRing,
+    arranger_events: HitEventRing,
+    mut pending: ArrangerRenderQueue,
+    telemetry: TelemetryRing,
+    mut click: MetronomeClickRenderer,
+    metronome_gain: f32,
+    mut mix_buf: [f32],
+    frames: u64,
+) -> (u64, u64) {
+    let block_start = sampler.sample_clock
+    let drum_hits = render_block_with_rings(
+        mut sampler,
+        ui_events,
+        arranger_events,
+        mut pending,
+        telemetry,
+        mut mix_buf,
+        frames,
+    )
+    let clicks = click.mix_block(mut mix_buf, block_start, frames, metronome_gain)
+    (drum_hits, clicks)
+}
+
 /// Audio-thread state machine for click-free, zero-drop `DrumKit` hot-swaps.
 ///
 /// Hard real-time guarantees:
@@ -346,6 +606,132 @@ pub fn run_audio_render_loop(
                     arranger_events,
                     mut pending,
                     telemetry,
+                    mut mix_buf,
+                    RENDER_QUANTUM_FRAMES,
+                )
+            }
+            let written = AudioBackend.write_playback(mix_buf)
+            render_sample_clock.store(sampler.sample_clock, .Release)
+            refill_iters += 1
+            if written < RENDER_QUANTUM_FRAMES {
+                break
+            }
+        }
+
+        if !stop_flag.load(.Acquire) && (refill_iters == 0 || refill_iters >= MAX_REFILL_ITERS_PER_TICK) {
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+}
+
+/// Riff-Lock enabled audio render & capture pump loop (ADR 0002 Phase 2).
+/// Keeps all existing ADR 0001 live-path behavior intact while additionally:
+/// - Pushing timestamped capture chunks into `riff_link.capture` (advancing timestamps across
+///   backend overruns or ring-full drops so the DSP worker detects dropouts accurately),
+/// - Syncing `MetronomeClickRenderer` against `arranger_events.render_frontier()` and live
+///   `DuplexTiming` (queued playback frames + device duplex latency),
+/// - Additively mixing metronome clicks with independent volume/mute control and zero allocs.
+pub fn run_audio_render_loop_with_riff(
+    move sampler: bloodykit.kit.Sampler,
+    ui_events: HitEventRing,
+    arranger_events: HitEventRing,
+    telemetry: TelemetryRing,
+    capture_ring: SpscF32Ring,
+    riff_link: RiffRenderLink,
+    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
+    kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
+    target_buffer_frames: Atomic<u64>,
+    render_sample_clock: Atomic<u64>,
+    capture_drops: Atomic<u64>,
+    stop_flag: Atomic<bool>,
+) needs { AudioBackend, std.sys.Clock } {
+    let mix_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 2, 0.0f32)
+    let cap_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 4, 0.0f32)
+    let swap_state = KitSwapState.new()
+    let pending = ArrangerRenderQueue {}
+    let click = MetronomeClickRenderer.new()
+    let init_status = AudioBackend.status()
+    let capture_head: u64 = 0
+    let last_backend_overruns: u64 = init_status.capture_overruns
+    let duplex_latency: u64 = init_status.duplex_latency_frames()
+    let status_refresh_ticks: u64 = 0
+    render_sample_clock.store(sampler.sample_clock, .Release)
+
+    while !stop_flag.load(.Acquire) {
+        let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
+
+        // Refresh backend duplex latency / overrun counters periodically without touching RT threads.
+        if status_refresh_ticks == 0 {
+            let st = AudioBackend.status()
+            duplex_latency = st.duplex_latency_frames()
+            if st.capture_overruns > last_backend_overruns {
+                capture_head += st.capture_overruns - last_backend_overruns
+                last_backend_overruns = st.capture_overruns
+            } else if st.capture_overruns < last_backend_overruns {
+                last_backend_overruns = st.capture_overruns
+            }
+            status_refresh_ticks = 32
+        } else {
+            status_refresh_ticks -= 1
+        }
+
+        // Drain captured mono audio into both legacy capture_ring and timestamped riff_link.capture.
+        for _ in 0u64..MAX_CAPTURE_DRAIN_ITERS_PER_TICK {
+            if stop_flag.load(.Acquire) {
+                break
+            }
+            let cap_n = AudioBackend.read_capture(mut cap_buf)
+            if cap_n == 0 {
+                break
+            }
+            let cap_slice = cap_buf.view_of()[0..cap_n]
+            let pushed = capture_ring.push_slice(cap_slice)
+            if pushed < cap_n {
+                let _ = capture_drops.fetch_add(cap_n - pushed, .Relaxed)
+            }
+            let _ = riff_link.capture.push(capture_head, cap_slice)
+            capture_head += cap_n
+        }
+
+        let raw_target = target_buffer_frames.load(.Relaxed)
+        let clamped_target = if raw_target < MIN_TARGET_PLAYBACK_BUFFER_FRAMES {
+            MIN_TARGET_PLAYBACK_BUFFER_FRAMES
+        } else if raw_target > MAX_TARGET_PLAYBACK_BUFFER_FRAMES {
+            MAX_TARGET_PLAYBACK_BUFFER_FRAMES
+        } else {
+            raw_target
+        }
+
+        let refill_iters: u64 = 0
+        while !stop_flag.load(.Acquire)
+            && refill_iters < MAX_REFILL_ITERS_PER_TICK
+            && AudioBackend.playback_buffered_frames() < clamped_target
+        {
+            let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
+            let timing = DuplexTiming {
+                capture_head,
+                playback_queued: AudioBackend.playback_buffered_frames(),
+                duplex_latency,
+                capture_overruns: last_backend_overruns,
+                active: true,
+            }
+            click.sync_link(riff_link, sampler.sample_clock, arranger_events.render_frontier(), timing)
+            let click_gain = riff_link.metronome_gain()
+
+            if swap_state.has_pending_swap() {
+                let block_start = sampler.sample_clock
+                sampler.render_block(mut mix_buf, RENDER_QUANTUM_FRAMES)
+                let _ = click.mix_block(mut mix_buf, block_start, RENDER_QUANTUM_FRAMES, click_gain)
+                let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
+            } else {
+                let _ = render_block_with_click(
+                    mut sampler,
+                    ui_events,
+                    arranger_events,
+                    mut pending,
+                    telemetry,
+                    mut click,
+                    click_gain,
                     mut mix_buf,
                     RENDER_QUANTUM_FRAMES,
                 )

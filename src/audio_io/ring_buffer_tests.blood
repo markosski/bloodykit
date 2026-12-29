@@ -641,3 +641,304 @@ test "A reservation won before retime publication keeps the original later hit p
     assert hit.piece == .Kick && hit.sample_time == 200
     assert telemetry.try_pop() is .None && ring.timing_available(1)
 }
+
+// ============================================================================
+// ADR 0002 Phase 2: Fixed Grid, Metronome Click & RiffRenderLink Tests
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn render_click_zero_alloc_probe(
+    mut click: MetronomeClickRenderer,
+    mut mix_buf: [f32],
+    block_start: u64,
+    frames: u64,
+    gain: f32,
+) -> u64 {
+    click.mix_block(mut mix_buf, block_start, frames, gain)
+}
+
+priv fn block_peak_abs(buf: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for s in buf {
+        let a = s.abs()
+        if a > peak { peak = a }
+    }
+    peak
+}
+
+test "RiffGrid click schedule for 4/4, 3/4, and 6/8 has exact accents, zero drift, and stops at bar 3" {
+    // 4/4 at 120 BPM (period = 24000 samples/beat)
+    let g4 = RiffGrid {
+        request_id: 1,
+        arm_revision: 1,
+        meter: .FourFour,
+        bpm: 120.0,
+        period: 24000.0,
+        origin: 1000,
+        capture_start: 1640,
+    }
+    assert g4.pulses_per_bar() == 4
+    assert g4.take_len() == 192000
+    for p in 0u64..8 {
+        let .Some(c) = g4.click(p) else { assert false; return }
+        assert c.sample == 1000 + p * 24000
+        assert c.accent == (p == 0 || p == 4)
+    }
+    assert g4.click(8) is .None
+
+    // 3/4 at 120 BPM (period = 24000 samples/beat)
+    let g3 = RiffGrid {
+        request_id: 2,
+        arm_revision: 1,
+        meter: .ThreeFour,
+        bpm: 120.0,
+        period: 24000.0,
+        origin: 5000,
+        capture_start: 5640,
+    }
+    assert g3.pulses_per_bar() == 3
+    assert g3.take_len() == 144000
+    for p in 0u64..6 {
+        let .Some(c) = g3.click(p) else { assert false; return }
+        assert c.sample == 5000 + p * 24000
+        assert c.accent == (p == 0 || p == 3)
+    }
+    assert g3.click(6) is .None
+
+    // 6/8 at 113 BPM dotted-quarter (fractional period -> proves zero accumulated rounding drift)
+    let period_6_8: f64 = 48000.0 * 60.0 / 113.0
+    let g6 = RiffGrid {
+        request_id: 3,
+        arm_revision: 1,
+        meter: .SixEight,
+        bpm: 113.0,
+        period: period_6_8,
+        origin: 2048,
+        capture_start: 2900,
+    }
+    assert g6.pulses_per_bar() == 6
+    let expected_pulse = period_6_8 / 3.0
+    for p in 0u64..12 {
+        let .Some(c) = g6.click(p) else { assert false; return }
+        let expected_sample = 2048 + (p.to_f64() * expected_pulse).round().to_u64()
+        assert c.sample == expected_sample
+        // Accents on pulses 1 and 4 of both bars (0-indexed: 0, 3, 6, 9)
+        assert c.accent == (p == 0 || p == 3 || p == 6 || p == 9)
+    }
+    assert g6.click(12) is .None
+    // Zero accumulated drift even 100 bars out from the frozen origin
+    let expected_bar_100 = 2048 + (600.0 * expected_pulse).round().to_u64()
+    assert g6.downbeat_sample(100) == expected_bar_100
+}
+
+test "RiffArm.grid respects render reservation frontier and maps duplex latency" {
+    let timing = DuplexTiming {
+        capture_head: 100000,
+        playback_queued: 384,
+        duplex_latency: 512,
+        active: true,
+    }
+    let arm = RiffArm {
+        request_id: 1,
+        arm_revision: 1,
+        meter: .FourFour,
+        bpm: 120.0,
+        period: 24000.0,
+        downbeat_capture: 4896, // 100896 - 96000 -> maps exactly to render_head 100000
+    }
+    // Unreserved at render_head=100000 -> origin lands right at 100000
+    let .Some(g0) = arm.grid(100000, 100000, timing) else { assert false; return }
+    assert g0.origin == 100000
+    assert g0.capture_start == 100000 + 384 + 512
+
+    // Block [100000, 100128) is ALREADY reserved (frontier = 100128) -> must advance to next bar!
+    let .Some(g1) = arm.grid(100000, 100128, timing) else { assert false; return }
+    assert g1.origin >= 100128
+    assert g1.origin == 100000 + 96000
+    assert g1.capture_start == 100000 + 384 + 512 + 96000
+
+    // Inactive timing or out-of-range BPM returns .None
+    let inactive = DuplexTiming { active: false }
+    assert arm.grid(100000, 100000, inactive) is .None
+    let bad_bpm = RiffArm {
+        request_id: 1,
+        arm_revision: 1,
+        meter: .FourFour,
+        bpm: 300.0,
+        period: 9600.0,
+        downbeat_capture: 4896,
+    }
+    assert bad_bpm.grid(100000, 100000, timing) is .None
+}
+
+test "MetronomeClickRenderer mixes clicks with zero allocs, independent volume/mute, and stops cleanly at bar 3" {
+    let meters: [bloodykit.music.TimeSignature; 3] = [.FourFour, .ThreeFour, .SixEight]
+    let expected_counts: [u64; 3] = [8, 6, 12]
+
+    for m_idx in 0u64..3 {
+        let meter = meters[m_idx]
+        let click = MetronomeClickRenderer.new()
+        let timing = DuplexTiming {
+            capture_head: 0,
+            playback_queued: 256,
+            duplex_latency: 128,
+            active: true,
+        }
+        let period: f64 = 24000.0
+        let arm = RiffArm {
+            request_id: m_idx + 1,
+            arm_revision: 1,
+            meter,
+            bpm: 120.0,
+            period,
+            downbeat_capture: 384,
+        }
+        let .Some(.Scheduled(grid)) = click.apply_command(.Arm(arm), 0, 0, timing) else {
+            assert false
+            return
+        }
+
+        let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+        let total_clicks: u64 = 0
+        let accent_peak: f32 = 0.0
+        let regular_peak: f32 = 0.0
+        let bar3 = grid.bar3_render_sample()
+        let total_frames = bar3 + 2048
+        let pos: u64 = 0
+        while pos < total_frames {
+            for i in 0u64..mix.len() { mix[i] = 0.0 }
+            let fired = render_click_zero_alloc_probe(mut click, mut mix, pos, 128, 1.0)
+            total_clicks += fired
+            let pk = block_peak_abs(mix.view_of())
+            if fired > 0 {
+                // First click (pulse 0) is always accented; second click (pulse 1) is always unaccented.
+                if total_clicks == 1 {
+                    accent_peak = pk
+                } else if total_clicks == 2 {
+                    regular_peak = pk
+                }
+            }
+            // At and after Bar 3 start, click audio must be completely silent (zero stray clicks).
+            if pos >= bar3 {
+                assert fired == 0
+                assert pk == 0.0
+            }
+            pos += 128
+        }
+
+        assert total_clicks == expected_counts[m_idx]
+        assert accent_peak > regular_peak
+        assert regular_peak > 0.1
+        assert click.active_grid is .None
+        let .Some(done_grid) = click.last_completed_grid else { assert false; return }
+        assert done_grid.origin == grid.origin
+    }
+
+    // Verify independent volume scaling and mute behavior
+    let c_full = MetronomeClickRenderer.new()
+    let c_half = MetronomeClickRenderer.new()
+    let c_mute = MetronomeClickRenderer.new()
+    let timing = DuplexTiming { capture_head: 0, playback_queued: 0, duplex_latency: 0, active: true }
+    let arm = RiffArm { request_id: 10, arm_revision: 1, meter: .FourFour, bpm: 120.0, period: 24000.0, downbeat_capture: 0 }
+    let _ = c_full.apply_command(.Arm(arm), 0, 0, timing)
+    let _ = c_half.apply_command(.Arm(arm), 0, 0, timing)
+    let _ = c_mute.apply_command(.Arm(arm), 0, 0, timing)
+
+    let buf_full: Vec<f32> = Vec.filled(256, 0.0f32)
+    let buf_half: Vec<f32> = Vec.filled(256, 0.0f32)
+    let buf_mute: Vec<f32> = Vec.filled(256, 0.0f32)
+    assert c_full.mix_block(mut buf_full, 0, 128, MetronomeSettings { volume: 1.0, muted: false }.effective_gain()) == 1
+    assert c_half.mix_block(mut buf_half, 0, 128, MetronomeSettings { volume: 0.5, muted: false }.effective_gain()) == 1
+    assert c_mute.mix_block(mut buf_mute, 0, 128, MetronomeSettings { volume: 1.0, muted: true }.effective_gain()) == 1
+    let pk_full = block_peak_abs(buf_full.view_of())
+    let pk_half = block_peak_abs(buf_half.view_of())
+    let pk_mute = block_peak_abs(buf_mute.view_of())
+    assert pk_full > 0.3
+    assert (pk_half - pk_full * 0.5).abs() < 0.001
+    assert pk_mute == 0.0
+}
+
+test "MetronomeClickRenderer respects render reservation frontier on cancellation and rearm" {
+    let click = MetronomeClickRenderer.new()
+    let timing = DuplexTiming { capture_head: 1000, playback_queued: 0, duplex_latency: 0, active: true }
+    let arm = RiffArm { request_id: 1, arm_revision: 1, meter: .FourFour, bpm: 120.0, period: 24000.0, downbeat_capture: 1040 }
+    let .Some(.Scheduled(grid)) = click.apply_command(.Arm(arm), 1000, 1000, timing) else {
+        assert false
+        return
+    }
+    assert grid.origin == 1040
+
+    // Reserve block [1000, 1128) (frontier = 1128), then cancel!
+    let _ = click.apply_command(.Cancel { request_id: 1, arm_revision: 2 }, 1000, 1128, timing)
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+    // Click at 1040 is inside the already-reserved block [1000, 1128), so it still fires.
+    assert click.mix_block(mut mix, 1000, 128, 1.0) == 1
+    // Subsequent click at 25040 is >= frontier 1128, so it must NOT fire.
+    let later_fired: u64 = 0
+    let pos: u64 = 1128
+    while pos < 50000 {
+        for i in 0u64..mix.len() { mix[i] = 0.0 }
+        later_fired += click.mix_block(mut mix, pos, 128, 1.0)
+        pos += 128
+    }
+    assert later_fired == 0
+
+    // Unreserved cancellation (frontier == render_head == 1000) cancels click at 1040 immediately.
+    let click2 = MetronomeClickRenderer.new()
+    let _ = click2.apply_command(.Arm(arm), 1000, 1000, timing)
+    let _ = click2.apply_command(.Cancel { request_id: 1, arm_revision: 2 }, 1000, 1000, timing)
+    for i in 0u64..mix.len() { mix[i] = 0.0 }
+    assert click2.mix_block(mut mix, 1000, 128, 1.0) == 0
+    assert block_peak_abs(mix.view_of()) == 0.0
+}
+
+test "RiffRenderLink and RiffCaptureRing round-trip commands, schedules, and timestamped gap splits" {
+    let link = RiffRenderLink.new(256)
+    assert link.read_command() is .None
+    assert link.read_schedule() is .None
+
+    let arm = RiffArm {
+        request_id: 7,
+        arm_revision: 3,
+        meter: .SixEight,
+        bpm: 96.0,
+        period: 30000.0,
+        downbeat_capture: 12345,
+    }
+    link.publish_command(.Arm(arm))
+    let .Some(.Arm(got_arm)) = link.read_command() else { assert false; return }
+    assert got_arm == arm
+
+    let grid = RiffGrid {
+        request_id: 7,
+        arm_revision: 3,
+        meter: .SixEight,
+        bpm: 96.0,
+        period: 30000.0,
+        origin: 48000,
+        capture_start: 48896,
+    }
+    link.publish_schedule(.Scheduled(grid))
+    let .Some(.Scheduled(got_grid)) = link.read_schedule() else { assert false; return }
+    assert got_grid == grid
+
+    link.set_metronome(MetronomeSettings { volume: 0.75, muted: false })
+    assert (link.metronome_gain() - 0.75).abs() < 0.001
+    link.set_metronome(MetronomeSettings { volume: 0.75, muted: true })
+    assert link.metronome_gain() == 0.0
+
+    // Contiguous push followed by a gap push -> pop must split cleanly at the discontinuity
+    let a: [f32; 4] = [0.1, 0.2, 0.3, 0.4]
+    let b: [f32; 3] = [0.5, 0.6, 0.7]
+    assert link.capture.push(100, a)
+    assert link.capture.push(110, b) // 6-sample dropout gap [104, 110)
+
+    let out: Vec<f32> = Vec.filled(16, 0.0f32)
+    let (s1, n1) = link.capture.pop(mut out)
+    assert s1 == 100 && n1 == 4
+    assert (out[0] - 0.1).abs() < 0.0001 && (out[3] - 0.4).abs() < 0.0001
+
+    let (s2, n2) = link.capture.pop(mut out)
+    assert s2 == 110 && n2 == 3
+    assert (out[0] - 0.5).abs() < 0.0001 && (out[2] - 0.7).abs() < 0.0001
+}
