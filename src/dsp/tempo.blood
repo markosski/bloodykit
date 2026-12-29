@@ -784,10 +784,6 @@ pub fn TempoTracker.on_onset(
             0.0,
             1.0,
         )
-        // Only clear disagree_streak on a tightly on-beat hit when not already seeing tempo divergence.
-        if abs_err < PLL_TIGHT_BEAT_ERR && t.disagree_streak == 0 {
-            t.disagree_streak = 0
-        }
 
         let accent = onset_accent_weight(ev.strength, ev.energy)
         t.record_bar_accent(onset_beat, accent)

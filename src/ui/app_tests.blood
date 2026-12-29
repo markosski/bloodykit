@@ -141,10 +141,12 @@ test "headless pkg/ui renders all 18 pads and selectors, and pad clicks trigger 
 
     // Render queued pad clicks through the real Sampler + TelemetryRing pipeline, then process PollStatus
     let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let arranger_ring = bloodykit.audio_io.HitEventRing.new(16)
     let mix_buf: Vec<f32> = Vec.filled(256, 0.0f32)
     let rendered_hits = bloodykit.audio_io.render_block_with_rings(
         mut sampler,
         event_ring,
+        arranger_ring,
         telemetry_ring,
         mut mix_buf,
         128,
@@ -386,8 +388,9 @@ test "headless 2.5D canvas pointer clicks hit-test drum pieces and enqueue HitEv
 
     // Render all 10 canvas hits through Sampler -> TelemetryRing -> UiState.record_telemetry -> animations
     let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let arranger_ring = bloodykit.audio_io.HitEventRing.new(16)
     let mix_buf: Vec<f32> = Vec.filled(256, 0.0f32)
-    assert bloodykit.audio_io.render_block_with_rings(mut sampler, event_ring, telemetry_ring, mut mix_buf, 128) == 10
+    assert bloodykit.audio_io.render_block_with_rings(mut sampler, event_ring, arranger_ring, telemetry_ring, mut mix_buf, 128) == 10
     while telemetry_ring.try_pop() is .Some(tel) {
         state.record_telemetry(tel)
     }
@@ -796,5 +799,99 @@ test "Phase 3 headless UI HUD renders DspSnapshot lock states, BPM, beat/downbea
         state.step_frame(FRAME_DT_S)
         assert !state.dsp.locked && state.dsp.bpm is .None && state.bpm is .None
         assert state.dsp.lock_state() == .Idle
+    }
+}
+
+test "Phase 4 headless UI wires TogglePlayAlong, SetStyleOverride, ArrangerSnapshot HUD, and stays well below 512 node capacity" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let state = UiState.from_devices(
+            sample_mock_devices(),
+            bloodykit.audio_io.StreamStatus {
+                running: true,
+                input_active: true,
+                output_active: true,
+                sample_rate: 48000,
+                buffer_frames: 128,
+            },
+            "BloodyKit Synth (Built-in)",
+        )
+        let cmds = ui.Cmds.new<UiMsg>()
+
+        // 1. TogglePlayAlong: Idle -> Listening returns .StartPlayAlong; stopping returns .ResetDsp
+        let start_act = update_state(mut state, .TogglePlayAlong, mut cmds)
+        assert start_act == .StartPlayAlong
+        assert state.play_along == .Listening
+        assert state.arranger.state == .Listening
+
+        // 2. SetStyleOverride returns .SetStyleOverride and updates manual HUD style readout immediately
+        let ov_act = update_state(mut state, .SetStyleOverride { style: .Funk }, mut cmds)
+        assert ov_act == .SetStyleOverride { style: .Funk }
+        assert state.style_override == .Funk
+        assert format_arranger_style_badge(state.arranger, state.style_override) == "Groove: Funk (Manual)"
+
+        let auto_act = update_state(mut state, .SetStyleOverride { style: .Auto }, mut cmds)
+        assert auto_act == .SetStyleOverride { style: .Auto }
+        assert !state.arranger.style_overridden
+
+        // 3. ArrangerSnapshot updates PlayAlongState, detected style, dynamic lift, and FILL badge
+        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
+            state: .PlayingAlong,
+            active_style: .Jazz,
+            style_overridden: false,
+            intensity: .High,
+            bar_index: 3,
+            is_fill: true,
+            using_refinement: false,
+            scheduled_hits: 18,
+            dispatched_hits: 64,
+            active_bpm: 142.0,
+        })
+        assert state.play_along == .PlayingAlong
+        assert format_arranger_style_badge(state.arranger, state.style_override) == "Groove: Jazz (Auto)"
+        assert format_intensity_badge(state.arranger.intensity) == "Dyn: Lift"
+
+        // Stress worst-case node count: 6/8 meter + drops + both error banners + FILL badge simultaneously
+        state.time_sig = .SixEight
+        state.dsp = bloodykit.dsp.DspSnapshot {
+            bpm: .Some(142.0f32),
+            locked: true,
+            lock_confidence: 0.95,
+            time_sig: .SixEight,
+            feel: .Shuffle,
+            swing_ratio: 0.65,
+            energy: 0.85,
+            brightness: 0.30,
+            onset_flash: 0.90,
+            capture_drops: 128,
+        }
+        state.kit_load_error = "Kit warning"
+        state.last_error = "Audio warning"
+
+        let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
+        let peak_nodes: u64 = 0
+        let kind = scene.step_host_with(state, mut win) { s, mut v =>
+            draw_view(s, mut v)
+            let nc = v.node_count()
+            if nc > peak_nodes { peak_nodes = nc }
+        }
+        assert !(kind is .Idle)
+        // Must have ample headroom under the 512 scene capacity (for Phase 4 & Phase 5 HUD additions)
+        assert peak_nodes > 50 && peak_nodes < 256
+
+        // AutoStop snapshot updates PlayAlong badge cleanly
+        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
+            state: .AutoStop,
+            active_style: .Jazz,
+            intensity: .Low,
+            is_fill: false,
+        })
+        assert state.play_along == .AutoStop
+        assert format_intensity_badge(state.arranger.intensity) == "Dyn: Low"
+
+        // Manual stop from AutoStop returns .ResetDsp and clears to Idle
+        let stop_act = update_state(mut state, .TogglePlayAlong, mut cmds)
+        assert stop_act == .ResetDsp
+        assert state.play_along == .Idle
     }
 }

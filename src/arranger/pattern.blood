@@ -1,0 +1,299 @@
+namespace bloodykit.arranger
+
+/// Maximum drum hits permitted in a single `BarPattern` (protects validation & audio scheduling).
+pub const MAX_HITS_PER_BAR: u64 = 96
+
+/// Minimum and maximum normalized drum velocity emitted by the arranger and humanizer.
+pub const MIN_HIT_VELOCITY: f32 = 0.05
+pub const MAX_HIT_VELOCITY: f32 = 1.0
+
+/// Capacity of the non-blocking Phase 5 LLM -> Arranger refinement channel.
+pub const REFINEMENT_CHANNEL_CAPACITY: u64 = 4
+
+/// Musical dynamic intensity tier driven by smoothed DSP energy & brightness contours.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SectionIntensity {
+    Low
+    Medium
+    High
+}
+
+pub fn SectionIntensity.label(lvl: SectionIntensity) -> str {
+    match lvl {
+        .Low => "Low"
+        .Medium => "Med"
+        .High => "Lift"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SectionIntensity.to_code(lvl: SectionIntensity) -> u32 {
+    match lvl {
+        .Low => 0
+        .Medium => 1
+        .High => 2
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SectionIntensity.from_code(code: u32) -> SectionIntensity {
+    match code {
+        0 => .Low
+        2 => .High
+        _ => .Medium
+    }
+}
+
+/// Velocity scaling factor applied for each dynamic section intensity tier.
+@budget(max_heap_allocs: 0)
+pub fn SectionIntensity.velocity_scale(lvl: SectionIntensity) -> f32 {
+    match lvl {
+        .Low => 0.84
+        .Medium => 1.0
+        .High => 1.08
+    }
+}
+
+/// Smoothly tracks live DSP energy & brightness into `SectionIntensity` with hysteresis
+/// and detects upward section lifts (e.g., verse -> chorus transition) cleanly.
+@derive(Copy)
+pub struct IntensityTracker {
+    pub current: SectionIntensity = .Medium
+    pub smooth_energy: f32 = 0.50
+    pub smooth_brightness: f32 = 0.50
+    priv initialized: bool = false
+}
+
+pub fn IntensityTracker.new() -> IntensityTracker {
+    IntensityTracker {}
+}
+
+@budget(max_heap_allocs: 0)
+pub fn IntensityTracker.reset(mut tr: IntensityTracker) {
+    tr.current = .Medium
+    tr.smooth_energy = 0.50
+    tr.smooth_brightness = 0.50
+    tr.initialized = false
+}
+
+/// Integrates a live `(energy, brightness)` pair and returns `(next_intensity, did_lift)`.
+@budget(max_heap_allocs: 0)
+pub fn IntensityTracker.update(
+    mut tr: IntensityTracker,
+    energy: f32,
+    brightness: f32,
+) -> (SectionIntensity, bool) {
+    let e = audio.clamp_f32(if energy.is_finite() { energy } else { 0.5 }, 0.0, 1.0)
+    let br = audio.clamp_f32(if brightness.is_finite() { brightness } else { 0.5 }, 0.0, 1.0)
+
+    if !tr.initialized {
+        tr.smooth_energy = e
+        tr.smooth_brightness = br
+        tr.initialized = true
+        let init_lvl: SectionIntensity = if e >= 0.70 || (e >= 0.62 && br >= 0.68) {
+            .High
+        } else if e < 0.36 {
+            .Low
+        } else {
+            .Medium
+        }
+        tr.current = init_lvl
+        return (init_lvl, false)
+    }
+
+    // Fast upward lift responsiveness, smooth downward release.
+    let alpha_e: f32 = if e > tr.smooth_energy { 0.25 } else { 0.14 }
+    tr.smooth_energy = audio.clamp_f32(tr.smooth_energy + alpha_e * (e - tr.smooth_energy), 0.0, 1.0)
+    tr.smooth_brightness = audio.clamp_f32(tr.smooth_brightness + 0.18 * (br - tr.smooth_brightness), 0.0, 1.0)
+
+    let composite = tr.smooth_energy * 0.82 + tr.smooth_brightness * 0.18
+    let prev = tr.current
+    let next: SectionIntensity = match prev {
+        .Low => {
+            if tr.smooth_energy >= 0.72 || composite >= 0.74 {
+                .High
+            } else if tr.smooth_energy >= 0.42 || composite >= 0.44 {
+                .Medium
+            } else {
+                .Low
+            }
+        }
+        .Medium => {
+            if tr.smooth_energy >= 0.70 || (tr.smooth_energy >= 0.62 && tr.smooth_brightness >= 0.68) {
+                .High
+            } else if tr.smooth_energy <= 0.32 && composite <= 0.36 {
+                .Low
+            } else {
+                .Medium
+            }
+        }
+        .High => {
+            if tr.smooth_energy <= 0.30 {
+                .Low
+            } else if tr.smooth_energy <= 0.60 && composite <= 0.62 {
+                .Medium
+            } else {
+                .High
+            }
+        }
+    }
+
+    tr.current = next
+    let did_lift = next.to_code() > prev.to_code()
+    (next, did_lift)
+}
+
+/// Single drum articulation inside a 1-bar musical pattern.
+///
+/// `beat_pos` is expressed in beats within `[0.0, time_sig.beats_per_bar())`:
+/// - `4/4`: `[0.0, 4.0)` (e.g. `0.0` = beat 1, `1.0` = beat 2, `1.5` = "and" of 2, `1.667` = triplet)
+/// - `3/4`: `[0.0, 3.0)`
+/// - `6/8`: `[0.0, 6.0)` (6 eighth-note pulses; `0.0` = primary downbeat, `3.0` = secondary pulse)
+@derive(Copy, Eq, Show)
+pub struct PatternHit {
+    pub beat_pos: f32
+    pub piece: bloodykit.kit.DrumPiece
+    pub velocity: f32
+    pub accent: bool = false
+    pub ghost: bool = false
+}
+
+/// Validated 1-bar drum groove or fill pattern shared by the built-in DSP arranger
+/// and Phase 5's optional async LLM refinement client (`src/llm/`).
+@derive(Eq, Show)
+pub struct BarPattern {
+    pub style: GenreStyle = .Rock
+    pub time_sig: bloodykit.music.TimeSignature = .FourFour
+    pub feel: bloodykit.music.FeelKind = .Straight
+    pub intensity: SectionIntensity = .Medium
+    pub is_fill: bool = false
+    pub hits: Vec<PatternHit> = []
+}
+
+/// Sorts `p.hits` deterministically in chronological `beat_pos` order (tie-breaking by piece index).
+pub fn BarPattern.sort_hits(mut p: BarPattern) {
+    let n = p.hits.len()
+    if n <= 1 {
+        return
+    }
+    for i in 1u64..n {
+        let key = p.hits[i]
+        let j = i
+        while j > 0 {
+            let prev = p.hits[j - 1]
+            let prev_after = prev.beat_pos > key.beat_pos
+                || (prev.beat_pos == key.beat_pos && prev.piece.index() > key.piece.index())
+            if !prev_after {
+                break
+            }
+            p.hits[j] = prev
+            j -= 1
+        }
+        p.hits[j] = key
+    }
+}
+
+/// Validates that `p` is non-empty, within `MAX_HITS_PER_BAR`, has every `beat_pos` finite
+/// inside `[0.0, beats_per_bar)`, and has every `velocity` finite inside `[0.05, 1.0]`.
+pub fn BarPattern.validate(p: BarPattern) -> bool {
+    if p.hits.is_empty() || p.hits.len() > MAX_HITS_PER_BAR {
+        return false
+    }
+    let bar_beats = p.time_sig.beats_per_bar().to_f32()
+    for h in p.hits {
+        if !h.beat_pos.is_finite() || h.beat_pos < 0.0 || h.beat_pos >= bar_beats {
+            return false
+        }
+        if !h.velocity.is_finite() || h.velocity < MIN_HIT_VELOCITY || h.velocity > MAX_HIT_VELOCITY {
+            return false
+        }
+    }
+    true
+}
+
+/// Clones `p` into a fresh `BarPattern` (used when reusing a multi-bar `PatternRefinement`).
+pub fn BarPattern.clone_pattern(p: BarPattern) -> BarPattern {
+    let hits: Vec<PatternHit> = Vec.with_capacity(p.hits.len())
+    for h in p.hits {
+        hits.push(h)
+    }
+    BarPattern {
+        style: p.style,
+        time_sig: p.time_sig,
+        feel: p.feel,
+        intensity: p.intensity,
+        is_fill: p.is_fill,
+        hits,
+    }
+}
+
+/// Optional bar-boundary pattern/fill refinement payload submitted asynchronously by Phase 5 (`src/llm/`).
+///
+/// The arranger validates incoming refinements against the active `TimeSignature` and hot-swaps
+/// them cleanly ONLY at bar boundaries so live playback never glitches or shifts mid-bar.
+@derive(Eq, Show)
+pub struct PatternRefinement {
+    pub groove: Option<BarPattern> = .None
+    pub fill: Option<BarPattern> = .None
+    /// Number of bars this refinement stays active before seamlessly falling back to the DSP generator.
+    pub valid_bars: u32 = 4
+    pub source_tag: str = "llm"
+}
+
+/// Returns `true` if `r` contains at least one valid `BarPattern` matching `expected_ts`.
+pub fn PatternRefinement.validate(r: PatternRefinement, expected_ts: bloodykit.music.TimeSignature) -> bool {
+    let has_any = false
+    if r.groove is .Some(g) {
+        if g.time_sig != expected_ts || !g.validate() {
+            return false
+        }
+        has_any = true
+    }
+    if r.fill is .Some(f) {
+        if f.time_sig != expected_ts || !f.validate() {
+            return false
+        }
+        has_any = true
+    }
+    has_any
+}
+
+/// Compact musical context snapshot exposed for Phase 5 (`src/llm/`) prompt construction.
+@derive(Copy, Eq, Show)
+pub struct MusicalContext {
+    pub bpm: f32 = 120.0
+    pub time_sig: bloodykit.music.TimeSignature = .FourFour
+    pub feel: bloodykit.music.FeelKind = .Straight
+    pub swing_ratio: f32 = 0.50
+    pub energy: f32 = 0.50
+    pub brightness: f32 = 0.50
+    pub style: GenreStyle = .Rock
+    pub intensity: SectionIntensity = .Medium
+    pub bar_index: u32 = 0
+}
+
+/// Creates a bounded non-blocking channel for submitting `PatternRefinement`s from Phase 5 (`src/llm/`)
+/// into the live arranger worker. Caller releases via `std.sync.Channel.release(move ch)`.
+pub fn new_refinement_channel() -> std.sync.Channel<PatternRefinement> {
+    std.sync.Channel.new(REFINEMENT_CHANNEL_CAPACITY)
+}
+
+/// Non-blocking submission helper for Phase 5 (`src/llm/`).
+/// Returns `true` if queued; `false` if the channel is full or closed (never blocks audio/arranger).
+pub fn try_submit_refinement(
+    ch: std.sync.Channel<PatternRefinement>,
+    move refinement: PatternRefinement,
+) -> bool {
+    ch.try_send(move refinement) is .Ok(_)
+}
+
+/// Drains all queued refinements without blocking and returns the freshest one, if any.
+pub fn poll_latest_refinement(
+    ch: std.sync.Channel<PatternRefinement>,
+) -> Option<PatternRefinement> {
+    let latest: Option<PatternRefinement> = .None
+    while ch.try_recv() is .Ok(item) {
+        latest = .Some(move item)
+    }
+    latest
+}

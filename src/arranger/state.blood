@@ -1,0 +1,188 @@
+namespace bloodykit.arranger
+
+/// Minimum DSP tempo-lock confidence required before dropping into `PlayingAlong`.
+pub const PLAY_ALONG_LOCK_CONFIDENCE: f32 = 0.60
+
+/// Sustained silence duration without new player onsets before transitioning to `AutoStop`
+/// (2.8 seconds at 48 kHz = 134,400 samples).
+pub const AUTO_STOP_SILENCE_SAMPLES: u64 = 134400
+
+/// Clean drop-in phase gate: prefer starting on/near a beat or downbeat boundary (`<= 0.25`
+/// or `>= 0.85` of a beat), with a bounded max wait so fast passages never feel sluggish.
+priv const DROP_IN_PHASE_EARLY: f32 = 0.25
+priv const DROP_IN_PHASE_LATE: f32 = 0.85
+
+/// Maximum samples to wait for a downbeat/beat phase alignment while already locked (~0.45 s).
+priv const MAX_LOCKED_DROP_IN_WAIT_SAMPLES: u64 = 21600
+
+/// Minimum onset flash + energy fallback to detect player resumption from `AutoStop`
+/// even before a new onset timestamp propagates.
+priv const RESUME_ONSET_FLASH_MIN: f32 = 0.30
+priv const RESUME_ENERGY_MIN: f32 = 0.08
+
+/// Transition event emitted by `PlayAlongMachine.step` so the scheduler knows when to
+/// anchor, clear future lookahead hits, or continue scheduling.
+@derive(Copy, Eq, Show)
+pub enum StateTransition {
+    Unchanged
+    EnteredListening
+    EnteredPlayingAlong
+    EnteredAutoStop
+    ReturnedToIdle
+}
+
+/// Pure, deterministic "Play Along" transport state machine:
+/// `Idle -> Listening -> PlayingAlong -> AutoStop -> Listening -> PlayingAlong`.
+///
+/// - `Idle`: Play Along disabled (muted).
+/// - `Listening`: enabled; waits for DSP tempo lock with confidence `>= 0.60` and clean beat alignment.
+/// - `PlayingAlong`: actively generates & schedules grooves/fills; monitors silence since `last_onset_sample`.
+/// - `AutoStop`: stops scheduling new hits after ~2.8 s without onsets without hard-cutting ringing
+///   audio tails; resumes automatically (`AutoStop -> Listening -> PlayingAlong`) once onsets return.
+///
+/// Zero heap allocations on every method.
+@derive(Copy)
+pub struct PlayAlongMachine {
+    pub state: bloodykit.music.PlayAlongState = .Idle
+    pub enabled: bool = false
+    pub last_activity_sample: u64 = 0
+    pub last_seen_onset_sample: u64 = 0
+    pub auto_stop_onset_sample: u64 = 0
+    priv locked_since_sample: u64 = 0
+    priv has_locked_since: bool = false
+}
+
+pub fn PlayAlongMachine.new() -> PlayAlongMachine {
+    PlayAlongMachine {}
+}
+
+/// Resets state machine back to `Idle` while preserving `enabled` if requested.
+@budget(max_heap_allocs: 0)
+pub fn PlayAlongMachine.reset(mut m: PlayAlongMachine, enabled: bool) {
+    m.enabled = enabled
+    m.state = if enabled { .Listening } else { .Idle }
+    m.last_activity_sample = 0
+    m.last_seen_onset_sample = 0
+    m.auto_stop_onset_sample = 0
+    m.locked_since_sample = 0
+    m.has_locked_since = false
+}
+
+/// Applies UI Play Along enable/disable toggle.
+@budget(max_heap_allocs: 0)
+pub fn PlayAlongMachine.set_enabled(mut m: PlayAlongMachine, enabled: bool) -> StateTransition {
+    if enabled == m.enabled {
+        return .Unchanged
+    }
+    m.enabled = enabled
+    if !enabled {
+        m.state = .Idle
+        m.locked_since_sample = 0
+        m.has_locked_since = false
+        return .ReturnedToIdle
+    }
+    m.state = .Listening
+    m.locked_since_sample = 0
+    m.has_locked_since = false
+    .EnteredListening
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_valid_lock(snap: bloodykit.dsp.DspSnapshot) -> bool {
+    if !snap.locked || snap.lock_confidence < PLAY_ALONG_LOCK_CONFIDENCE {
+        return false
+    }
+    if snap.bpm is .Some(b) {
+        b.is_finite() && b >= 40.0 && b <= 240.0
+    } else {
+        false
+    }
+}
+
+/// Advances the Play Along state machine on a new `DspSnapshot`.
+@budget(max_heap_allocs: 0)
+pub fn PlayAlongMachine.step(mut m: PlayAlongMachine, snap: bloodykit.dsp.DspSnapshot) -> StateTransition {
+    if !m.enabled {
+        if m.state != .Idle {
+            m.state = .Idle
+            return .ReturnedToIdle
+        }
+        return .Unchanged
+    }
+
+    // Track latest monotonic player onset timestamp.
+    if snap.last_onset_sample > m.last_seen_onset_sample {
+        m.last_seen_onset_sample = snap.last_onset_sample
+    }
+
+    match m.state {
+        .Idle => {
+            m.state = .Listening
+            m.has_locked_since = false
+            .EnteredListening
+        }
+        .Listening => {
+            if has_valid_lock(snap) {
+                if !m.has_locked_since {
+                    m.locked_since_sample = snap.sample_clock
+                    m.has_locked_since = true
+                }
+                let near_beat = snap.beat_phase <= DROP_IN_PHASE_EARLY
+                    || snap.beat_phase >= DROP_IN_PHASE_LATE
+                let waited_enough = snap.sample_clock >= m.locked_since_sample
+                    && (snap.sample_clock - m.locked_since_sample) >= MAX_LOCKED_DROP_IN_WAIT_SAMPLES
+                if near_beat || waited_enough {
+                    m.state = .PlayingAlong
+                    m.last_activity_sample = if snap.last_onset_sample > snap.sample_clock {
+                        snap.last_onset_sample
+                    } else {
+                        snap.sample_clock
+                    }
+                    m.has_locked_since = false
+                    return .EnteredPlayingAlong
+                }
+            } else {
+                m.has_locked_since = false
+            }
+            .Unchanged
+        }
+        .PlayingAlong => {
+            if snap.last_onset_sample > m.last_activity_sample {
+                m.last_activity_sample = snap.last_onset_sample
+            }
+            let silence_samples = if snap.sample_clock >= m.last_activity_sample {
+                snap.sample_clock - m.last_activity_sample
+            } else {
+                0u64
+            }
+            if silence_samples >= AUTO_STOP_SILENCE_SAMPLES {
+                m.state = .AutoStop
+                m.auto_stop_onset_sample = m.last_seen_onset_sample
+                m.has_locked_since = false
+                return .EnteredAutoStop
+            }
+            .Unchanged
+        }
+        .AutoStop => {
+            let new_onset = snap.last_onset_sample > m.auto_stop_onset_sample
+            let active_transient = snap.onset_flash >= RESUME_ONSET_FLASH_MIN
+                && snap.energy >= RESUME_ENERGY_MIN
+            if new_onset || active_transient {
+                m.state = .Listening
+                m.has_locked_since = false
+                return .EnteredListening
+            }
+            .Unchanged
+        }
+    }
+}
+
+/// Returns silence elapsed (in samples) since the last observed player activity while playing.
+@budget(max_heap_allocs: 0)
+pub fn PlayAlongMachine.silence_samples(m: PlayAlongMachine, sample_clock: u64) -> u64 {
+    if m.state != .PlayingAlong || sample_clock <= m.last_activity_sample {
+        0u64
+    } else {
+        sample_clock - m.last_activity_sample
+    }
+}

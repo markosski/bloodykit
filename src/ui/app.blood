@@ -29,13 +29,15 @@ pub enum UiMsg {
     PollStatus
 }
 
-/// Side-effect request returned by `update_state` for the host/audio/DSP bridge to execute.
+/// Side-effect request returned by `update_state` for the host/audio/DSP/arranger bridge to execute.
 @derive(Eq, Show)
 pub enum UiAction {
     None
     TriggerHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
     Reconfigure { config: bloodykit.audio_io.StreamConfig }
+    StartPlayAlong
     SetTimeSignature { meter: bloodykit.music.TimeSignature }
+    SetStyleOverride { style: bloodykit.music.StyleOverride }
     ResetDsp
     RefreshDevices
     BrowseKitFolder
@@ -75,6 +77,8 @@ pub struct UiState {
     pub style_override: bloodykit.music.StyleOverride = .Auto
     // Phase 3 real-time DSP snapshot published lock-free by the dedicated DSP worker
     pub dsp: bloodykit.dsp.DspSnapshot = bloodykit.dsp.DspSnapshot {}
+    // Phase 4 live groove arranger snapshot published lock-free by the dedicated Arranger worker
+    pub arranger: bloodykit.arranger.ArrangerSnapshot = bloodykit.arranger.ArrangerSnapshot {}
 }
 
 /// Builds initial `UiState` from enumerated devices, defaulting to the OS default input/output devices.
@@ -240,12 +244,22 @@ pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
 /// Updates the Play Along transport state (hook for Phase 3/4 DSP & arranger integration).
 pub fn UiState.set_play_along_state(mut s: UiState, next: bloodykit.music.PlayAlongState) {
     s.play_along = next
+    s.arranger.state = next
     if next == .Idle {
+        s.arranger.is_fill = false
         s.dsp.bpm = .None
         s.dsp.locked = false
         s.dsp.lock_confidence = 0.0
         s.bpm = .None
     }
+}
+
+/// Applies the latest lock-free `ArrangerSnapshot` from the dedicated Live Groove Arranger
+/// worker into `UiState`, syncing the Play Along badge, active genre style, section intensity,
+/// and fill indicator.
+pub fn UiState.apply_arranger_snapshot(mut s: UiState, snap: bloodykit.arranger.ArrangerSnapshot) {
+    s.arranger = snap
+    s.play_along = snap.state
 }
 
 /// Applies the latest lock-free `DspSnapshot` from the dedicated DSP worker into `UiState`.
@@ -304,6 +318,22 @@ pub fn format_brightness_badge(brightness: f32) -> str {
     "Tone: $tone $pct%"
 }
 
+/// Formats the active detected or manually overridden groove style readout for the HUD.
+pub fn format_arranger_style_badge(
+    arr: bloodykit.arranger.ArrangerSnapshot,
+    ov: bloodykit.music.StyleOverride,
+) -> str {
+    match bloodykit.arranger.GenreStyle.from_override(ov) {
+        .Some(forced) => "Groove: ${forced.label()} (Manual)"
+        .None => "Groove: ${arr.active_style.label()} (Auto)"
+    }
+}
+
+/// Formats the live dynamic section intensity badge (`Dyn: Low` / `Dyn: Med` / `Dyn: Lift`).
+pub fn format_intensity_badge(lvl: bloodykit.arranger.SectionIntensity) -> str {
+    "Dyn: ${lvl.label()}"
+}
+
 /// Pure state transition function returning a `UiAction` for the host/audio layer.
 /// Note: `total_hits` is incremented exclusively via `record_telemetry` (canonical audio-thread
 /// truth) so pad and canvas clicks are never double-counted.
@@ -330,10 +360,13 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) 
             match s.play_along {
                 .Idle => {
                     s.play_along = .Listening
-                    .None
+                    s.arranger.state = .Listening
+                    .StartPlayAlong
                 }
                 .Listening | .PlayingAlong | .AutoStop => {
                     s.play_along = .Idle
+                    s.arranger.state = .Idle
+                    s.arranger.is_fill = false
                     s.dsp.bpm = .None
                     s.dsp.locked = false
                     s.dsp.lock_confidence = 0.0
@@ -348,7 +381,16 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) 
         }
         .SetStyleOverride { style } => {
             s.style_override = style
-            .None
+            match bloodykit.arranger.GenreStyle.from_override(style) {
+                .Some(forced) => {
+                    s.arranger.active_style = forced
+                    s.arranger.style_overridden = true
+                }
+                .None => {
+                    s.arranger.style_overridden = false
+                }
+            }
+            .SetStyleOverride { style }
         }
         .BrowseKitFolder => .BrowseKitFolder
         .LoadKitDir { path } => .LoadKitDir { path }
@@ -806,9 +848,50 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
         font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
     })
 
+    // Phase 4 live groove arranger HUD styling (active genre, dynamic lift, and fill indicator)
+    let style_badge_col = if s.style_override == .Auto {
+        ui.Color.srgb(138, 224, 198, 1.0)
+    } else {
+        ui.Color.srgb(252, 164, 118, 1.0)
+    }
+    let arranger_style_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(28, 35, 46, 1.0)),
+        border: .Some(style_badge_col.with_alpha(0.60)),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 7.0, top: 1.0, right: 7.0, bottom: 1.0 },
+        color: .Some(style_badge_col),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+    let lift_col = match s.arranger.intensity {
+        .Low => ui.Color.srgb(154, 168, 194, 1.0)
+        .Medium => ui.Color.srgb(132, 218, 156, 1.0)
+        .High => ui.Color.srgb(252, 168, 88, 1.0)
+    }
+    let intensity_badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(28, 34, 46, 1.0)),
+        border: .Some(lift_col.with_alpha(0.60)),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+        color: .Some(lift_col),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+    let fill_badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(218, 112, 46, 1.0)),
+        border: .Some(ui.Color.srgb(255, 220, 146, 1.0)),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+        color: .Some(ui.Color.srgb(255, 252, 244, 1.0)),
+        font: ui.Font { size_pt: 9.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+
     let dsp_lock_text = format_lock_badge(s.dsp)
     let dsp_feel_text = format_feel_badge(s.dsp)
     let dsp_bright_text = format_brightness_badge(s.dsp.brightness)
+    let arranger_style_text = format_arranger_style_badge(s.arranger, s.style_override)
+    let intensity_text = format_intensity_badge(s.arranger.intensity)
     let beats_in_bar = s.time_sig.beats_per_bar()
     let has_beat_clock = s.dsp.bpm is .Some(_) || s.dsp.locked
     let cur_beat = if beats_in_bar > 0 { s.dsp.beat_index % beats_in_bar } else { 0u32 }
@@ -897,7 +980,12 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
                 }
             }
 
-            v.row("feature_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("feature_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.label_styled(arranger_style_text, arranger_style_st)
+                v.label_styled(intensity_text, intensity_badge_st)
+                if s.arranger.is_fill {
+                    v.label_styled("FILL", fill_badge_st)
+                }
                 v.label_styled(dsp_feel_text, feel_badge_st)
                 v.label_styled("Energy $energy_pct%", energy_st)
                 v.label_styled(dsp_bright_text, bright_st)

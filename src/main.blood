@@ -26,6 +26,7 @@ priv fn apply_stream_config(
     config: bloodykit.audio_io.StreamConfig,
     target_buffer_frames: Atomic<u64>,
     dsp_control: bloodykit.dsp.DspControl,
+    arranger_control: bloodykit.arranger.ArrangerControl,
 ) needs { bloodykit.audio_io.AudioBackend } {
     let prev_cfg = s.active_config
     s.meter.reset()
@@ -38,6 +39,7 @@ priv fn apply_stream_config(
             .Release,
         )
         dsp_control.request_reset()
+        arranger_control.request_reset()
         s.last_error = ""
     } catch {
         e => {
@@ -54,6 +56,7 @@ priv fn apply_stream_config(
             }
             s.status = bloodykit.audio_io.AudioBackend.status()
             dsp_control.request_reset()
+            arranger_control.request_reset()
             if rollback_err.is_empty() {
                 target_buffer_frames.store(
                     bloodykit.audio_io.target_playback_buffer_frames(s.status),
@@ -81,14 +84,16 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
     let kit_name = kit.name.clone()
     let sampler = bloodykit.kit.Sampler.new(move kit)
 
-    let events = bloodykit.audio_io.HitEventRing.new(256)
+    let ui_events = bloodykit.audio_io.HitEventRing.new(256)
+    let arranger_events = bloodykit.audio_io.HitEventRing.new(256)
     let telemetry = bloodykit.audio_io.TelemetryRing.new(256)
     let capture = bloodykit.audio_io.SpscF32Ring.new(16384)
     let target_buffer_frames = Atomic.new(bloodykit.audio_io.MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
     let capture_drops = Atomic.new(0u64)
     let stop_flag = Atomic.new(false)
 
-    // Lock-free channel handoffs: Sampler launch, runtime DrumKit hot-swap/retire, and async kit loader.
+    // Lock-free channel handoffs: Sampler launch, runtime DrumKit hot-swap/retire,
+    // async kit loader, and Phase 5 non-blocking LLM pattern refinement intake.
     let sampler_handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move sampler_handoff)
     let _ = sampler_handoff.try_send(move sampler)
@@ -105,6 +110,9 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
     let kit_load_res: std.sync.Channel<bloodykit.ui.KitLoadResult> = std.sync.Channel.new(4)
     defer std.sync.Channel.release(move kit_load_res)
 
+    let arranger_refinements = bloodykit.arranger.new_refinement_channel()
+    defer std.sync.Channel.release(move arranger_refinements)
+
     let devices = bloodykit.audio_io.AudioBackend.list_devices()
     let initial_status = bloodykit.audio_io.AudioBackend.status()
     let state = bloodykit.ui.UiState.from_devices(devices, move initial_status, kit_name)
@@ -112,9 +120,11 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
     state.kit_is_custom = !state.kit_dir.is_empty()
     state.kit_load_error = startup_note
 
-    // Lock-free DSP snapshot mailbox (UI + future Phase 4 Arranger) and UI -> DSP control channel.
+    // Lock-free DSP & Live Groove Arranger mailboxes and control channels.
     let dsp_mailbox = bloodykit.dsp.DspSnapshotMailbox.new()
     let dsp_control = bloodykit.dsp.DspControl.new(state.time_sig)
+    let arranger_mailbox = bloodykit.arranger.ArrangerSnapshotMailbox.new()
+    let arranger_control = bloodykit.arranger.ArrangerControl.new(state.time_sig, state.style_override)
 
     let initial_cfg = state.current_config()
     try {
@@ -139,7 +149,8 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
             if sampler_handoff.try_recv() is .Ok(worker_sampler) {
                 bloodykit.audio_io.run_audio_render_loop(
                     move worker_sampler,
-                    events,
+                    ui_events,
+                    arranger_events,
                     telemetry,
                     capture,
                     kit_swap,
@@ -161,6 +172,17 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
             )
         }
 
+        let arranger_task = fork {
+            bloodykit.arranger.run_arranger_worker(
+                dsp_mailbox,
+                arranger_events,
+                arranger_control,
+                arranger_mailbox,
+                arranger_refinements,
+                stop_flag,
+            )
+        }
+
         let kit_loader_task = fork {
             bloodykit.ui.run_kit_loader_worker(kit_load_req, kit_load_res)
         }
@@ -172,7 +194,9 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
         while runner.next(
             mut state,
             { _s, mut sh =>
-                sh.window(ui.app.MAIN, "BloodyKit", 1040.0, 690.0)
+                let win_spec = ui.app.WindowSpec.standard(1040.0, 690.0)
+                win_spec.capacity = 512
+                sh.window_with(ui.app.MAIN, "BloodyKit", win_spec)
                 // 60 Hz UI tick draining TelemetryRing, stepping motion springs, and updating input meter.
                 sh.every("frame_tick", std.time.millis(16), .FrameTick)
             },
@@ -187,15 +211,24 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                             velocity,
                             sample_offset: 0,
                         }
-                        let _ = events.try_push(ev)
+                        let _ = ui_events.try_push(ev)
                     }
                     .Reconfigure { config } => {
-                        apply_stream_config(mut s, config, target_buffer_frames, dsp_control)
+                        apply_stream_config(mut s, config, target_buffer_frames, dsp_control, arranger_control)
+                    }
+                    .StartPlayAlong => {
+                        arranger_control.set_enabled(true)
                     }
                     .SetTimeSignature { meter } => {
                         dsp_control.set_time_signature(meter)
+                        arranger_control.set_time_signature(meter)
+                    }
+                    .SetStyleOverride { style } => {
+                        arranger_control.set_style_override(style)
                     }
                     .ResetDsp => {
+                        arranger_control.set_enabled(false)
+                        arranger_control.request_reset()
                         dsp_control.request_reset()
                     }
                     .RefreshDevices => {
@@ -203,7 +236,7 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         let changed = s.sync_devices(fresh)
                         if changed {
                             let next_cfg = s.current_config()
-                            apply_stream_config(mut s, next_cfg, target_buffer_frames, dsp_control)
+                            apply_stream_config(mut s, next_cfg, target_buffer_frames, dsp_control, arranger_control)
                         }
                     }
                     .BrowseKitFolder => {
@@ -221,6 +254,10 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         // (which has sole consumer ownership of the capture SPSC ring).
                         if dsp_mailbox.try_read() is .Some(snap) {
                             s.apply_dsp_snapshot(move snap)
+                        }
+                        // Pull latest lock-free Live Groove Arranger snapshot for Play Along HUD.
+                        if arranger_mailbox.try_read() is .Some(arr_snap) {
+                            s.apply_arranger_snapshot(arr_snap)
                         }
                         while telemetry.try_pop() is .Some(tel) {
                             s.record_telemetry(tel)
@@ -248,9 +285,11 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
         let _ = kit_load_req.try_send(.Shutdown)
         kit_load_req.close()
         kit_load_res.close()
+        arranger_refinements.close()
         stop_flag.store(true, .Release)
         std.tasks.Task.join_ok(move audio_task)
         std.tasks.Task.join_ok(move dsp_task)
+        std.tasks.Task.join_ok(move arranger_task)
         std.tasks.Task.join_ok(move kit_loader_task)
     }
 

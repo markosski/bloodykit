@@ -283,6 +283,7 @@ priv fn soft_limit(x: f32) -> f32 {
 
 /// Renders `frames` interleaved stereo samples into `out_stereo[0 .. frames * 2]`.
 /// Performs ZERO heap allocations and acquires ZERO locks.
+@budget(max_heap_allocs: 0)
 pub fn Sampler.render_block(mut s: Sampler, mut out_stereo: [f32], frames: u64) {
     let sample_len = frames * 2
     if sample_len == 0 || out_stereo.len() < sample_len {

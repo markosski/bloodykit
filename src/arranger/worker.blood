@@ -1,0 +1,249 @@
+namespace bloodykit.arranger
+
+/// Number of `u64` atomic payload words used by `ArrangerSnapshotMailbox`.
+priv const ARRANGER_SNAPSHOT_WORDS: u64 = 3
+
+/// Maximum bounded seqlock retries before returning `.None` on `try_read`.
+priv const ARRANGER_SEQLOCK_MAX_RETRIES: u64 = 16
+
+@budget(max_heap_allocs: 0)
+priv fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unpack_lo_u32(word: u64) -> u32 {
+    (word & 0xffff_ffffu64).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unpack_hi_u32(word: u64) -> u32 {
+    ((word >> 32) & 0xffff_ffffu64).to_u32()
+}
+
+/// Lock-free UI -> Arranger worker control channel for Play Along enable/disable,
+/// `StyleOverride`, `TimeSignature`, and clean reset requests.
+pub struct ArrangerControl {
+    priv enabled: Atomic<bool>
+    priv style_override_code: Atomic<u32>
+    priv time_sig_code: Atomic<u32>
+    priv reset_epoch: Atomic<u64>
+}
+
+pub fn ArrangerControl.new(
+    initial_time_sig: bloodykit.music.TimeSignature,
+    initial_style_override: bloodykit.music.StyleOverride = .Auto,
+) -> ArrangerControl {
+    ArrangerControl {
+        enabled: Atomic.new(false),
+        style_override_code: Atomic.new(initial_style_override.to_code()),
+        time_sig_code: Atomic.new(initial_time_sig.to_code()),
+        reset_epoch: Atomic.new(0u64),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.set_enabled(ctrl: ArrangerControl, enabled: bool) {
+    ctrl.enabled.store(enabled, .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.is_enabled(ctrl: ArrangerControl) -> bool {
+    ctrl.enabled.load(.Acquire)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.set_style_override(ctrl: ArrangerControl, ov: bloodykit.music.StyleOverride) {
+    ctrl.style_override_code.store(ov.to_code(), .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.style_override(ctrl: ArrangerControl) -> bloodykit.music.StyleOverride {
+    bloodykit.music.StyleOverride.from_code(ctrl.style_override_code.load(.Acquire))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.set_time_signature(ctrl: ArrangerControl, ts: bloodykit.music.TimeSignature) {
+    ctrl.time_sig_code.store(ts.to_code(), .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.time_signature(ctrl: ArrangerControl) -> bloodykit.music.TimeSignature {
+    bloodykit.music.TimeSignature.from_code(ctrl.time_sig_code.load(.Acquire))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.request_reset(ctrl: ArrangerControl) {
+    let _ = ctrl.reset_epoch.fetch_add(1, .AcqRel)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ArrangerControl.epoch(ctrl: ArrangerControl) -> u64 {
+    ctrl.reset_epoch.load(.Acquire)
+}
+
+/// Lock-free, zero-allocation SPMC seqlock mailbox publishing `ArrangerSnapshot` from
+/// the dedicated Arranger worker thread to the UI thread and Phase 5 LLM worker.
+///
+/// Uses explicit `std.sync.fence(.Release)` (writer) and `std.sync.fence(.Acquire)` (reader)
+/// matching Phase 3's `DspSnapshotMailbox`.
+pub struct ArrangerSnapshotMailbox {
+    priv seq: std.sync.CachePadded<Atomic<u64>>
+    priv words: Vec<Atomic<u64>>
+}
+
+pub fn ArrangerSnapshotMailbox.new() -> ArrangerSnapshotMailbox {
+    let words: Vec<Atomic<u64>> = Vec.with_capacity(ARRANGER_SNAPSHOT_WORDS)
+    for _ in 0u64..ARRANGER_SNAPSHOT_WORDS {
+        words.push(Atomic.new(0u64))
+    }
+    let mb = ArrangerSnapshotMailbox {
+        seq: std.sync.CachePadded.new(Atomic.new(0u64)),
+        words,
+    }
+    mb.publish(ArrangerSnapshot {})
+    mb
+}
+
+/// Publishes a new `ArrangerSnapshot` without blocking or allocating (single-writer Arranger worker).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn ArrangerSnapshotMailbox.publish(mb: ArrangerSnapshotMailbox, snap: ArrangerSnapshot) {
+    let flags: u32 = (snap.state.to_code() & 0x3u32)
+        | ((snap.active_style.to_code() & 0x7u32) << 2)
+        | (if snap.style_overridden { 1u32 << 5 } else { 0u32 })
+        | ((snap.intensity.to_code() & 0x3u32) << 6)
+        | (if snap.is_fill { 1u32 << 8 } else { 0u32 })
+        | (if snap.using_refinement { 1u32 << 9 } else { 0u32 })
+
+    let s = mb.seq.value.load(.Relaxed)
+    mb.seq.value.store(s + 1, .Relaxed)
+    std.sync.fence(.Release)
+
+    mb.words[0].store(pack_u32_pair(flags, snap.active_bpm.to_bits()), .Relaxed)
+    mb.words[1].store(pack_u32_pair(snap.bar_index, snap.scheduled_hits), .Relaxed)
+    mb.words[2].store(snap.dispatched_hits, .Relaxed)
+
+    mb.seq.value.store(s + 2, .Release)
+}
+
+/// Attempts a non-blocking consistent read of the latest published `ArrangerSnapshot`.
+@budget(max_heap_allocs: 0)
+pub fn ArrangerSnapshotMailbox.try_read(mb: ArrangerSnapshotMailbox) -> Option<ArrangerSnapshot> {
+    for _ in 0u64..ARRANGER_SEQLOCK_MAX_RETRIES {
+        let s1 = mb.seq.value.load(.Acquire)
+        if (s1 & 1u64) != 0 {
+            continue
+        }
+        let w0 = mb.words[0].load(.Relaxed)
+        let w1 = mb.words[1].load(.Relaxed)
+        let w2 = mb.words[2].load(.Relaxed)
+        std.sync.fence(.Acquire)
+        let s2 = mb.seq.value.load(.Relaxed)
+        if s1 == s2 {
+            let flags = unpack_lo_u32(w0)
+            let bpm_bits = unpack_hi_u32(w0)
+            let state = bloodykit.music.PlayAlongState.from_code(flags & 0x3u32)
+            let active_style = GenreStyle.from_code((flags >> 2) & 0x7u32)
+            let style_overridden = ((flags >> 5) & 0x1u32) != 0
+            let intensity = SectionIntensity.from_code((flags >> 6) & 0x3u32)
+            let is_fill = ((flags >> 8) & 0x1u32) != 0
+            let using_refinement = ((flags >> 9) & 0x1u32) != 0
+            return .Some(ArrangerSnapshot {
+                state,
+                active_style,
+                style_overridden,
+                intensity,
+                bar_index: unpack_lo_u32(w1),
+                is_fill,
+                using_refinement,
+                scheduled_hits: unpack_hi_u32(w1),
+                dispatched_hits: w2,
+                active_bpm: std.f32.from_bits(bpm_bits),
+            })
+        }
+    }
+    .None
+}
+
+/// Dedicated Live Groove Arranger worker task with **sole producer ownership** of
+/// `arranger_events: HitEventRing`.
+///
+/// Concurrently reads `DspSnapshotMailbox` alongside the UI thread, applies lock-free
+/// `ArrangerControl` updates, polls non-blocking Phase 5 `PatternRefinement`s on bar
+/// boundaries, emits sample-accurate `DrumHitEvent`s to `arranger_events`, and publishes
+/// `ArrangerSnapshot` lock-free to `mailbox`.
+pub fn run_arranger_worker(
+    dsp_mailbox: bloodykit.dsp.DspSnapshotMailbox,
+    arranger_events: bloodykit.audio_io.HitEventRing,
+    control: ArrangerControl,
+    mailbox: ArrangerSnapshotMailbox,
+    refinements: std.sync.Channel<PatternRefinement>,
+    stop_flag: Atomic<bool>,
+) needs { std.sys.Clock } {
+    let arranger = LiveArranger.new(control.time_signature(), control.style_override())
+    arranger.set_enabled(control.is_enabled())
+    let last_epoch = control.epoch()
+    let last_dsp_clock: u64 = 0
+    let has_dsp_clock = false
+    let last_published = arranger.snapshot()
+    mailbox.publish(last_published)
+
+    while !stop_flag.load(.Acquire) {
+        let dirty = false
+
+        // 1. Handle clean reset requests (e.g., manual stop or audio device reconfigure).
+        let cur_epoch = control.epoch()
+        if cur_epoch != last_epoch {
+            last_epoch = cur_epoch
+            arranger.reset(control.is_enabled(), control.time_signature(), control.style_override())
+            has_dsp_clock = false
+            dirty = true
+        }
+
+        // 2. Apply Play Along enable/disable, StyleOverride, and TimeSignature controls.
+        let want_enabled = control.is_enabled()
+        if want_enabled != arranger.machine.enabled {
+            arranger.set_enabled(want_enabled)
+            dirty = true
+        }
+        let want_style = control.style_override()
+        if want_style != arranger.style_override {
+            arranger.set_style_override(want_style)
+            dirty = true
+        }
+        let want_ts = control.time_signature()
+        if want_ts != arranger.time_sig {
+            arranger.set_time_signature(want_ts)
+            dirty = true
+        }
+
+        // 3. Poll any non-blocking Phase 5 LLM pattern/fill refinement (staged for next bar boundary).
+        if poll_latest_refinement(refinements) is .Some(ref_pat) {
+            let _ = arranger.stage_refinement(move ref_pat)
+            dirty = true
+        }
+
+        // 4. Read latest DSP snapshot concurrently with UI and advance lookahead scheduler.
+        if dsp_mailbox.try_read() is .Some(snap) {
+            if !has_dsp_clock || snap.sample_clock != last_dsp_clock || dirty {
+                last_dsp_clock = snap.sample_clock
+                has_dsp_clock = true
+                let _ = arranger.step(snap, arranger_events, DISPATCH_WINDOW_SAMPLES)
+                dirty = true
+            }
+        }
+
+        if dirty {
+            let next_snap = arranger.snapshot()
+            if next_snap != last_published {
+                mailbox.publish(next_snap)
+                last_published = next_snap
+            }
+        }
+
+        if !stop_flag.load(.Acquire) {
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+}

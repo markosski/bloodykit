@@ -18,6 +18,28 @@ pub fn PlayAlongState.label(st: PlayAlongState) -> str {
     }
 }
 
+/// Encodes `PlayAlongState` into a compact integer for lock-free atomics.
+@budget(max_heap_allocs: 0)
+pub fn PlayAlongState.to_code(st: PlayAlongState) -> u32 {
+    match st {
+        .Idle => 0
+        .Listening => 1
+        .PlayingAlong => 2
+        .AutoStop => 3
+    }
+}
+
+/// Decodes a compact atomic integer back into `PlayAlongState` (defaults to `.Idle`).
+@budget(max_heap_allocs: 0)
+pub fn PlayAlongState.from_code(code: u32) -> PlayAlongState {
+    match code {
+        1 => .Listening
+        2 => .PlayingAlong
+        3 => .AutoStop
+        _ => .Idle
+    }
+}
+
 /// Supported v1 time signatures from ADR 0001 (`4/4`, `3/4`, `6/8`).
 @derive(Copy, Eq, Show)
 pub enum TimeSignature {
@@ -111,6 +133,34 @@ pub fn StyleOverride.key_slug(st: StyleOverride) -> str {
         .Funk => "funk"
         .Jazz => "jazz"
         .Pop => "pop"
+    }
+}
+
+/// Encodes `StyleOverride` into a compact integer for lock-free atomics.
+@budget(max_heap_allocs: 0)
+pub fn StyleOverride.to_code(st: StyleOverride) -> u32 {
+    match st {
+        .Auto => 0
+        .Rock => 1
+        .Metal => 2
+        .Blues => 3
+        .Funk => 4
+        .Jazz => 5
+        .Pop => 6
+    }
+}
+
+/// Decodes a compact atomic integer back into `StyleOverride` (defaults to `.Auto`).
+@budget(max_heap_allocs: 0)
+pub fn StyleOverride.from_code(code: u32) -> StyleOverride {
+    match code {
+        1 => .Rock
+        2 => .Metal
+        3 => .Blues
+        4 => .Funk
+        5 => .Jazz
+        6 => .Pop
+        _ => .Auto
     }
 }
 
