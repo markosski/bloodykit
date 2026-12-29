@@ -926,13 +926,13 @@ test "riff tempo locks a distorted riff with missing main-beat attacks" {
     assert lock.locked_at_sample <= 8 * DSP_SAMPLE_RATE.to_u64()
 }
 
-test "riff recurrence requires attacks in more than two cycles" {
-    let attacks: [bool; 375] = [false; 375]
-    attacks[20] = true
-    attacks[70] = true
-    assert !riff_has_recurrence(attacks[0..375], 50.0)
-    attacks[120] = true
-    assert riff_has_recurrence(attacks[0..375], 50.0)
+test "riff recurrence needs a common phase across distinct cycles" {
+    let two: [u64; 2] = [20, 70]
+    assert !riff_has_recurrence(two[0..2], 50.0)
+    let drifting: [u64; 8] = [20, 70, 132, 193, 243, 306, 367, 429]
+    assert !riff_has_recurrence(drifting[0..8], 50.0)
+    let gaps: [u64; 6] = [20, 71, 119, 320, 371, 419]
+    assert riff_has_recurrence(gaps[0..6], 50.0)
 }
 
 test "riff tempo meter scoring selects competing octaves from identical novelty" {
@@ -947,8 +947,12 @@ test "riff tempo meter scoring selects competing octaves from identical novelty"
             curve[i] = amplitude * (1.0 - (phase.to_f32() - 3.0).abs() / 4.0)
         }
     }
-    let .Some(four) = riff_candidate(curve[0..563], .FourFour) else { assert false; return }
-    let .Some(three) = riff_candidate(curve[0..563], .ThreeFour) else { assert false; return }
+    let events: [u64; 22] = [0; 22]
+    for i in 0u64..22 {
+        events[i] = i * 26 + 3
+    }
+    let .Some(four) = riff_candidate(curve[0..563], .FourFour, events[0..22]) else { assert false; return }
+    let .Some(three) = riff_candidate(curve[0..563], .ThreeFour, events[0..22]) else { assert false; return }
     assert (four.period - 52.0).abs() < 0.5
     assert (three.period - 26.0).abs() < 0.5
 }
@@ -1008,4 +1012,37 @@ test "riff octave correction cannot compound and the opposite button restores th
     assert restored.beat_period_samples == original.beat_period_samples
     assert restored.downbeat_sample == original.downbeat_sample
     assert restored.locked_at_sample == original.locked_at_sample
+}
+
+test "riff tempo does not lock a smoothly modulated held chord at an unrelated BPM" {
+    let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+    for i in 4800u64..fixture.len() {
+        let t = (i - 4800).to_f32() / DSP_SAMPLE_RATE_F32
+        let chord = audio.clamp_f32(1.5 * clipped_review_chord(t), -0.5, 0.5)
+        let tremolo = 1.0 + 0.28 * std.f32.sin(std.f32.TAU * (107.0 / 60.0) * t)
+        fixture[i] = chord * tremolo
+    }
+    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+        let estimator = RiffTempoEstimator.new(meter)
+        let valid = match feed_riff_chunks(mut estimator, fixture.view_of(), 197) {
+            .Locked(lock) => (lock.bpm - 107.0).abs() <= 2.0
+            .TimedOut => true
+            .Acquiring => false
+        }
+        assert valid
+    }
+}
+
+test "riff tempo recovers when an entire bar of attacks is muted" {
+    let bpm: f32 = 104.0
+    let fixture = render_distorted_riff(bpm, .FourFour)
+    let bar_samples = (4.0 * 60.0 * DSP_SAMPLE_RATE_F64 / bpm.to_f64()).round().to_u64()
+    for i in (6000 + bar_samples)..(6000 + 2 * bar_samples) {
+        fixture[i] = 0.0
+    }
+    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+        let estimator = RiffTempoEstimator.new(meter)
+        let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 197) else { assert false; return }
+        assert (lock.bpm - bpm).abs() <= 2.0
+    }
 }
