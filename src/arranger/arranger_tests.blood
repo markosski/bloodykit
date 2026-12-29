@@ -864,8 +864,7 @@ test "Mid-bar time signature changes use the scheduled bar end and ignore stale 
         arr.advance(timing_snapshot(boundary - 12000, 120.0, final_beat, 0.5, old_meter))
         arr.set_time_signature(new_meter)
         let ring = bloodykit.audio_io.HitEventRing.new(16)
-        arr.prepare_meter_change(0, RenderClockBridge.align(0, 0), ring)
-        arr.advance(timing_snapshot(boundary - 12000, 120.0, final_beat, 0.5, old_meter))
+        advance_arranger_observation(mut arr, timing_snapshot(boundary - 12000, 120.0, final_beat, 0.5, old_meter), 0, RenderClockBridge.align(0, 0), ring)
         assert arr.time_sig == new_meter && arr.current_time_sig == old_meter
         assert arr.current_bar_index == 0 && arr.current_bar_end_f == boundary.to_f64()
         let has_downbeat = false
@@ -1023,8 +1022,7 @@ test "Meter changes replace a submitted preview and preserve the first new-meter
     // The DSP has already changed its beat labeling. It must not rotate or
     // shorten the first 3/4 bar, even when the reported phase differs by a beat.
     arr.set_time_signature(.ThreeFour)
-    arr.prepare_meter_change(sampler.sample_clock, bridge, ring)
-    arr.advance(timing_snapshot(boundary, 120.0, 2, 0.0, .ThreeFour))
+    advance_arranger_observation(mut arr, timing_snapshot(boundary, 120.0, 2, 0.0, .ThreeFour), sampler.sample_clock, bridge, ring)
     assert arr.current_time_sig == .ThreeFour
     assert arr.current_bar_index == 1
     assert (arr.anchor_bar_start_f - 96000.0).abs() < 1.0
@@ -1087,8 +1085,7 @@ test "Refinements cleared by a meter change cannot return on a meter round-trip"
 
     let ring = bloodykit.audio_io.HitEventRing.new(16)
     arr.set_time_signature(.ThreeFour)
-    arr.prepare_meter_change(0, RenderClockBridge.align(0, 0), ring)
-    arr.advance(timing_snapshot(192001, 120.0, 0, 1.0 / 24000.0, .ThreeFour))
+    advance_arranger_observation(mut arr, timing_snapshot(192001, 120.0, 0, 1.0 / 24000.0, .ThreeFour), 0, RenderClockBridge.align(0, 0), ring)
     assert arr.active_refinement.is_none() && arr.refinement_bars_left == 0
     assert !arr.snapshot().using_refinement
     assert arr.stage_refinement(PatternRefinement {
@@ -1099,8 +1096,7 @@ test "Refinements cleared by a meter change cannot return on a meter round-trip"
     })
     arr.set_time_signature(.FourFour)
     assert arr.staged_refinement.is_none()
-    arr.prepare_meter_change(0, RenderClockBridge.align(0, 0), ring)
-    arr.advance(timing_snapshot(264001, 120.0, 0, 1.0 / 24000.0))
+    advance_arranger_observation(mut arr, timing_snapshot(264001, 120.0, 0, 1.0 / 24000.0), 0, RenderClockBridge.align(0, 0), ring)
     assert arr.current_time_sig == .FourFour && !arr.snapshot().using_refinement
     assert arr.active_refinement.is_none()
 }
@@ -1191,4 +1187,99 @@ test "A reserved replacement downbeat keeps the old downbeat and defers the enti
     let _ = bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
     let .Some(first_new_hit) = telemetry.try_pop() else { assert false; return }
     assert first_new_hit.sample_time >= 192000 && first_new_hit.sample_time < 192128
+}
+
+test "Worker observation checks the final pivoted meter boundary against render reservations" {
+    for reserve_during_commit in [false, true] {
+        let arr = LiveArranger.new(.FourFour, .Rock)
+        let ring = bloodykit.audio_io.HitEventRing.new(64)
+        let ui_ring = bloodykit.audio_io.HitEventRing.new(4)
+        let telemetry = bloodykit.audio_io.TelemetryRing.new(32)
+        let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+        let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+        let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+        let bridge = RenderClockBridge.align(0, 0)
+        arr.set_enabled(true)
+        arr.advance(timing_snapshot(0, 120.0))
+        assert arr.stage_refinement(PatternRefinement {
+            groove: .Some(BarPattern {
+                time_sig: .FourFour,
+                hits: [PatternHit { beat_pos: 0.0, piece: .China, velocity: 0.8 }],
+            }),
+        })
+        arr.advance(timing_snapshot(48000, 120.0, 2))
+        for i in 0u64..arr.queue.len() {
+            if arr.queue[i].bar_index == 1 {
+                arr.queue[i].sample_time = 96140
+            }
+        }
+        assert arr.dispatch_due_hits(91900, bridge, ring, 4600) == 1
+        arr.set_time_signature(.ThreeFour)
+        assert arr.meter_change_deadline(bridge) == .Some(96000u64)
+        let pivot = timing_snapshot(84000, 180.0, 3, 0.5, .ThreeFour)
+        if reserve_during_commit {
+            let _ = ring.reserve_render_block(91900)
+            arr.advance_timing(pivot)
+            let .Some(deadline) = arr.meter_change_deadline(bridge) else { assert false; return }
+            assert deadline == 92000 && deadline >= ring.render_frontier()
+            let _ = ring.reserve_render_block(93000)
+            arr.commit_meter_change(deadline, 91900, ring)
+            arr.finish_observation(pivot, ring.render_frontier(), bridge)
+        } else {
+            let _ = ring.reserve_render_block(93000)
+            advance_arranger_observation(mut arr, pivot, 91900, bridge, ring)
+        }
+        assert arr.current_bar_end_f == 92000.0
+        let old_bar = timing_snapshot(92000, 180.0, 0, 0.0, .ThreeFour)
+        advance_arranger_observation(mut arr, old_bar, 91900, bridge, ring)
+        assert arr.current_bar_index == 1 && arr.current_time_sig == .FourFour
+        assert arr.dispatch_due_hits(91900, bridge, ring, 4600) == 0
+        sampler.sample_clock = 96000
+        assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 0
+        assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+        let .Some(hit) = telemetry.try_pop() else { assert false; return }
+        assert hit.piece == .China && hit.sample_time == 96140
+        assert telemetry.try_pop() is .None
+        let boundary = std.f64.ceil(arr.current_bar_end_f).to_u64()
+        advance_arranger_observation(mut arr, timing_snapshot(boundary, 180.0, 2, 0.0, .ThreeFour), 96256, bridge, ring)
+        assert arr.current_time_sig == .ThreeFour && arr.current_bar_index == 2
+        assert (arr.current_bar_end_f - arr.anchor_bar_start_f - 48000.0).abs() < 1.0
+    }
+}
+
+test "Ordinary tempo edits into a reserved block retain the original target and can expire" {
+    for expire in [false, true] {
+        let arr = LiveArranger.new()
+        let ring = bloodykit.audio_io.HitEventRing.new(16)
+        let ui_ring = bloodykit.audio_io.HitEventRing.new(4)
+        let telemetry = bloodykit.audio_io.TelemetryRing.new(16)
+        let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+        let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+        let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+        let bridge = RenderClockBridge.align(0, 0)
+        arr.set_enabled(true)
+        arr.advance(timing_snapshot(0, 120.0))
+        arr.queue.clear()
+        arr.queue.push(ScheduledHit {
+            bar_index: 0, beat_pos: 2.025, timing_offset_samples: 0,
+            sample_time: 48600, piece: .China, velocity: 0.8, is_fill: false,
+        })
+        assert arr.dispatch_due_hits(48000, bridge, ring, 1024) == 1
+        let frontier = if expire { 49500u64 } else { 48550u64 }
+        let _ = ring.reserve_render_block(frontier)
+        advance_arranger_observation(mut arr, timing_snapshot(48000, 140.0, 2), 48000, bridge, ring)
+        assert arr.dispatch_due_hits(48000, bridge, ring, 1024) == 0
+        let .Some(event) = ring.try_peek() else { assert false; return }
+        assert ring.resolve_timing(event) == 48600
+        sampler.sample_clock = frontier
+        let count = bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
+        if expire {
+            assert count == 0
+        } else {
+            let .Some(hit) = telemetry.try_pop() else { assert false; return }
+            assert count == 1 && hit.piece == .China && hit.sample_time == 48600
+        }
+        assert telemetry.try_pop() is .None
+        assert ring.timing_available(event.timing_slot)
+    }
 }

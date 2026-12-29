@@ -68,6 +68,7 @@ Guitar / Mic Input
 - **Real-time thread discipline:** The CoreAudio render callback must never allocate, lock, or call into Blood UI/HTTP code. All cross-thread traffic (captured audio, scheduled drum hits, UI hit telemetry) passes through pre-allocated lock-free ring buffers.
 - **Meter changes at render boundaries:** If a replacement downbeat would fall inside a reserved render block, keep the existing downbeat and meter for that entire bar. Apply the requested meter at the following bar boundary, starting with a complete bar.
 - **Tempo changes and hit ownership:** A hit keeps the timestamp the renderer atomically claimed for it. A tempo pivot updates unclaimed hits, including hits already handed to the render queue, without submitting a second copy.
+- **Unclaimed hits at the render frontier:** If a tempo pivot would move an ordinary unclaimed hit into a reserved block, keep its original timestamp. Let the hit expire under the normal overdue policy if that timestamp is no longer playable.
 - **Graceful LLM degradation:** If no LLM endpoint is configured, unreachable, or slow, the DSP arranger runs uninterrupted with zero audio glitches.
 - **Pre-alpha Blood toolchain:** Blood (`0.0.26`) has no backward-compatibility guarantee before 1.0; keep third-party FFI surface minimal and rely on Blood's first-party `pkg/*` libraries and `blood rewrite` on toolchain upgrades.
 

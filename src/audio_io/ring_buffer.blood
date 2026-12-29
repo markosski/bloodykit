@@ -303,14 +303,28 @@ pub fn HitEventRing.try_push_timed(r: HitEventRing, ev: DrumHitEvent) -> bool {
     false
 }
 
-pub fn HitEventRing.retime(r: HitEventRing, slot: u64, previous: u64, target: u64) -> bool {
-    let (_, updated) = r.timing_slots[slot - 1].compare_exchange(previous + 1, target + 1, .AcqRel, .Acquire)
-    updated
+priv const TIMING_EDIT: u64 = 1u64 << 63
+
+/// Lock out claims for one hit while checking the reservation. Audio keeps the
+/// event pending on a failed claim and never waits for the producer.
+pub fn HitEventRing.retime(r: HitEventRing, slot: u64, previous: u64, target: u64, render_sample: u64) -> bool {
+    let original = previous + 1
+    let (_, editing) = r.timing_slots[slot - 1].compare_exchange(original, original | TIMING_EDIT, .AcqRel, .Acquire)
+    if !editing {
+        return false
+    }
+    let allowed = target >= std.num.max(render_sample, r.render_frontier())
+    r.timing_slots[slot - 1].store(if allowed { target + 1 } else { original }, .Release)
+    allowed
 }
 
 @budget(max_heap_allocs: 0)
 pub fn HitEventRing.resolve_timing(r: HitEventRing, ev: DrumHitEvent) -> u64 {
-    if ev.timing_slot == 0 { ev.sample_offset } else { r.timing_slots[ev.timing_slot - 1].load(.Acquire) - 1 }
+    if ev.timing_slot == 0 {
+        ev.sample_offset
+    } else {
+        (r.timing_slots[ev.timing_slot - 1].load(.Acquire) & ~TIMING_EDIT) - 1
+    }
 }
 
 @budget(max_heap_allocs: 0)

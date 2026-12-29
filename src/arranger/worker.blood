@@ -175,6 +175,19 @@ priv fn arranger_submission_window(playback_target: u64) -> u64 {
     std.num.min(playback_target / 2 + DISPATCH_WINDOW_SAMPLES, max_refill)
 }
 
+/// Complete the worker's capture observation before committing a meter edit.
+pub fn advance_arranger_observation(
+    mut arranger: LiveArranger,
+    snap: bloodykit.dsp.DspSnapshot,
+    render_sample: u64,
+    bridge: RenderClockBridge,
+    events: bloodykit.audio_io.HitEventRing,
+) {
+    arranger.advance_timing(snap)
+    arranger.prepare_meter_change(render_sample, bridge, events)
+    arranger.finish_observation(snap, std.num.max(render_sample, events.render_frontier()), bridge)
+}
+
 /// Dedicated Live Groove Arranger worker task with **sole producer ownership** of
 /// `arranger_events: HitEventRing`.
 ///
@@ -213,9 +226,6 @@ pub fn run_arranger_worker(
         }
         arranger.set_enabled(enabled)
         arranger.set_time_signature(meter)
-        if bridge is .Some(alignment) {
-            arranger.prepare_meter_change(render_sample_clock.load(.Acquire), alignment, arranger_events)
-        }
         arranger.set_style_override(style)
 
         if poll_latest_refinement(refinements) is .Some(ref_pat) {
@@ -230,7 +240,9 @@ pub fn run_arranger_worker(
         if dsp_mailbox.try_read() is .Some(snap) && snap.reset_epoch == epoch {
             // advance() handles control or refinement replanning on duplicate clocks while
             // integrating feature scores and timing only when capture time advances.
-            arranger.advance(snap)
+            let render_sample = render_sample_clock.load(.Acquire)
+            let alignment = bridge ?? RenderClockBridge.align(snap.sample_clock, render_sample)
+            advance_arranger_observation(mut arranger, snap, render_sample, alignment, arranger_events)
             last_dsp_clock = .Some(snap.sample_clock)
         }
 
