@@ -888,18 +888,22 @@ priv fn clipped_review_chord(t: f32) -> f32 {
     std.f32.sin(517.7 * t) + 0.62 * std.f32.sin(776.5 * t) + 0.30 * std.f32.sin(1552.3 * t)
 }
 
-test "riff tempo times out after two clipped bursts followed by silence" {
-    let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
-    for start in [4800u64, 31800] {
-        for i in 0u64..3840 {
-            let t = i.to_f32() / DSP_SAMPLE_RATE_F32
-            let envelope = std.f32.exp(-t / 0.020) * (1.0 - std.f32.exp(-t / 0.004))
-            fixture[start + i] = audio.clamp_f32(2.0 * envelope * clipped_review_chord(t), -0.65, 0.65)
+test "riff tempo times out after two to five clipped bursts followed by silence" {
+    for count in 2u64..=5 {
+        let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+        let first = if count == 5 { 0u64 } else { 4800u64 }
+        for hit in 0u64..count {
+            let start = first + 27000 * hit
+            for i in 0u64..3840 {
+                let t = i.to_f32() / DSP_SAMPLE_RATE_F32
+                let envelope = std.f32.exp(-t / 0.020) * (1.0 - std.f32.exp(-t / 0.004))
+                fixture[start + i] = audio.clamp_f32(2.0 * envelope * clipped_review_chord(t), -0.65, 0.65)
+            }
         }
-    }
-    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
-        let estimator = RiffTempoEstimator.new(meter)
-        assert feed_riff_chunks(mut estimator, fixture.view_of(), 128) is .TimedOut
+        for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+            let estimator = RiffTempoEstimator.new(meter)
+            assert feed_riff_chunks(mut estimator, fixture.view_of(), 128) is .TimedOut
+        }
     }
 }
 
@@ -1015,21 +1019,23 @@ test "riff octave correction cannot compound and the opposite button restores th
 }
 
 test "riff tempo does not lock a smoothly modulated held chord at an unrelated BPM" {
-    let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
-    for i in 4800u64..fixture.len() {
-        let t = (i - 4800).to_f32() / DSP_SAMPLE_RATE_F32
-        let chord = audio.clamp_f32(1.5 * clipped_review_chord(t), -0.5, 0.5)
-        let tremolo = 1.0 + 0.28 * std.f32.sin(std.f32.TAU * (107.0 / 60.0) * t)
-        fixture[i] = chord * tremolo
-    }
-    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
-        let estimator = RiffTempoEstimator.new(meter)
-        let valid = match feed_riff_chunks(mut estimator, fixture.view_of(), 197) {
-            .Locked(lock) => (lock.bpm - 107.0).abs() <= 2.0
-            .TimedOut => true
-            .Acquiring => false
+    for depth in [0.08f32, 0.28] {
+        let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+        for i in 4800u64..fixture.len() {
+            let t = (i - 4800).to_f32() / DSP_SAMPLE_RATE_F32
+            let chord = audio.clamp_f32(1.5 * clipped_review_chord(t), -0.5, 0.5)
+            let tremolo = 1.0 + depth * std.f32.sin(std.f32.TAU * (107.0 / 60.0) * t)
+            fixture[i] = chord * tremolo
         }
-        assert valid
+        for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+            let estimator = RiffTempoEstimator.new(meter)
+            let valid = match feed_riff_chunks(mut estimator, fixture.view_of(), 197) {
+                .Locked(lock) => depth > 0.08 && (lock.bpm - 107.0).abs() <= 2.0
+                .TimedOut => true
+                .Acquiring => false
+            }
+            assert valid
+        }
     }
 }
 
@@ -1045,4 +1051,85 @@ test "riff tempo recovers when an entire bar of attacks is muted" {
         let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 197) else { assert false; return }
         assert (lock.bpm - bpm).abs() <= 2.0
     }
+}
+
+priv fn render_humanized_riff(bpm: f32, meter: bloodykit.music.TimeSignature, kind: u64) -> Vec<f32> {
+    let beats = if meter == .SixEight { 2u64 } else { meter.beats_per_bar().to_u64() }
+    let pulses = if meter == .SixEight { 3u64 } else { 2u64 }
+    let beat_sec = 60.0f32 / bpm
+    let starts: [i64; 120] = [0; 120]
+    let amplitudes: [f32; 120] = [0.0; 120]
+    let seed = 0x517cc1b727220a95u64
+    for pulse in 0u64..120 {
+        let main_pulse = pulse % pulses == 0
+        let beat = pulse / pulses
+        let downbeat = main_pulse && beat % beats == 0
+        let jitter = if kind == 1 { 0.010 } else { 0.020 }
+        let pos = pulse.to_f32() / pulses.to_f32()
+        let swing = if kind == 2 && !main_pulse { 0.167 } else { 0.0 }
+        let anticipation = if kind == 3 && main_pulse && beat % 4 == 2 { -0.25 } else { 0.0 }
+        let nominal = beat_sec * (pos + swing + anticipation)
+        let drift = if kind == 4 { nominal * (0.01 - 0.001 * nominal) } else { 0.0 }
+        starts[pulse] = (6000.0 + 48000.0 * (nominal + drift + jitter * audio.rng_bipolar(mut seed))).round().to_i64()
+        let accent: f32 = if downbeat { 1.45 } else if main_pulse { 0.92 } else { 0.48 }
+        let slot = pulse % (beats * pulses)
+        let syncopated: f32 = match meter {
+            .FourFour => if slot == 0 { 1.45 } else if slot == 3 || slot == 6 { 1.01 } else { 0.0 }
+            .ThreeFour => if slot == 0 { 1.45 } else if slot == 2 || slot == 5 { 1.01 } else { 0.0 }
+            .SixEight => if slot == 0 { 1.45 } else if slot == 2 || slot == 5 { 1.01 } else { 0.0 }
+        }
+        amplitudes[pulse] = if kind == 5 { syncopated } else { accent }
+    }
+    let buf: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let current: u64 = 0
+    for i in starts[0].to_u64()..buf.len() {
+        while current + 1 < starts.len() && i.to_i64() >= starts[current + 1] {
+            current += 1
+        }
+        let t = (i - starts[0].to_u64()).to_f32() / 48000.0
+        let pluck = current
+        while amplitudes[pluck] == 0.0 && pluck > 0 {
+            pluck -= 1
+        }
+        let age = (i.to_i64() - starts[pluck]).to_f32() / 48000.0
+        let main_pulse = pluck % pulses == 0
+        let downbeat = main_pulse && pluck / pulses % beats == 0
+        let attack: f32 = if main_pulse || kind == 5 { 0.038 } else { 0.012 }
+        let decay: f32 = if main_pulse || kind == 5 { 0.16 } else { 0.033 }
+        let sustain_age = (1.0 - std.f32.exp(-age / attack)) * std.f32.exp(-age / decay)
+        let low = std.f32.sin(std.f32.TAU * 82.4 * t) + 0.62 * std.f32.sin(std.f32.TAU * 123.6 * t)
+        let color: f32 = if downbeat { 277.0 } else if main_pulse { 247.0 } else { 165.0 }
+        buf[i] = audio.clamp_f32(0.48 * low + amplitudes[pluck] * sustain_age * (low + 0.85 * std.f32.sin(std.f32.TAU * color * t)), -0.72, 0.72)
+    }
+    buf
+}
+
+priv fn assert_humanized_riff_lock(meter: bloodykit.music.TimeSignature, kind: u64) {
+    let bpm: f32 = if meter == .FourFour { 104.0 } else if meter == .ThreeFour { 112.0 } else { 94.0 }
+    let fixture = render_humanized_riff(bpm, meter, kind)
+    let estimator = RiffTempoEstimator.new(meter)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 197) else { assert false; return }
+    assert (lock.bpm - bpm).abs() <= 2.0
+    assert lock.locked_at_sample >= 4 * 48000
+    assert lock.locked_at_sample <= 8 * 48000
+}
+
+test "riff tempo locks twelve humanized guitar patterns within target" {
+    for kind in 0u64..5 {
+        for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+            if (kind == 2 && meter == .SixEight) || (kind == 3 && meter != .FourFour) {
+                continue
+            }
+            assert_humanized_riff_lock(meter, kind)
+        }
+    }
+}
+
+test "riff tempo locks the jittered 104 BPM three-three-two accent pattern" {
+    assert_humanized_riff_lock(.FourFour, 5)
+}
+
+test "riff tempo locks jittered syncopated bars in three-four and six-eight" {
+    assert_humanized_riff_lock(.ThreeFour, 5)
+    assert_humanized_riff_lock(.SixEight, 5)
 }
