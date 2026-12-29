@@ -9,7 +9,7 @@ priv fn load_startup_kit(args: [str]) -> (bloodykit.kit.DrumKit, str, str) needs
             let loaded = try {
                 bloodykit.kit.load_kit_dir(dir)?
             } catch {
-                e => return (bloodykit.kit.DrumKit.builtin_synth(), "", "Kit load failed ($e); using built-in synth")
+                e => return (bloodykit.kit.DrumKit.builtin_synth(), "", bloodykit.ui.format_kit_error(e))
             }
             return (loaded, dir.clone(), "")
         }
@@ -17,14 +17,16 @@ priv fn load_startup_kit(args: [str]) -> (bloodykit.kit.DrumKit, str, str) needs
     (bloodykit.kit.DrumKit.builtin_synth(), "", "")
 }
 
-/// Applies a requested `StreamConfig` to `AudioBackend`, updating the dynamic playback
-/// target buffer size and rolling back to `s.active_config` if reconfiguration fails.
+/// Applies a requested `StreamConfig` to `AudioBackend`, resets the live input level meter so
+/// stale peaks/clips from the previous device never linger, updates the dynamic playback target
+/// buffer size, and rolls back to `s.active_config` if reconfiguration fails.
 priv fn apply_stream_config(
     mut s: bloodykit.ui.UiState,
     config: bloodykit.audio_io.StreamConfig,
     target_buffer_frames: Atomic<u64>,
 ) needs { bloodykit.audio_io.AudioBackend } {
     let prev_cfg = s.active_config
+    s.meter.reset()
     try {
         bloodykit.audio_io.AudioBackend.start(config)?
         s.active_config = config
@@ -61,7 +63,7 @@ priv fn apply_stream_config(
     }
 }
 
-/// Runs the BloodyKit audio engine and Phase 2 60fps animated 2.5D drumkit desktop window.
+/// Runs the BloodyKit audio engine, background kit-loader worker, and Phase 2 60fps desktop UI.
 priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move startup_note: str) -> u8
     needs {
         bloodykit.audio_io.AudioBackend,
@@ -82,7 +84,7 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
     let capture_drops = Atomic.new(0u64)
     let stop_flag = Atomic.new(false)
 
-    // Lock-free channel handoffs: one-time Sampler launch, plus runtime DrumKit hot-swap & retirement.
+    // Lock-free channel handoffs: Sampler launch, runtime DrumKit hot-swap/retire, and async kit loader.
     let sampler_handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move sampler_handoff)
     let _ = sampler_handoff.try_send(move sampler)
@@ -92,6 +94,12 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
 
     let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
     defer std.sync.Channel.release(move kit_retire)
+
+    let kit_load_req: std.sync.Channel<bloodykit.ui.KitLoadRequest> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_load_req)
+
+    let kit_load_res: std.sync.Channel<bloodykit.ui.KitLoadResult> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_load_res)
 
     let devices = bloodykit.audio_io.AudioBackend.list_devices()
     let initial_status = bloodykit.audio_io.AudioBackend.status()
@@ -136,6 +144,10 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
             }
         }
 
+        let kit_loader_task = fork {
+            bloodykit.ui.run_kit_loader_worker(kit_load_req, kit_load_res)
+        }
+
         let runner = ui.app.Runner.open<ui.app.Main, bloodykit.ui.UiMsg>()
         defer runner.close()
         let opened = false
@@ -172,13 +184,13 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         }
                     }
                     .BrowseKitFolder => {
-                        let _ = bloodykit.ui.browse_and_load_kit(mut s, kit_swap)
+                        let _ = bloodykit.ui.browse_and_request_kit(mut s, kit_load_req)
                     }
                     .LoadKitDir { path } => {
-                        let _ = bloodykit.ui.load_kit_and_swap(mut s, path, kit_swap)
+                        let _ = bloodykit.ui.request_load_kit_dir(mut s, path, kit_load_req)
                     }
                     .ResetBuiltinKit => {
-                        let _ = bloodykit.ui.reset_builtin_kit_and_swap(mut s, kit_swap)
+                        let _ = bloodykit.ui.request_reset_builtin_kit(mut s, kit_load_req)
                     }
                     .FrameTick | .PollStatus => {
                         s.status = bloodykit.audio_io.AudioBackend.status()
@@ -188,8 +200,8 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         while telemetry.try_pop() is .Some(tel) {
                             s.record_telemetry(tel)
                         }
-                        // Retire displaced kits off the audio thread.
-                        while kit_retire.try_recv() is .Ok(_old_kit) {}
+                        // Retire displaced kits and deliver completed async kit loads to the audio thread.
+                        let _ = bloodykit.ui.poll_kit_load_results(mut s, kit_load_res, kit_swap, kit_retire)
                         s.step_frame(bloodykit.ui.FRAME_DT_S)
                     }
                 }
@@ -207,8 +219,13 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
             exit_code = 2
         }
 
+        // Clean shutdown of both background workers.
+        let _ = kit_load_req.try_send(.Shutdown)
+        kit_load_req.close()
+        kit_load_res.close()
         stop_flag.store(true, .Release)
         std.tasks.Task.join_ok(move audio_task)
+        std.tasks.Task.join_ok(move kit_loader_task)
     }
 
     exit_code

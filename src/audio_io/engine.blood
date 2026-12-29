@@ -80,28 +80,92 @@ pub fn render_block_with_rings(
     triggered
 }
 
-/// Non-blockingly drains any pending `DrumKit` swaps from `kit_swap`, installs the newest kit
-/// on `sampler` between render blocks, and forwards displaced kits to `kit_retire` for off-thread
-/// deallocation. Returns the number of kits swapped.
-pub fn drain_kit_swaps(
+/// Audio-thread state machine for click-free, zero-drop `DrumKit` hot-swaps.
+///
+/// Hard real-time guarantees:
+/// 1. `pending_retire` retains any displaced `DrumKit` whenever `kit_retire` is full so the
+///    audio render thread NEVER drops or deallocates `DrumKit` sample buffers on backpressure.
+/// 2. `pending_swap` holds an incoming `DrumKit` while all currently sounding voices finish a
+///    smooth 5 ms (`CHOKE_FADE_FRAMES`) linear fade-out so swapping produces zero audio clicks.
+pub struct KitSwapState {
+    pub pending_swap: Option<bloodykit.kit.DrumKit> = .None
+    pub pending_retire: Option<bloodykit.kit.DrumKit> = .None
+}
+
+pub fn KitSwapState.new() -> KitSwapState {
+    KitSwapState {}
+}
+
+pub fn KitSwapState.has_pending_swap(st: KitSwapState) -> bool {
+    st.pending_swap is .Some(_)
+}
+
+pub fn KitSwapState.has_pending_retire(st: KitSwapState) -> bool {
+    st.pending_retire is .Some(_)
+}
+
+/// Advances the audio-thread kit hot-swap state machine between render blocks:
+/// 1. First attempts to push any `pending_retire` kit onto `kit_retire`. If `kit_retire` is still
+///    full, retains the kit in `pending_retire` and returns without popping `kit_swap`.
+/// 2. If no swap is in flight, pops at most one incoming kit from `kit_swap`; if voices are
+///    actively sounding, initiates `sampler.fade_all_voices()` and holds the kit in `pending_swap`.
+/// 3. Once `sampler.active_voice_count() == 0`, installs `pending_swap` via `sampler.swap_kit`
+///    and forwards the displaced kit to `kit_retire` (or retains it in `pending_retire` if full).
+///
+/// Returns `true` when a `DrumKit` swap completed on this call.
+pub fn KitSwapState.step(
+    mut st: KitSwapState,
     mut sampler: bloodykit.kit.Sampler,
     kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
     kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
-) -> u64 {
-    let swapped: u64 = 0
-    while kit_swap.try_recv() is .Ok(next_kit) {
-        let old_kit = sampler.swap_kit(move next_kit)
-        let _ = kit_retire.try_send(move old_kit)
-        swapped += 1
+) -> bool {
+    // Step 1: Flush any previously displaced kit before accepting new swaps so we never
+    // deallocate a DrumKit on the audio render thread when `kit_retire` is full.
+    if st.pending_retire.take() is .Some(old_kit) {
+        match kit_retire.try_send(move old_kit) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => {
+                st.pending_retire = .Some(move item)
+                return false
+            }
+            .Err(.Closed { item }) => {
+                st.pending_retire = .Some(move item)
+                return false
+            }
+        }
     }
-    swapped
+
+    // Step 2: Accept one incoming kit if none is already fading in.
+    if st.pending_swap is .None {
+        if kit_swap.try_recv() is .Ok(next_kit) {
+            if sampler.active_voice_count() > 0 {
+                sampler.fade_all_voices()
+            }
+            st.pending_swap = .Some(move next_kit)
+        }
+    }
+
+    // Step 3: Complete swap cleanly once all active voices have faded silently to zero.
+    if st.pending_swap is .Some(_) && sampler.active_voice_count() == 0 {
+        if st.pending_swap.take() is .Some(next_kit) {
+            let old_kit = sampler.swap_kit(move next_kit)
+            match kit_retire.try_send(move old_kit) {
+                .Ok(_) => ()
+                .Err(.Full { item }) => st.pending_retire = .Some(move item)
+                .Err(.Closed { item }) => st.pending_retire = .Some(move item)
+            }
+            return true
+        }
+    }
+
+    false
 }
 
 /// Runs the dedicated audio render & capture pump loop until `stop_flag` becomes `true`.
 /// Keeps `AudioBackend`'s lock-free playback ring topped up to `target_buffer_frames`,
 /// drains captured mono frames into `capture_ring` (accounting drops in `capture_drops`),
-/// hot-swaps any incoming `DrumKit` from `kit_swap` cleanly between render blocks (returning
-/// displaced kits on `kit_retire`), and bounds per-tick work so virtual/null backends never spin.
+/// hot-swaps incoming `DrumKit`s click-free via `KitSwapState` without ever dropping displaced
+/// kits on the audio thread, and bounds per-tick work so virtual/null backends never spin.
 pub fn run_audio_render_loop(
     move sampler: bloodykit.kit.Sampler,
     events: HitEventRing,
@@ -115,10 +179,11 @@ pub fn run_audio_render_loop(
 ) needs { AudioBackend, std.sys.Clock } {
     let mix_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 2, 0.0f32)
     let cap_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 4, 0.0f32)
+    let swap_state = KitSwapState.new()
 
     while !stop_flag.load(.Acquire) {
-        // Apply any queued DrumKit hot-swaps cleanly between render blocks.
-        let _ = drain_kit_swaps(mut sampler, kit_swap, kit_retire)
+        // Advance pending kit retirement / click-free kit swap between render blocks.
+        let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
 
         // Drain captured mono audio from OS backend until empty (bounded per tick).
         for _ in 0u64..MAX_CAPTURE_DRAIN_ITERS_PER_TICK {
@@ -151,14 +216,21 @@ pub fn run_audio_render_loop(
             && refill_iters < MAX_REFILL_ITERS_PER_TICK
             && AudioBackend.playback_buffered_frames() < clamped_target
         {
-            let _ = drain_kit_swaps(mut sampler, kit_swap, kit_retire)
-            let _ = render_block_with_rings(
-                mut sampler,
-                events,
-                telemetry,
-                mut mix_buf,
-                RENDER_QUANTUM_FRAMES,
-            )
+            let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
+            if swap_state.has_pending_swap() {
+                // Keep queued HitEventRing events intact during the <= 5 ms fade-out so they
+                // trigger immediately on the newly swapped kit with zero dropped hits.
+                sampler.render_block(mut mix_buf, RENDER_QUANTUM_FRAMES)
+                let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
+            } else {
+                let _ = render_block_with_rings(
+                    mut sampler,
+                    events,
+                    telemetry,
+                    mut mix_buf,
+                    RENDER_QUANTUM_FRAMES,
+                )
+            }
             let written = AudioBackend.write_playback(mix_buf)
             refill_iters += 1
             if written < RENDER_QUANTUM_FRAMES {

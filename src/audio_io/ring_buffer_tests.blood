@@ -400,3 +400,131 @@ test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_
         assert got_post_swap_snare
     }
 }
+
+test "B1: KitSwapState holds pending_retire on kit_retire backpressure without dropping on audio thread" {
+    let initial_kit = bloodykit.kit.DrumKit.builtin_synth()
+    let sampler = bloodykit.kit.Sampler.new(move initial_kit)
+    let swap_state = KitSwapState.new()
+
+    let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_swap)
+    let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move kit_retire)
+
+    // Pre-fill kit_retire to capacity 1 so try_send returns .Err(.Full { item })
+    let prefill = bloodykit.kit.DrumKit.builtin_synth()
+    prefill.name = "Pre-Filled Retired Kit"
+    assert kit_retire.try_send(move prefill) is .Ok(_)
+
+    let kit1 = bloodykit.kit.DrumKit.builtin_synth()
+    kit1.name = "Kit 1"
+    let kit2 = bloodykit.kit.DrumKit.builtin_synth()
+    kit2.name = "Kit 2"
+    assert kit_swap.try_send(move kit1) is .Ok(_)
+    assert kit_swap.try_send(move kit2) is .Ok(_)
+
+    // Step 1: Kit 1 swaps in; displaced built-in kit cannot fit in full kit_retire so it stays in pending_retire
+    assert swap_state.step(mut sampler, kit_swap, kit_retire)
+    assert sampler.kit.name == "Kit 1"
+    assert swap_state.has_pending_retire()
+    assert kit_swap.len() == 1
+
+    // Step 2: While kit_retire is still full, step MUST NOT pop Kit 2 or drop the pending retired kit
+    assert !swap_state.step(mut sampler, kit_swap, kit_retire)
+    assert sampler.kit.name == "Kit 1"
+    assert swap_state.has_pending_retire()
+    assert kit_swap.len() == 1
+
+    // UI thread drains Pre-Filled Retired Kit -> next step flushes pending_retire and swaps Kit 2 in
+    let .Ok(r0) = kit_retire.try_recv() else { assert false; return }
+    assert r0.name == "Pre-Filled Retired Kit"
+    assert swap_state.step(mut sampler, kit_swap, kit_retire)
+    assert sampler.kit.name == "Kit 2"
+    // Built-in kit now sits in kit_retire (filling cap 1), and Kit 1 is safely held in pending_retire
+    assert swap_state.has_pending_retire()
+
+    let .Ok(r1) = kit_retire.try_recv() else { assert false; return }
+    assert r1.name == "BloodyKit Synth (Built-in)"
+    assert !swap_state.step(mut sampler, kit_swap, kit_retire)
+    assert !swap_state.has_pending_retire()
+    let .Ok(r2) = kit_retire.try_recv() else { assert false; return }
+    assert r2.name == "Kit 1"
+}
+
+test "B2: KitSwapState fades active voices smoothly over 5 ms before swapping with zero DC click" {
+    // Build a DrumKit whose Kick sample is a sustained constant +0.8 DC plateau (2048 frames)
+    let dc_kit = bloodykit.kit.DrumKit.builtin_synth()
+    dc_kit.name = "DC Plateau Kit"
+    let dc_samples: Vec<f32> = Vec.filled(4096, 0.8f32)
+    let dc_layer = bloodykit.kit.VelocityLayer {
+        min_velocity: 0.0,
+        max_velocity: 1.0,
+        samples: [bloodykit.kit.StereoSample { sample_rate: 48000, samples: dc_samples }],
+    }
+    let dc_kick = bloodykit.kit.PieceKit {
+        piece: .Kick,
+        gain: 1.0,
+        pan: 0.0,
+        choke_group: bloodykit.kit.CHOKE_GROUP_NONE,
+        chokes_mask: 0,
+        layers: [dc_layer],
+    }
+    let _ = std.mem.replace(mut dc_kit.pieces[bloodykit.kit.DrumPiece.Kick.index()], move dc_kick)
+
+    let sampler = bloodykit.kit.Sampler.new(move dc_kit)
+    let swap_state = KitSwapState.new()
+    let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(2)
+    defer std.sync.Channel.release(move kit_swap)
+    let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(2)
+    defer std.sync.Channel.release(move kit_retire)
+
+    // Trigger Kick and render block 0 (128 frames -> steady ~+0.566f32 equal-power center output)
+    assert sampler.trigger(.Kick, 1.0f32)
+    let block0: Vec<f32> = Vec.filled(256, 0.0f32)
+    sampler.render_block(mut block0, 128)
+    let prev_l = block0[254]
+    assert prev_l > 0.5f32
+
+    // Enqueue incoming kit while Kick is actively sounding
+    let next_kit = bloodykit.kit.DrumKit.builtin_synth()
+    next_kit.name = "Click-Free Swapped Kit"
+    assert kit_swap.try_send(move next_kit) is .Ok(_)
+
+    // First step must initiate fade-out instead of hard-cutting active voices
+    assert !swap_state.step(mut sampler, kit_swap, kit_retire)
+    assert swap_state.has_pending_swap()
+    assert sampler.kit.name == "DC Plateau Kit"
+    assert sampler.choking_voice_count() == 1
+
+    // Render 2 blocks (256 frames > CHOKE_FADE_FRAMES = 240) and verify smooth ramp with zero DC jump
+    let block1: Vec<f32> = Vec.filled(256, 0.0f32)
+    let block2: Vec<f32> = Vec.filled(256, 0.0f32)
+    sampler.render_block(mut block1, 128)
+    sampler.render_block(mut block2, 128)
+
+    let max_step: f32 = 0.0
+    let last = prev_l
+    for i in 0u64..128 {
+        let cur = block1[i * 2]
+        let diff = (cur - last).abs()
+        if diff > max_step { max_step = diff }
+        last = cur
+    }
+    for i in 0u64..128 {
+        let cur = block2[i * 2]
+        let diff = (cur - last).abs()
+        if diff > max_step { max_step = diff }
+        last = cur
+    }
+    // Linear 240-frame fade of ~0.566 amplitude has per-sample step ~0.0024 (no click/DC step!)
+    assert max_step < 0.01f32
+    assert last == 0.0f32
+    assert sampler.active_voice_count() == 0
+
+    // Now step completes the swap cleanly and retires DC Plateau Kit
+    assert swap_state.step(mut sampler, kit_swap, kit_retire)
+    assert !swap_state.has_pending_swap()
+    assert sampler.kit.name == "Click-Free Swapped Kit"
+    let .Ok(retired) = kit_retire.try_recv() else { assert false; return }
+    assert retired.name == "DC Plateau Kit"
+}

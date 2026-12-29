@@ -99,6 +99,8 @@ pub enum UiMsg {
     BrowseKitFolder
     LoadKitDir { path: str }
     ResetBuiltinKit
+    DismissKitError
+    DismissAudioError
     PrevInputDevice
     NextInputDevice
     PrevInputChannel
@@ -138,6 +140,8 @@ pub struct UiState {
     pub kit_name: str = "BloodyKit Synth (Built-in)"
     pub kit_dir: str = ""
     pub kit_is_custom: bool = false
+    pub kit_loading: bool = false
+    pub kit_load_seq: u64 = 0
     pub kit_load_error: str = ""
     pub last_hit_piece: Option<bloodykit.kit.DrumPiece> = .None
     pub last_hit_velocity: f32 = 0.0
@@ -291,15 +295,19 @@ pub fn UiState.record_telemetry(mut s: UiState, tel: bloodykit.audio_io.HitTelem
     s.anim.on_hit(tel)
 }
 
-/// Advances 60 Hz spring animations and updates the live input level meter from `s.status`.
+/// Advances 60 Hz spring animations and updates (or resets when inactive) the live input meter.
 pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
     let _ = s.anim.step(dt_s)
-    s.meter.update(
-        s.status.input_peak,
-        s.status.input_rms,
-        s.status.input_signal_present,
-        dt_s,
-    )
+    if !s.status.running || !s.status.input_active {
+        s.meter.reset()
+    } else {
+        s.meter.update(
+            s.status.input_peak,
+            s.status.input_rms,
+            s.status.input_signal_present,
+            dt_s,
+        )
+    }
 }
 
 /// Updates the Play Along transport state (hook for Phase 3/4 DSP & arranger integration).
@@ -353,6 +361,14 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) 
         .BrowseKitFolder => .BrowseKitFolder
         .LoadKitDir { path } => .LoadKitDir { path }
         .ResetBuiltinKit => .ResetBuiltinKit
+        .DismissKitError => {
+            s.kit_load_error = ""
+            .None
+        }
+        .DismissAudioError => {
+            s.last_error = ""
+            .None
+        }
         .PrevInputDevice => {
             let n = s.input_devices.len()
             if n > 1 {
@@ -466,6 +482,11 @@ pub fn meter_pill_id(meter: TimeSignature) -> ui.Id {
 /// Stable `ui.Id` for kit loader buttons (`"load_kit_btn"`, `"reset_kit_btn"`).
 pub fn kit_button_id(key: str) -> ui.Id {
     ui.key("root").child("hud_bar").child("kit_controls").child(key)
+}
+
+/// Stable `ui.Id` for dismissible error banner buttons (`kit_err_row`/`audio_err_row`).
+pub fn error_dismiss_button_id(row_key: str, key: str) -> ui.Id {
+    ui.key("root").child("io_panel").child(row_key).child(key)
 }
 
 priv fn draw_pad_row(
@@ -687,9 +708,12 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
 
     let clip_badge = if s.meter.clipping { "CLIP" } else if s.meter.signal_present { "IN" } else { "QUIET" }
     let clip_st = if s.meter.clipping { err_st } else { muted_st }
+    let kit_status_text = if s.kit_loading { "Loading kit..." } else { "Kit: ${s.kit_name}" }
+    let kit_status_st = if s.kit_loading { bpm_st } else { value_st }
 
     let hover_snap = s.hovered_piece
     let meter_snap = s.meter
+    let hh_lift_snap = hihat_lift_px(s.anim)
 
     v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
         // 1. Top Transport, BPM/Meter HUD & Live Input Meter Bar
@@ -726,7 +750,7 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
             }
 
             v.row("kit_controls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                v.label_styled("Kit: ${s.kit_name}", value_st)
+                v.label_styled(kit_status_text, kit_status_st)
                 v.button_styled("load_kit_btn", "Load Kit...", ctrl_btn_st, .BrowseKitFolder)
                 v.button_styled("reset_kit_btn", "Built-in Synth", ctrl_btn_st, .ResetBuiltinKit)
             }
@@ -753,14 +777,14 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
                 { move ev =>
                     match ev.kind {
                         .Down { button: .Left, .. } => {
-                            if hit_test_drumkit(ev.x, ev.y) is .Some(hit) {
+                            if hit_test_drumkit_with_lift(ev.x, ev.y, hh_lift_snap) is .Some(hit) {
                                 ui.Reply.Send(.CanvasHit { piece: hit.piece, velocity: hit.velocity })
                             } else {
                                 ui.Reply.Pass
                             }
                         }
                         .Move => {
-                            let next_hover: Option<bloodykit.kit.DrumPiece> = if hit_test_drumkit(ev.x, ev.y) is .Some(hit) {
+                            let next_hover: Option<bloodykit.kit.DrumPiece> = if hit_test_drumkit_with_lift(ev.x, ev.y, hh_lift_snap) is .Some(hit) {
                                 .Some(hit.piece)
                             } else {
                                 .None
@@ -827,10 +851,19 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
                 v.button_styled("out_dev_prev", "<", ctrl_btn_st, .PrevOutputDevice)
                 v.label_styled(out_name, value_st)
                 v.button_styled("out_dev_next", ">", ctrl_btn_st, .NextOutputDevice)
-                if !s.kit_load_error.is_empty() {
+            }
+
+            if !s.kit_load_error.is_empty() {
+                v.row("kit_err_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                     v.label_styled(s.kit_load_error, err_st)
-                } else if !s.last_error.is_empty() {
+                    v.button_styled("dismiss_kit_err", "Dismiss", ctrl_btn_st, .DismissKitError)
+                }
+            }
+
+            if !s.last_error.is_empty() {
+                v.row("audio_err_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                     v.label_styled("Audio: ${s.last_error}", err_st)
+                    v.button_styled("dismiss_audio_err", "Dismiss", ctrl_btn_st, .DismissAudioError)
                 }
             }
         }

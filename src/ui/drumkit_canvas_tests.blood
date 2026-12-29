@@ -211,3 +211,95 @@ test "input level meter tracks RMS, holds peak before decaying, and latches clip
     }
     assert !m.clipping
 }
+
+test "B3: 256-hit telemetry burst keeps all springs finite and bounded and canvases zero-drop" {
+    let anim = KitAnimationState.new()
+    for i in 0u64..256 {
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .Kick, velocity: 1.0f32, sample_time: i })
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .TomHigh, velocity: 1.0f32, sample_time: i })
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .Crash1, velocity: 1.0f32, sample_time: i })
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .HhPedal, velocity: 1.0f32, sample_time: i })
+    }
+
+    assert anim.drums[DRUM_KICK].recoil.v.abs() <= MAX_DRUM_RECOIL_VEL + 0.001f32
+    assert anim.drums[DRUM_TOM_HIGH].recoil.v.abs() <= MAX_DRUM_RECOIL_VEL + 0.001f32
+    assert anim.cymbals[CYM_CRASH1].wobble.v.abs() <= MAX_CYMBAL_WOBBLE_VEL + 0.001f32
+    assert anim.hh_lift.v.abs() <= MAX_HIHAT_LIFT_VEL + 0.001f32
+    assert anim.hh_pedal.v.abs() <= MAX_HIHAT_PEDAL_VEL + 0.001f32
+
+    let bounds = ui.Rect.new(0.0, 0.0, KIT_CANVAS_W, KIT_CANVAS_H)
+    let c0 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c1 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c2 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c3 = ui.canvas.Ctx.new(bounds, 0u64)
+
+    for _ in 0u64..120 {
+        let _ = anim.step(FRAME_DT_S)
+        for d in 0u64..DRUM_BODY_COUNT {
+            assert anim.drums[d].recoil.x.is_finite()
+            assert anim.drums[d].recoil.x >= -0.5f32 && anim.drums[d].recoil.x <= 1.5f32
+        }
+        for ci in 0u64..CYMBAL_BODY_COUNT {
+            assert anim.cymbals[ci].wobble.x.is_finite()
+            assert anim.cymbals[ci].wobble.x >= -1.5f32 && anim.cymbals[ci].wobble.x <= 1.5f32
+        }
+        assert anim.hh_lift.x.is_finite() && anim.hh_lift.x >= -0.2f32 && anim.hh_lift.x <= 1.25f32
+
+        c0.begin()
+        paint_kit_shells_and_stands(anim, mut c0)
+        assert c0.dropped() == 0
+        c1.begin()
+        paint_kit_drum_heads(anim, mut c1)
+        assert c1.dropped() == 0
+        c2.begin()
+        paint_kit_cymbals(anim, mut c2)
+        assert c2.dropped() == 0
+        c3.begin()
+        paint_kit_fx_overlay(anim, .Some(.SnareRimshot), mut c3)
+        assert c3.dropped() == 0
+    }
+}
+
+test "S2: input meter holds signal presence across >16 ms buffer gaps and resets on stop or reconfigure" {
+    let m = InputMeterState.new()
+    m.update(0.60f32, 0.30f32, true, FRAME_DT_S)
+    assert m.signal_present
+
+    // 4 silent 16.7 ms ticks (~66.7 ms < 100 ms hold) simulate >16 ms hardware buffer reads: no flicker!
+    for _ in 0u64..4 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+        assert m.signal_present
+    }
+    // 4 more silent ticks (> 100 ms hold) expire signal_present cleanly
+    for _ in 0u64..4 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+    }
+    assert !m.signal_present
+
+    // Clip latch clears immediately on reset()
+    m.update(0.995f32, 0.70f32, true, FRAME_DT_S)
+    assert m.clipping && m.peak_hold_norm > 0.9f32
+    m.reset()
+    assert !m.clipping && !m.signal_present && m.rms_norm == 0.0f32 && m.peak_hold_norm == 0.0f32
+}
+
+test "S3: open hi-hat hit-testing tracks visual lift and snare rimshot upper rim aligns with hover" {
+    // At rest (lift 0), top of lifted hi-hat at y = 117.0 is above the closed hi-hat (cy=154, ry=27 -> top 127)
+    assert hit_test_drumkit_with_lift(158.0, 117.0, 0.0) is .None
+    // When open (lift 13.0 -> cy=141, top 114), the exact same point hits HhOpen / HhHalfOpen!
+    let .Some(lifted_hit) = hit_test_drumkit_with_lift(158.0, 117.0, 13.0) else {
+        assert false
+        return
+    }
+    assert lifted_hit.piece == .HhOpen || lifted_hit.piece == .HhHalfOpen
+
+    // Upper snare rim hits SnareRimshot and hover overlay paints with zero drops
+    let .Some(upper_rim) = hit_test_drumkit_with_lift(292.0, 166.0, 0.0) else {
+        assert false
+        return
+    }
+    assert upper_rim.piece == .SnareRimshot
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, KIT_CANVAS_W, KIT_CANVAS_H), 0u64)
+    paint_kit_fx_overlay(KitAnimationState.new(), .Some(.SnareRimshot), mut c)
+    assert c.len() > 0 && c.dropped() == 0
+}

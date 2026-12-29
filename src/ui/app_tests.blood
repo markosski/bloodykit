@@ -482,8 +482,8 @@ test "headless transport bar, time signature, and style override pills transitio
     }
 }
 
-test "kit folder picker, direct kit loader, error handling, and built-in synth reset work cleanly" {
-    provide { std.sys.Host, ui.desktop.Host.Memory } {
+test "S1 and S4: async kit loader worker, non-blocking loading state, concise dual errors, and synth reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
         let tmp = std.r#test.TempDir.with_prefix("bk_phase2_kit_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
 
@@ -516,78 +516,149 @@ test "kit folder picker, direct kit loader, error handling, and built-in synth r
 
         let state = UiState.from_devices(
             sample_mock_devices(),
-            bloodykit.audio_io.StreamStatus { running: true, sample_rate: 48000, buffer_frames: 128 },
+            bloodykit.audio_io.StreamStatus { running: true, input_active: true, sample_rate: 48000, buffer_frames: 128 },
             "BloodyKit Synth (Built-in)",
         )
         let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
         defer std.sync.Channel.release(move kit_swap)
+        let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move kit_retire)
+        let kit_load_req: std.sync.Channel<KitLoadRequest> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move kit_load_req)
+        let kit_load_res: std.sync.Channel<KitLoadResult> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move kit_load_res)
 
         let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
         let shell = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
 
-        // 1. Clicking Load Kit when user cancels dialog leaves kit untouched with no error
-        let saw_browse = Atomic.new(false)
-        scene.input_with(
-            mut state,
-            ui.Input.Activate { id: kit_button_id("load_kit_btn") },
-            { s, mut v => draw_view(s, mut v) },
-            { mut s, move msg, move cmds =>
-                if update_state(mut s, move msg, mut cmds) == .BrowseKitFolder {
-                    saw_browse.store(true, .Relaxed)
-                }
-                cmds
-            },
-        )
-        assert saw_browse.load(.Acquire)
-        assert !browse_and_load_kit(mut state, kit_swap)
-        assert state.kit_name == "BloodyKit Synth (Built-in)"
-        assert state.kit_load_error.is_empty()
-        assert kit_swap.try_recv() is .Err(_)
+        scope {
+            let loader_worker = fork {
+                run_kit_loader_worker(kit_load_req, kit_load_res)
+            }
 
-        // 2. Picking valid kit folder loads DrumKit, pushes it into kit_swap, and updates UI state
-        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([tmp_dir.clone()]))
-        assert browse_and_load_kit(mut state, kit_swap)
-        assert state.kit_name == "Phase 2 Studio Kit"
-        assert state.kit_is_custom
-        assert state.kit_load_error.is_empty()
-        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
-        assert calls.len() == 2
-        assert calls[1].can_choose_directories && !calls[1].can_choose_files
+            // 1. Clicking Load Kit when user cancels dialog leaves kit untouched with no error
+            let saw_browse = Atomic.new(false)
+            scene.input_with(
+                mut state,
+                ui.Input.Activate { id: kit_button_id("load_kit_btn") },
+                { s, mut v => draw_view(s, mut v) },
+                { mut s, move msg, move cmds =>
+                    if update_state(mut s, move msg, mut cmds) == .BrowseKitFolder {
+                        saw_browse.store(true, .Relaxed)
+                    }
+                    cmds
+                },
+            )
+            assert saw_browse.load(.Acquire)
+            assert !browse_and_request_kit(mut state, kit_load_req)
+            assert !state.kit_loading
+            assert state.kit_name == "BloodyKit Synth (Built-in)"
+            assert state.kit_load_error.is_empty()
 
-        let .Ok(swapped_kit) = kit_swap.try_recv() else { assert false; return }
-        assert swapped_kit.name == "Phase 2 Studio Kit"
+            // 2. Picking valid kit folder returns immediately (non-blocking) with kit_loading == true
+            //    and drains kit_retire before enqueuing loaded kit onto kit_swap
+            let stale_retired = bloodykit.kit.DrumKit.builtin_synth()
+            stale_retired.name = "Old Retired Kit"
+            assert kit_retire.try_send(move stale_retired) is .Ok(_)
 
-        // 3. Programmatic LoadKitDir on bad path surfaces clean error without losing active kit
-        let cmds = ui.Cmds.new<UiMsg>()
-        let bad_action = update_state(mut state, .LoadKitDir { path: std.path.join(tmp_dir, "missing_dir") }, mut cmds)
-        assert bad_action is .LoadKitDir { .. }
-        if bad_action is .LoadKitDir { path } {
-            assert !load_kit_and_swap(mut state, path, kit_swap)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([tmp_dir.clone()]))
+            assert browse_and_request_kit(mut state, kit_load_req)
+            assert state.kit_loading
+            // Render non-blocking "Loading kit..." state cleanly
+            scene.invalidate()
+            let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+
+            while !poll_kit_load_results(mut state, kit_load_res, kit_swap, kit_retire) {}
+            assert !state.kit_loading
+            assert state.kit_name == "Phase 2 Studio Kit"
+            assert state.kit_is_custom
+            assert state.kit_load_error.is_empty()
+            assert kit_retire.len() == 0
+            let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+            assert calls.len() == 2
+            assert calls[1].can_choose_directories && !calls[1].can_choose_files
+            let .Ok(swapped_kit) = kit_swap.try_recv() else { assert false; return }
+            assert swapped_kit.name == "Phase 2 Studio Kit"
+
+            // 3. Invalid kit path returns concise formatted error (no raw absolute path) and does NOT mask audio error
+            state.last_error = "Audio device warning"
+            let cmds = ui.Cmds.new<UiMsg>()
+            let bad_action = update_state(mut state, .LoadKitDir { path: std.path.join(tmp_dir, "missing_dir") }, mut cmds)
+            if bad_action is .LoadKitDir { path } {
+                assert request_load_kit_dir(mut state, path, kit_load_req)
+            }
+            while !poll_kit_load_results(mut state, kit_load_res, kit_swap, kit_retire) {}
+            assert !state.kit_loading
+            assert state.kit_load_error == "Kit error: missing or unreadable kit.json"
+            assert state.kit_name == "Phase 2 Studio Kit"
+            assert state.last_error == "Audio device warning"
+
+            // Render both error rows simultaneously and dismiss each independently
+            scene.invalidate()
+            let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+            let kit_dismiss = error_dismiss_button_id("kit_err_row", "dismiss_kit_err")
+            let audio_dismiss = error_dismiss_button_id("audio_err_row", "dismiss_audio_err")
+            assert scene.control(kit_dismiss) is .Some(_)
+            assert scene.control(audio_dismiss) is .Some(_)
+
+            scene.input_with(
+                mut state,
+                ui.Input.Activate { id: kit_dismiss },
+                { s, mut v => draw_view(s, mut v) },
+                { mut s, move msg, move cmds =>
+                    let _ = update_state(mut s, move msg, mut cmds)
+                    cmds
+                },
+            )
+            assert state.kit_load_error.is_empty()
+            assert state.last_error == "Audio device warning"
+
+            scene.input_with(
+                mut state,
+                ui.Input.Activate { id: audio_dismiss },
+                { s, mut v => draw_view(s, mut v) },
+                { mut s, move msg, move cmds =>
+                    let _ = update_state(mut s, move msg, mut cmds)
+                    cmds
+                },
+            )
+            assert state.last_error.is_empty()
+
+            // 4. Async Built-in Synth reset restores synth kit via worker and kit_swap
+            let saw_reset = Atomic.new(false)
+            scene.input_with(
+                mut state,
+                ui.Input.Activate { id: kit_button_id("reset_kit_btn") },
+                { s, mut v => draw_view(s, mut v) },
+                { mut s, move msg, move cmds =>
+                    if update_state(mut s, move msg, mut cmds) == .ResetBuiltinKit {
+                        saw_reset.store(true, .Relaxed)
+                    }
+                    cmds
+                },
+            )
+            assert saw_reset.load(.Acquire)
+            assert request_reset_builtin_kit(mut state, kit_load_req)
+            while !poll_kit_load_results(mut state, kit_load_res, kit_swap, kit_retire) {}
+            assert !state.kit_loading && !state.kit_is_custom
+            let .Ok(reset_kit) = kit_swap.try_recv() else { assert false; return }
+            assert reset_kit.name == state.kit_name
+
+            // 5. S2: step_frame resets meter cleanly when audio stops or input becomes inactive
+            state.status.input_peak = 0.995f32
+            state.status.input_rms = 0.65f32
+            state.status.input_signal_present = true
+            state.step_frame(FRAME_DT_S)
+            assert state.meter.clipping && state.meter.signal_present
+            state.status.input_active = false
+            state.step_frame(FRAME_DT_S)
+            assert !state.meter.clipping && !state.meter.signal_present && state.meter.peak_hold_norm == 0.0f32
+
+            let _ = kit_load_req.try_send(.Shutdown)
+            kit_load_req.close()
+            std.tasks.Task.join_ok(move loader_worker)
         }
-        assert !state.kit_load_error.is_empty()
-        assert state.kit_name == "Phase 2 Studio Kit"
-        assert kit_swap.try_recv() is .Err(_)
-
-        // 4. Clicking Built-in Synth resets kit, clears error, and pushes synth kit to kit_swap
-        let saw_reset = Atomic.new(false)
-        scene.input_with(
-            mut state,
-            ui.Input.Activate { id: kit_button_id("reset_kit_btn") },
-            { s, mut v => draw_view(s, mut v) },
-            { mut s, move msg, move cmds =>
-                if update_state(mut s, move msg, mut cmds) == .ResetBuiltinKit {
-                    saw_reset.store(true, .Relaxed)
-                }
-                cmds
-            },
-        )
-        assert saw_reset.load(.Acquire)
-        assert reset_builtin_kit_and_swap(mut state, kit_swap)
-        assert !state.kit_is_custom
-        assert state.kit_load_error.is_empty()
-        let .Ok(reset_kit) = kit_swap.try_recv() else { assert false; return }
-        assert reset_kit.name == state.kit_name
     }
 }

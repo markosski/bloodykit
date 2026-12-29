@@ -78,6 +78,35 @@ pub fn Sampler.choking_voice_count(s: Sampler) -> u64 {
     n
 }
 
+/// Initiates a smooth 5 ms (`CHOKE_FADE_FRAMES`) linear fade-out across every currently sounding
+/// voice so a runtime `DrumKit` swap completes without single-sample DC clicks.
+/// Any delayed voice that has not yet emitted its first sample (`cursor == 0 && delay_frames > 0`)
+/// is deactivated immediately since its current output is already `0.0`.
+/// Performs ZERO heap allocations and acquires ZERO locks.
+pub fn Sampler.fade_all_voices(mut s: Sampler) {
+    for i in 0..s.voices.len() {
+        let v = s.voices[i]
+        if !v.active {
+            continue
+        }
+        if v.cursor == 0 && v.delay_frames > 0 {
+            s.voices[i].active = false
+            s.voices[i].choking = false
+            s.voices[i].delay_frames = 0
+            continue
+        }
+        if !v.choking {
+            s.voices[i].choking = true
+            s.voices[i].choke_delay_frames = 0
+            s.voices[i].choke_fade_remaining = CHOKE_FADE_FRAMES
+            s.voices[i].choke_fade_total = CHOKE_FADE_FRAMES
+        } else if v.choke_delay_frames > 0 {
+            // Start an already-queued choke fade immediately rather than waiting.
+            s.voices[i].choke_delay_frames = 0
+        }
+    }
+}
+
 /// Replaces `s.kit` between render blocks with zero heap allocations and returns the previous
 /// `DrumKit` so the caller can retire/drop its sample buffers off the audio thread.
 /// Clears active voices and round-robin cursors so no voice can reference stale layer/sample
