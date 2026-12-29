@@ -1,0 +1,1100 @@
+namespace bloodykit.ui
+
+/// Logical point dimensions of the procedural 2.5D drumkit canvas stage.
+pub const KIT_CANVAS_W: f32 = 880.0
+pub const KIT_CANVAS_H: f32 = 280.0
+
+/// Logical point dimensions of the live input level meter canvas.
+pub const METER_CANVAS_W: f32 = 200.0
+pub const METER_CANVAS_H: f32 = 20.0
+
+priv const TAU_F32: f32 = 6.2831855
+priv const PI_F32: f32 = 3.1415927
+
+/// Canonical 2.5D centers and radii for the kit geometry (shared by painter and hit-tester).
+priv const KICK_CX: f32 = 440.0
+priv const KICK_CY: f32 = 202.0
+priv const KICK_RX: f32 = 64.0
+priv const KICK_RY: f32 = 48.0
+
+priv const SNARE_CX: f32 = 292.0
+priv const SNARE_CY: f32 = 196.0
+priv const SNARE_RX: f32 = 66.0
+priv const SNARE_RY: f32 = 38.0
+
+priv const HH_CX: f32 = 158.0
+priv const HH_CY: f32 = 154.0
+priv const HH_RX: f32 = 54.0
+priv const HH_RY: f32 = 27.0
+
+priv const HH_PEDAL_CX: f32 = 158.0
+priv const HH_PEDAL_CY: f32 = 246.0
+priv const HH_PEDAL_HW: f32 = 28.0
+priv const HH_PEDAL_HH: f32 = 24.0
+
+priv const TOM_HI_CX: f32 = 356.0
+priv const TOM_HI_CY: f32 = 122.0
+priv const TOM_HI_RX: f32 = 52.0
+priv const TOM_HI_RY: f32 = 30.0
+
+priv const TOM_MID_CX: f32 = 500.0
+priv const TOM_MID_CY: f32 = 118.0
+priv const TOM_MID_RX: f32 = 56.0
+priv const TOM_MID_RY: f32 = 32.0
+
+priv const TOM_FLR_CX: f32 = 604.0
+priv const TOM_FLR_CY: f32 = 196.0
+priv const TOM_FLR_RX: f32 = 64.0
+priv const TOM_FLR_RY: f32 = 38.0
+
+priv const CRASH1_CX: f32 = 210.0
+priv const CRASH1_CY: f32 = 68.0
+priv const CRASH1_RX: f32 = 66.0
+priv const CRASH1_RY: f32 = 30.0
+
+priv const SPLASH_CX: f32 = 316.0
+priv const SPLASH_CY: f32 = 60.0
+priv const SPLASH_RX: f32 = 33.0
+priv const SPLASH_RY: f32 = 17.0
+
+priv const CRASH2_CX: f32 = 646.0
+priv const CRASH2_CY: f32 = 66.0
+priv const CRASH2_RX: f32 = 64.0
+priv const CRASH2_RY: f32 = 29.0
+
+priv const RIDE_CX: f32 = 722.0
+priv const RIDE_CY: f32 = 136.0
+priv const RIDE_RX: f32 = 76.0
+priv const RIDE_RY: f32 = 36.0
+
+priv const CHINA_CX: f32 = 788.0
+priv const CHINA_CY: f32 = 70.0
+priv const CHINA_RX: f32 = 54.0
+priv const CHINA_RY: f32 = 25.0
+
+/// Result of pointer hit-testing on the 2.5D drumkit canvas.
+@derive(Copy, Eq, Show)
+pub struct CanvasHitResult {
+    pub piece: bloodykit.kit.DrumPiece
+    pub velocity: f32
+}
+
+/// Normalized elliptical radius `sqrt((dx/rx)^2 + (dy/ry)^2)`.
+priv fn ellipse_norm_dist(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    let nx = (x - cx) / rx
+    let ny = (y - cy) / ry
+    std.f32.sqrt(nx * nx + ny * ny)
+}
+
+/// Computes velocity from hit distance so center clicks hit punchy and edge clicks feel expressive.
+priv fn center_weighted_velocity(norm_d: f32, base: f32, min_v: f32) -> f32 {
+    let t = audio.clamp_f32(1.0 - norm_d * 0.22, 0.0, 1.0)
+    audio.clamp_f32(min_v + (base - min_v) * t, 0.25, 1.0)
+}
+
+/// Maps a point `(x, y)` in canvas-local coordinates (`0..KIT_CANVAS_W`, `0..KIT_CANVAS_H`)
+/// to one of the 18 canonical `DrumPiece` articulations and an expressive audition velocity.
+/// Tested front-to-back matching the 2.5D painter order (upper cymbals -> hi-hat -> snare -> toms -> kick).
+@budget(max_heap_allocs: 0)
+pub fn hit_test_drumkit(x: f32, y: f32) -> Option<CanvasHitResult> {
+    if !x.is_finite() || !y.is_finite() {
+        return .None
+    }
+
+    // 1. Splash (small foreground accent cymbal)
+    let d_sp = ellipse_norm_dist(x, y, SPLASH_CX, SPLASH_CY, SPLASH_RX, SPLASH_RY)
+    if d_sp <= 1.06 {
+        return .Some(CanvasHitResult { piece: .Splash, velocity: center_weighted_velocity(d_sp, 0.90, 0.72) })
+    }
+
+    // 2. Crash 1 (upper left)
+    let d_c1 = ellipse_norm_dist(x, y, CRASH1_CX, CRASH1_CY, CRASH1_RX, CRASH1_RY)
+    if d_c1 <= 1.04 {
+        return .Some(CanvasHitResult { piece: .Crash1, velocity: center_weighted_velocity(d_c1, 0.94, 0.76) })
+    }
+
+    // 3. China (far upper right)
+    let d_ch = ellipse_norm_dist(x, y, CHINA_CX, CHINA_CY, CHINA_RX, CHINA_RY)
+    if d_ch <= 1.05 {
+        return .Some(CanvasHitResult { piece: .China, velocity: center_weighted_velocity(d_ch, 0.92, 0.74) })
+    }
+
+    // 4. Crash 2 (upper right)
+    let d_c2 = ellipse_norm_dist(x, y, CRASH2_CX, CRASH2_CY, CRASH2_RX, CRASH2_RY)
+    if d_c2 <= 1.04 {
+        return .Some(CanvasHitResult { piece: .Crash2, velocity: center_weighted_velocity(d_c2, 0.94, 0.76) })
+    }
+
+    // 5. Ride Cymbal: inner bell dome vs outer bow
+    let d_rd = ellipse_norm_dist(x, y, RIDE_CX, RIDE_CY, RIDE_RX, RIDE_RY)
+    if d_rd <= 1.04 {
+        if d_rd <= 0.36 {
+            return .Some(CanvasHitResult { piece: .RideBell, velocity: 0.92 })
+        }
+        return .Some(CanvasHitResult { piece: .RideBow, velocity: center_weighted_velocity(d_rd, 0.88, 0.70) })
+    }
+
+    // 6. Hi-Hat Cymbal: inner closed, mid half-open, outer edge open
+    let d_hh = ellipse_norm_dist(x, y, HH_CX, HH_CY, HH_RX, HH_RY)
+    if d_hh <= 1.06 {
+        if d_hh <= 0.56 {
+            return .Some(CanvasHitResult { piece: .HhClosed, velocity: 0.86 })
+        } else if d_hh <= 0.82 {
+            return .Some(CanvasHitResult { piece: .HhHalfOpen, velocity: 0.88 })
+        }
+        return .Some(CanvasHitResult { piece: .HhOpen, velocity: 0.92 })
+    }
+
+    // 7. Hi-Hat Foot Pedal
+    if x >= (HH_PEDAL_CX - HH_PEDAL_HW) && x <= (HH_PEDAL_CX + HH_PEDAL_HW)
+        && y >= (HH_PEDAL_CY - HH_PEDAL_HH) && y <= (HH_PEDAL_CY + HH_PEDAL_HH)
+    {
+        return .Some(CanvasHitResult { piece: .HhPedal, velocity: 0.86 })
+    }
+
+    // 8. Snare Drum: center, soft ghost zone, left-rim sidestick, right/top rimshot
+    let d_sn = ellipse_norm_dist(x, y, SNARE_CX, SNARE_CY, SNARE_RX, SNARE_RY)
+    if d_sn <= 1.08 {
+        if d_sn <= 0.52 {
+            return .Some(CanvasHitResult { piece: .SnareCenter, velocity: center_weighted_velocity(d_sn, 0.94, 0.82) })
+        } else if d_sn <= 0.78 && y >= (SNARE_CY - 4.0) {
+            return .Some(CanvasHitResult { piece: .SnareGhost, velocity: 0.48 })
+        } else if x < (SNARE_CX - 10.0) && d_sn > 0.78 {
+            return .Some(CanvasHitResult { piece: .SnareSidestick, velocity: 0.84 })
+        }
+        return .Some(CanvasHitResult { piece: .SnareRimshot, velocity: 0.96 })
+    }
+
+    // 9. Rack Toms & Floor Tom
+    let d_th = ellipse_norm_dist(x, y, TOM_HI_CX, TOM_HI_CY, TOM_HI_RX, TOM_HI_RY)
+    if d_th <= 1.05 {
+        return .Some(CanvasHitResult { piece: .TomHigh, velocity: center_weighted_velocity(d_th, 0.92, 0.76) })
+    }
+    let d_tm = ellipse_norm_dist(x, y, TOM_MID_CX, TOM_MID_CY, TOM_MID_RX, TOM_MID_RY)
+    if d_tm <= 1.05 {
+        return .Some(CanvasHitResult { piece: .TomMid, velocity: center_weighted_velocity(d_tm, 0.92, 0.76) })
+    }
+    let d_tf = ellipse_norm_dist(x, y, TOM_FLR_CX, TOM_FLR_CY, TOM_FLR_RX, TOM_FLR_RY)
+    if d_tf <= 1.05 {
+        return .Some(CanvasHitResult { piece: .TomFloor, velocity: center_weighted_velocity(d_tf, 0.94, 0.78) })
+    }
+
+    // 10. Kick Drum (bass drum body + beater pedal area)
+    let d_kk = ellipse_norm_dist(x, y, KICK_CX, KICK_CY, KICK_RX, KICK_RY)
+    if d_kk <= 1.06 {
+        return .Some(CanvasHitResult { piece: .Kick, velocity: center_weighted_velocity(d_kk, 0.96, 0.84) })
+    }
+    if x >= (KICK_CX - 24.0) && x <= (KICK_CX + 24.0) && y >= 238.0 && y <= 272.0 {
+        return .Some(CanvasHitResult { piece: .Kick, velocity: 0.94 })
+    }
+
+    .None
+}
+
+/// Returns a canonical canvas-local point guaranteed to hit-test to `piece` (all 18 pieces).
+pub fn piece_canvas_target(piece: bloodykit.kit.DrumPiece) -> ui.canvas.Pt {
+    match piece {
+        .Kick => ui.canvas.Pt.new(KICK_CX, KICK_CY)
+        .SnareCenter => ui.canvas.Pt.new(SNARE_CX, SNARE_CY)
+        .SnareRimshot => ui.canvas.Pt.new(SNARE_CX + 60.0, SNARE_CY)
+        .SnareGhost => ui.canvas.Pt.new(SNARE_CX, SNARE_CY + 24.0)
+        .SnareSidestick => ui.canvas.Pt.new(SNARE_CX - 60.0, SNARE_CY)
+        .HhClosed => ui.canvas.Pt.new(HH_CX, HH_CY)
+        .HhHalfOpen => ui.canvas.Pt.new(HH_CX + 36.0, HH_CY)
+        .HhOpen => ui.canvas.Pt.new(HH_CX + 50.0, HH_CY)
+        .HhPedal => ui.canvas.Pt.new(HH_PEDAL_CX, HH_PEDAL_CY)
+        .TomHigh => ui.canvas.Pt.new(TOM_HI_CX, TOM_HI_CY)
+        .TomMid => ui.canvas.Pt.new(TOM_MID_CX, TOM_MID_CY)
+        .TomFloor => ui.canvas.Pt.new(TOM_FLR_CX, TOM_FLR_CY)
+        .RideBow => ui.canvas.Pt.new(RIDE_CX + 42.0, RIDE_CY + 5.0)
+        .RideBell => ui.canvas.Pt.new(RIDE_CX, RIDE_CY)
+        .Crash1 => ui.canvas.Pt.new(CRASH1_CX, CRASH1_CY)
+        .Crash2 => ui.canvas.Pt.new(CRASH2_CX, CRASH2_CY)
+        .China => ui.canvas.Pt.new(CHINA_CX, CHINA_CY)
+        .Splash => ui.canvas.Pt.new(SPLASH_CX, SPLASH_CY)
+    }
+}
+
+// ============================================================================
+// Procedural 2.5D Vector Primitives (Zero-Alloc Helpers)
+// ============================================================================
+
+priv fn ellipse_pt(cx: f32, cy: f32, rx: f32, ry: f32, angle: f32, tilt: f32) -> ui.canvas.Pt {
+    let lx = rx * std.f32.cos(angle)
+    let ly = ry * std.f32.sin(angle)
+    if tilt == 0.0 {
+        return ui.canvas.Pt.new(cx + lx, cy + ly)
+    }
+    let ct = std.f32.cos(tilt)
+    let st = std.f32.sin(tilt)
+    ui.canvas.Pt.new(cx + lx * ct - ly * st, cy + lx * st + ly * ct)
+}
+
+/// Fills a 2.5D ellipse with a Gouraud-shaded triangle fan (`segs` triangles).
+priv fn draw_shaded_ellipse(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    tilt: f32,
+    segs: u64,
+    center_col: ui.Color,
+    edge_light: ui.Color,
+    edge_dark: ui.Color,
+) {
+    let ctr = ui.canvas.Pt.new(cx, cy)
+    let segs_f = segs.to_f32()
+    for i in 0u64..segs {
+        let a0 = (i.to_f32() / segs_f) * TAU_F32
+        let a1 = ((i + 1).to_f32() / segs_f) * TAU_F32
+        let p0 = ellipse_pt(cx, cy, rx, ry, a0, tilt)
+        let p1 = ellipse_pt(cx, cy, rx, ry, a1, tilt)
+        // Top-left directional studio lighting
+        let l0 = audio.clamp_f32(0.5 - 0.5 * std.f32.sin(a0 + 0.65), 0.0, 1.0)
+        let l1 = audio.clamp_f32(0.5 - 0.5 * std.f32.sin(a1 + 0.65), 0.0, 1.0)
+        let c0 = ui.Color.mix_srgb(edge_dark, edge_light, l0)
+        let c1 = ui.Color.mix_srgb(edge_dark, edge_light, l1)
+        c.tri(ctr, p0, p1, center_col, c0, c1, 0u32)
+    }
+}
+
+/// Fills a 2.5D bronze cymbal with anisotropic radial sheen (`segs` triangles).
+priv fn draw_cymbal_disc(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    tilt: f32,
+    shimmer: f32,
+    shimmer_phase: f32,
+    segs: u64,
+    base_dark: ui.Color,
+    base_mid: ui.Color,
+    base_bright: ui.Color,
+) {
+    let ctr = ui.canvas.Pt.new(cx, cy)
+    let ctr_col = ui.Color.mix_srgb(base_mid, base_bright, 0.35 + 0.45 * shimmer)
+    let segs_f = segs.to_f32()
+    for i in 0u64..segs {
+        let a0 = (i.to_f32() / segs_f) * TAU_F32
+        let a1 = ((i + 1).to_f32() / segs_f) * TAU_F32
+        let p0 = ellipse_pt(cx, cy, rx, ry, a0, tilt)
+        let p1 = ellipse_pt(cx, cy, rx, ry, a1, tilt)
+        // Double-lobe anisotropic specular sheen typical of lathed bronze cymbals
+        let s0 = std.f32.cos(2.0 * (a0 - 0.55) + shimmer_phase * 0.5)
+        let s1 = std.f32.cos(2.0 * (a1 - 0.55) + shimmer_phase * 0.5)
+        let w0 = audio.clamp_f32(0.5 + 0.5 * s0, 0.0, 1.0)
+        let w1 = audio.clamp_f32(0.5 + 0.5 * s1, 0.0, 1.0)
+        let col0 = if w0 > 0.55 {
+            ui.Color.mix_srgb(base_mid, base_bright, audio.clamp_f32((w0 - 0.55) * 2.2 + shimmer * 0.35, 0.0, 1.0))
+        } else {
+            ui.Color.mix_srgb(base_dark, base_mid, audio.clamp_f32(w0 * 1.8 + shimmer * 0.25, 0.0, 1.0))
+        }
+        let col1 = if w1 > 0.55 {
+            ui.Color.mix_srgb(base_mid, base_bright, audio.clamp_f32((w1 - 0.55) * 2.2 + shimmer * 0.35, 0.0, 1.0))
+        } else {
+            ui.Color.mix_srgb(base_dark, base_mid, audio.clamp_f32(w1 * 1.8 + shimmer * 0.25, 0.0, 1.0))
+        }
+        c.tri(ctr, p0, p1, ctr_col, col0, col1, 0u32)
+    }
+}
+
+/// Strokes an elliptical outline using `segs` polyline chords.
+priv fn draw_ellipse_ring(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    tilt: f32,
+    segs: u64,
+    st: ui.canvas.StrokeStyle,
+) {
+    let segs_f = segs.to_f32()
+    let prev = ellipse_pt(cx, cy, rx, ry, 0.0, tilt)
+    for i in 1u64..=segs {
+        let a = (i.to_f32() / segs_f) * TAU_F32
+        let cur = ellipse_pt(cx, cy, rx, ry, a, tilt)
+        c.line(prev, cur, st)
+        prev = cur
+    }
+}
+
+/// Strokes a partial elliptical arc from `a0` to `a1` using `segs` chords.
+priv fn draw_ellipse_arc(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    tilt: f32,
+    a0: f32,
+    a1: f32,
+    segs: u64,
+    st: ui.canvas.StrokeStyle,
+) {
+    let segs_f = segs.to_f32()
+    let prev = ellipse_pt(cx, cy, rx, ry, a0, tilt)
+    for i in 1u64..=segs {
+        let t = i.to_f32() / segs_f
+        let cur = ellipse_pt(cx, cy, rx, ry, a0 + (a1 - a0) * t, tilt)
+        c.line(prev, cur, st)
+        prev = cur
+    }
+}
+
+/// Draws a cylindrical 3D drum shell side wall beneath a top ellipse (`panels * 2` triangles).
+priv fn draw_drum_shell(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    depth: f32,
+    panels: u64,
+    dark_col: ui.Color,
+    mid_col: ui.Color,
+    spec_col: ui.Color,
+    lug_count: u64,
+) {
+    let panels_f = panels.to_f32()
+    for i in 0u64..panels {
+        let a0 = (i.to_f32() / panels_f) * PI_F32
+        let a1 = ((i + 1).to_f32() / panels_f) * PI_F32
+        let t0 = ellipse_pt(cx, cy, rx, ry, a0, 0.0)
+        let t1 = ellipse_pt(cx, cy, rx, ry, a1, 0.0)
+        let b0 = ui.canvas.Pt.new(t0.x, t0.y + depth)
+        let b1 = ui.canvas.Pt.new(t1.x, t1.y + depth)
+
+        let shade0 = std.f32.sin(a0)
+        let shade1 = std.f32.sin(a1)
+        let col_top0 = if shade0 > 0.72 {
+            ui.Color.mix_srgb(mid_col, spec_col, (shade0 - 0.72) * 3.2)
+        } else {
+            ui.Color.mix_srgb(dark_col, mid_col, shade0 * 1.35)
+        }
+        let col_top1 = if shade1 > 0.72 {
+            ui.Color.mix_srgb(mid_col, spec_col, (shade1 - 0.72) * 3.2)
+        } else {
+            ui.Color.mix_srgb(dark_col, mid_col, shade1 * 1.35)
+        }
+        let col_bot0 = ui.Color.mix_srgb(dark_col, col_top0, 0.55)
+        let col_bot1 = ui.Color.mix_srgb(dark_col, col_top1, 0.55)
+
+        c.tri(t0, b0, b1, col_top0, col_bot0, col_bot1, 0u32)
+        c.tri(t0, b1, t1, col_top0, col_bot1, col_top1, 0u32)
+    }
+
+    // Bottom chrome hoop arc
+    let hoop_st = ui.canvas.StrokeStyle {
+        width: 2.2,
+        ink: ui.Color.srgb(174, 184, 200, 0.85),
+        caps: ui.CAP_ROUND,
+    }
+    draw_ellipse_arc(mut c, cx, cy + depth, rx, ry, 0.0, 0.08, PI_F32 - 0.08, 6, hoop_st)
+
+    // Vertical chrome tension rods & lugs
+    let lug_st = ui.canvas.StrokeStyle {
+        width: 2.0,
+        ink: ui.Color.srgb(206, 214, 228, 0.90),
+        caps: ui.CAP_ROUND,
+    }
+    let lc_f = (lug_count + 1).to_f32()
+    for i in 1u64..=lug_count {
+        let a = (i.to_f32() / lc_f) * PI_F32
+        let p = ellipse_pt(cx, cy, rx * 0.97, ry * 0.97, a, 0.0)
+        c.line(ui.canvas.Pt.new(p.x, p.y + 4.0), ui.canvas.Pt.new(p.x, p.y + depth - 4.0), lug_st)
+    }
+}
+
+priv fn draw_quad_shaded(
+    mut c: ui.canvas.Ctx,
+    p0: ui.canvas.Pt,
+    p1: ui.canvas.Pt,
+    p2: ui.canvas.Pt,
+    p3: ui.canvas.Pt,
+    c0: ui.Color,
+    c1: ui.Color,
+    c2: ui.Color,
+    c3: ui.Color,
+) {
+    c.tri(p0, p1, p2, c0, c1, c2, 0u32)
+    c.tri(p0, p2, p3, c0, c2, c3, 0u32)
+}
+
+// ============================================================================
+// Layer 0: Studio Rug, Stands, Pedals & 3D Drum Shells
+// ============================================================================
+
+/// Paints Layer 0 of the 2.5D drumkit: studio stage rug, chrome tripod hardware, pedals,
+/// and Gouraud-shaded 3D cylindrical drum shells with chrome lugs.
+@budget(max_heap_allocs: 0)
+pub fn paint_kit_shells_and_stands(anim: KitAnimationState, mut c: ui.canvas.Ctx) {
+    // 1. Studio drum rug / stage backdrop trapezoid (2 tris + warm accent trim)
+    let rug_top_col = ui.Color.srgb(24, 27, 36, 1.0)
+    let rug_bot_col = ui.Color.srgb(34, 38, 50, 1.0)
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(76.0, 94.0),
+        ui.canvas.Pt.new(804.0, 94.0),
+        ui.canvas.Pt.new(860.0, 272.0),
+        ui.canvas.Pt.new(20.0, 272.0),
+        rug_top_col,
+        rug_top_col,
+        rug_bot_col,
+        rug_bot_col,
+    )
+    let rug_trim = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(74, 82, 106, 0.55) }
+    c.line(ui.canvas.Pt.new(76.0, 94.0), ui.canvas.Pt.new(804.0, 94.0), rug_trim)
+    c.line(ui.canvas.Pt.new(804.0, 94.0), ui.canvas.Pt.new(860.0, 272.0), rug_trim)
+    c.line(ui.canvas.Pt.new(860.0, 272.0), ui.canvas.Pt.new(20.0, 272.0), rug_trim)
+    c.line(ui.canvas.Pt.new(20.0, 272.0), ui.canvas.Pt.new(76.0, 94.0), rug_trim)
+
+    // 2. Chrome cymbal & drum stands (back to front)
+    let stand_dark = ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.srgb(96, 104, 120, 0.92), caps: ui.CAP_ROUND }
+    let stand_hi = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.srgb(200, 210, 226, 0.85), caps: ui.CAP_ROUND }
+    let arm_st = ui.canvas.StrokeStyle { width: 2.8, ink: ui.Color.srgb(154, 164, 182, 0.92), caps: ui.CAP_ROUND }
+
+    // Crash 1 stand
+    c.line(ui.canvas.Pt.new(186.0, 72.0), ui.canvas.Pt.new(186.0, 208.0), stand_dark)
+    c.line(ui.canvas.Pt.new(186.0, 72.0), ui.canvas.Pt.new(186.0, 208.0), stand_hi)
+    c.line(ui.canvas.Pt.new(186.0, 188.0), ui.canvas.Pt.new(152.0, 216.0), arm_st)
+    c.line(ui.canvas.Pt.new(186.0, 188.0), ui.canvas.Pt.new(218.0, 214.0), arm_st)
+
+    // Splash boom arm attached to Crash 1 / High Tom mount
+    c.line(ui.canvas.Pt.new(260.0, 98.0), ui.canvas.Pt.new(SPLASH_CX, SPLASH_CY), arm_st)
+
+    // Crash 2 stand
+    c.line(ui.canvas.Pt.new(664.0, 70.0), ui.canvas.Pt.new(664.0, 210.0), stand_dark)
+    c.line(ui.canvas.Pt.new(664.0, 70.0), ui.canvas.Pt.new(664.0, 210.0), stand_hi)
+    c.line(ui.canvas.Pt.new(664.0, 188.0), ui.canvas.Pt.new(696.0, 218.0), arm_st)
+
+    // China boom stand
+    c.line(ui.canvas.Pt.new(774.0, 74.0), ui.canvas.Pt.new(774.0, 224.0), stand_dark)
+    c.line(ui.canvas.Pt.new(774.0, 74.0), ui.canvas.Pt.new(774.0, 224.0), stand_hi)
+    c.line(ui.canvas.Pt.new(774.0, 202.0), ui.canvas.Pt.new(812.0, 232.0), arm_st)
+    c.line(ui.canvas.Pt.new(774.0, 202.0), ui.canvas.Pt.new(742.0, 230.0), arm_st)
+
+    // Ride stand
+    c.line(ui.canvas.Pt.new(722.0, 140.0), ui.canvas.Pt.new(722.0, 248.0), stand_dark)
+    c.line(ui.canvas.Pt.new(722.0, 140.0), ui.canvas.Pt.new(722.0, 248.0), stand_hi)
+    c.line(ui.canvas.Pt.new(722.0, 226.0), ui.canvas.Pt.new(684.0, 256.0), arm_st)
+    c.line(ui.canvas.Pt.new(722.0, 226.0), ui.canvas.Pt.new(760.0, 256.0), arm_st)
+
+    // Snare tripod stand
+    c.line(ui.canvas.Pt.new(SNARE_CX, SNARE_CY + 44.0), ui.canvas.Pt.new(SNARE_CX, 258.0), stand_dark)
+    c.line(ui.canvas.Pt.new(SNARE_CX, 246.0), ui.canvas.Pt.new(SNARE_CX - 34.0, 266.0), arm_st)
+    c.line(ui.canvas.Pt.new(SNARE_CX, 246.0), ui.canvas.Pt.new(SNARE_CX + 34.0, 266.0), arm_st)
+
+    // Floor tom 3 chrome legs
+    c.line(ui.canvas.Pt.new(TOM_FLR_CX - 54.0, TOM_FLR_CY + 36.0), ui.canvas.Pt.new(TOM_FLR_CX - 60.0, 264.0), arm_st)
+    c.line(ui.canvas.Pt.new(TOM_FLR_CX + 54.0, TOM_FLR_CY + 36.0), ui.canvas.Pt.new(TOM_FLR_CX + 60.0, 264.0), arm_st)
+    c.line(ui.canvas.Pt.new(TOM_FLR_CX, TOM_FLR_CY + 64.0), ui.canvas.Pt.new(TOM_FLR_CX, 268.0), arm_st)
+
+    // Hi-Hat stand + tripod + animated foot pedal
+    c.line(ui.canvas.Pt.new(HH_CX, HH_CY - 18.0), ui.canvas.Pt.new(HH_CX, 246.0), stand_dark)
+    c.line(ui.canvas.Pt.new(HH_CX, HH_CY - 18.0), ui.canvas.Pt.new(HH_CX, 246.0), stand_hi)
+    c.line(ui.canvas.Pt.new(HH_CX, 218.0), ui.canvas.Pt.new(HH_CX - 38.0, 248.0), arm_st)
+    c.line(ui.canvas.Pt.new(HH_CX, 218.0), ui.canvas.Pt.new(HH_CX + 38.0, 248.0), arm_st)
+
+    // Hi-hat footboard pedal (depresses visibly with anim.hh_pedal.x)
+    let ped_dep = audio.clamp_f32(anim.hh_pedal.x, 0.0, 1.15)
+    let ped_dy = ped_dep * 6.0
+    let ped_base_col = ui.Color.srgb(42, 46, 56, 1.0)
+    let ped_top_col = ui.Color.mix_srgb(
+        ui.Color.srgb(122, 132, 150, 1.0),
+        ui.Color.srgb(236, 196, 118, 1.0),
+        audio.clamp_f32(anim.piece_glow[bloodykit.kit.DrumPiece.HhPedal.index()], 0.0, 1.0),
+    )
+    // Baseplate shadow
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(HH_PEDAL_CX - 18.0, 228.0),
+        ui.canvas.Pt.new(HH_PEDAL_CX + 18.0, 228.0),
+        ui.canvas.Pt.new(HH_PEDAL_CX + 22.0, 268.0),
+        ui.canvas.Pt.new(HH_PEDAL_CX - 22.0, 268.0),
+        ped_base_col,
+        ped_base_col,
+        ui.Color.srgb(26, 28, 36, 1.0),
+        ui.Color.srgb(26, 28, 36, 1.0),
+    )
+    // Articulated footboard plate
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(HH_PEDAL_CX - 13.0, 224.0 + ped_dy),
+        ui.canvas.Pt.new(HH_PEDAL_CX + 13.0, 224.0 + ped_dy),
+        ui.canvas.Pt.new(HH_PEDAL_CX + 17.0, 262.0),
+        ui.canvas.Pt.new(HH_PEDAL_CX - 17.0, 262.0),
+        ped_top_col,
+        ped_top_col,
+        ui.Color.srgb(84, 92, 108, 1.0),
+        ui.Color.srgb(84, 92, 108, 1.0),
+    )
+    let ped_rim = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(212, 220, 234, 0.85) }
+    c.line(ui.canvas.Pt.new(HH_PEDAL_CX - 10.0, 236.0 + ped_dy * 0.6), ui.canvas.Pt.new(HH_PEDAL_CX + 10.0, 236.0 + ped_dy * 0.6), ped_rim)
+    c.line(ui.canvas.Pt.new(HH_PEDAL_CX - 12.0, 246.0 + ped_dy * 0.3), ui.canvas.Pt.new(HH_PEDAL_CX + 12.0, 246.0 + ped_dy * 0.3), ped_rim)
+
+    // 3. Kick drum shell & spurs (deep crimson lacquer shell)
+    let shell_dark = ui.Color.srgb(74, 18, 28, 1.0)
+    let shell_mid = ui.Color.srgb(148, 34, 48, 1.0)
+    let shell_spec = ui.Color.srgb(224, 96, 104, 1.0)
+
+    let kick_rec = anim.drums[DRUM_KICK].recoil.x
+    let k_cx = KICK_CX
+    let k_cy = KICK_CY + kick_rec * 3.5
+    let k_rx = KICK_RX * (1.0 + kick_rec * 0.04)
+    let k_ry = KICK_RY * (1.0 + kick_rec * 0.03)
+
+    // Kick chrome spurs
+    c.line(ui.canvas.Pt.new(k_cx - k_rx + 4.0, k_cy + 14.0), ui.canvas.Pt.new(k_cx - k_rx - 18.0, k_cy + 48.0), arm_st)
+    c.line(ui.canvas.Pt.new(k_cx + k_rx - 4.0, k_cy + 14.0), ui.canvas.Pt.new(k_cx + k_rx + 18.0, k_cy + 48.0), arm_st)
+
+    // Kick top barrel shell arch (extending backward beneath rack toms)
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(k_cx - k_rx * 0.94, k_cy - k_ry * 0.35),
+        ui.canvas.Pt.new(k_cx + k_rx * 0.94, k_cy - k_ry * 0.35),
+        ui.canvas.Pt.new(k_cx + k_rx * 0.86, k_cy - k_ry * 1.15),
+        ui.canvas.Pt.new(k_cx - k_rx * 0.86, k_cy - k_ry * 1.15),
+        shell_dark,
+        shell_dark,
+        shell_mid,
+        shell_mid,
+    )
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(k_cx - k_rx * 0.34, k_cy - k_ry * 0.35),
+        ui.canvas.Pt.new(k_cx + k_rx * 0.24, k_cy - k_ry * 0.35),
+        ui.canvas.Pt.new(k_cx + k_rx * 0.20, k_cy - k_ry * 1.15),
+        ui.canvas.Pt.new(k_cx - k_rx * 0.30, k_cy - k_ry * 1.15),
+        shell_mid,
+        shell_spec,
+        shell_spec,
+        shell_mid,
+    )
+
+    // Kick wood hoop rim
+    let wood_hoop = ui.canvas.StrokeStyle { width: 5.0, ink: ui.Color.srgb(112, 66, 38, 1.0) }
+    draw_ellipse_ring(mut c, k_cx, k_cy, k_rx, k_ry, 0.0, 14, wood_hoop)
+
+    // Kick pedal beater at bottom of bass drum
+    let beater_dy = -kick_rec * 8.0
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(KICK_CX - 14.0, 244.0),
+        ui.canvas.Pt.new(KICK_CX + 14.0, 244.0),
+        ui.canvas.Pt.new(KICK_CX + 18.0, 268.0),
+        ui.canvas.Pt.new(KICK_CX - 18.0, 268.0),
+        ui.Color.srgb(76, 82, 98, 1.0),
+        ui.Color.srgb(76, 82, 98, 1.0),
+        ui.Color.srgb(44, 48, 60, 1.0),
+        ui.Color.srgb(44, 48, 60, 1.0),
+    )
+    c.line(
+        ui.canvas.Pt.new(KICK_CX, 252.0),
+        ui.canvas.Pt.new(KICK_CX, 232.0 + beater_dy),
+        stand_hi,
+    )
+    let beater_head = ui.canvas.StrokeStyle { width: 7.0, ink: ui.Color.srgb(236, 236, 240, 0.95), caps: ui.CAP_ROUND }
+    c.line(
+        ui.canvas.Pt.new(KICK_CX - 4.0, 229.0 + beater_dy),
+        ui.canvas.Pt.new(KICK_CX + 4.0, 229.0 + beater_dy),
+        beater_head,
+    )
+
+    // 4. Cylindrical drum shells (High Tom, Mid Tom, Floor Tom, Snare)
+    let th_dy = anim.drums[DRUM_TOM_HIGH].recoil.x * 4.5
+    draw_drum_shell(mut c, TOM_HI_CX, TOM_HI_CY + th_dy, TOM_HI_RX, TOM_HI_RY, 26.0, 5, shell_dark, shell_mid, shell_spec, 3)
+
+    let tm_dy = anim.drums[DRUM_TOM_MID].recoil.x * 4.5
+    draw_drum_shell(mut c, TOM_MID_CX, TOM_MID_CY + tm_dy, TOM_MID_RX, TOM_MID_RY, 28.0, 5, shell_dark, shell_mid, shell_spec, 3)
+
+    let tf_dy = anim.drums[DRUM_TOM_FLOOR].recoil.x * 5.0
+    draw_drum_shell(mut c, TOM_FLR_CX, TOM_FLR_CY + tf_dy, TOM_FLR_RX, TOM_FLR_RY, 46.0, 6, shell_dark, shell_mid, shell_spec, 4)
+
+    // Snare brushed chrome/steel shell
+    let sn_dy = anim.drums[DRUM_SNARE].recoil.x * 4.5
+    draw_drum_shell(
+        mut c,
+        SNARE_CX,
+        SNARE_CY + sn_dy,
+        SNARE_RX,
+        SNARE_RY,
+        24.0,
+        6,
+        ui.Color.srgb(68, 76, 92, 1.0),
+        ui.Color.srgb(154, 166, 188, 1.0),
+        ui.Color.srgb(232, 238, 248, 1.0),
+        4,
+    )
+}
+
+// ============================================================================
+// Layer 1A: 2.5D Drum Batter Heads, Hoops & Articulation Markings
+// ============================================================================
+
+/// Paints Layer 1A of the 2.5D drumkit: shaded drum heads with recoil scaling, chrome rims,
+/// kick drum resonant face/emblem, and snare articulation zones (center, ghost, rimshot, sidestick).
+@budget(max_heap_allocs: 0)
+pub fn paint_kit_drum_heads(anim: KitAnimationState, mut c: ui.canvas.Ctx) {
+    let head_ctr = ui.Color.srgb(240, 236, 224, 1.0)
+    let head_light = ui.Color.srgb(226, 220, 206, 1.0)
+    let head_dark = ui.Color.srgb(174, 168, 154, 1.0)
+    let flash_warm = ui.Color.srgb(255, 214, 150, 1.0)
+    let hoop_chrome = ui.canvas.StrokeStyle { width: 3.2, ink: ui.Color.srgb(206, 216, 232, 0.96) }
+    let hoop_inner = ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.srgb(104, 112, 128, 0.75) }
+
+    // 1. Kick drum front dark obsidian head + warm punch emblem (16 tris)
+    let kk = anim.drums[DRUM_KICK]
+    let k_cy = KICK_CY + kk.recoil.x * 4.0
+    let k_rx = (KICK_RX - 3.5) * (1.0 + kk.recoil.x * 0.04)
+    let k_ry = (KICK_RY - 3.5) * (1.0 + kk.recoil.x * 0.03)
+    let k_ctr = ui.Color.mix_srgb(ui.Color.srgb(42, 46, 58, 1.0), ui.Color.srgb(232, 92, 68, 1.0), kk.flash * 0.65)
+    let k_light = ui.Color.mix_srgb(ui.Color.srgb(52, 56, 70, 1.0), ui.Color.srgb(184, 72, 56, 1.0), kk.flash * 0.45)
+    let k_dark = ui.Color.srgb(22, 24, 32, 1.0)
+    draw_shaded_ellipse(mut c, KICK_CX, k_cy, k_rx, k_ry, 0.0, 16, k_ctr, k_light, k_dark)
+    draw_ellipse_ring(mut c, KICK_CX, k_cy, k_rx * 0.78, k_ry * 0.78, 0.0, 14, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(188, 72, 64, 0.65) })
+    // Kick port hole (lower-right acoustic mic port)
+    draw_ellipse_ring(mut c, KICK_CX + 26.0, k_cy + 16.0, 13.0, 11.0, 0.0, 10, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(164, 174, 192, 0.75) })
+
+    // 2. High Tom head (16 tris)
+    let th = anim.drums[DRUM_TOM_HIGH]
+    let th_cy = TOM_HI_CY + th.recoil.x * 5.0
+    let th_scale = 1.0 - th.recoil.x * 0.025
+    let th_ctr = ui.Color.mix_srgb(head_ctr, flash_warm, th.flash * 0.65)
+    draw_shaded_ellipse(mut c, TOM_HI_CX, th_cy, TOM_HI_RX * th_scale, TOM_HI_RY * th_scale, 0.0, 16, th_ctr, head_light, head_dark)
+    draw_ellipse_ring(mut c, TOM_HI_CX, th_cy, TOM_HI_RX * th_scale, TOM_HI_RY * th_scale, 0.0, 14, hoop_chrome)
+    draw_ellipse_ring(mut c, TOM_HI_CX, th_cy, TOM_HI_RX * 0.86 * th_scale, TOM_HI_RY * 0.86 * th_scale, 0.0, 12, hoop_inner)
+
+    // 3. Mid Tom head (16 tris)
+    let tm = anim.drums[DRUM_TOM_MID]
+    let tm_cy = TOM_MID_CY + tm.recoil.x * 5.0
+    let tm_scale = 1.0 - tm.recoil.x * 0.025
+    let tm_ctr = ui.Color.mix_srgb(head_ctr, flash_warm, tm.flash * 0.65)
+    draw_shaded_ellipse(mut c, TOM_MID_CX, tm_cy, TOM_MID_RX * tm_scale, TOM_MID_RY * tm_scale, 0.0, 16, tm_ctr, head_light, head_dark)
+    draw_ellipse_ring(mut c, TOM_MID_CX, tm_cy, TOM_MID_RX * tm_scale, TOM_MID_RY * tm_scale, 0.0, 14, hoop_chrome)
+    draw_ellipse_ring(mut c, TOM_MID_CX, tm_cy, TOM_MID_RX * 0.86 * tm_scale, TOM_MID_RY * 0.86 * tm_scale, 0.0, 12, hoop_inner)
+
+    // 4. Floor Tom head (16 tris)
+    let tf = anim.drums[DRUM_TOM_FLOOR]
+    let tf_cy = TOM_FLR_CY + tf.recoil.x * 5.5
+    let tf_scale = 1.0 - tf.recoil.x * 0.025
+    let tf_ctr = ui.Color.mix_srgb(head_ctr, flash_warm, tf.flash * 0.65)
+    draw_shaded_ellipse(mut c, TOM_FLR_CX, tf_cy, TOM_FLR_RX * tf_scale, TOM_FLR_RY * tf_scale, 0.0, 16, tf_ctr, head_light, head_dark)
+    draw_ellipse_ring(mut c, TOM_FLR_CX, tf_cy, TOM_FLR_RX * tf_scale, TOM_FLR_RY * tf_scale, 0.0, 14, hoop_chrome)
+    draw_ellipse_ring(mut c, TOM_FLR_CX, tf_cy, TOM_FLR_RX * 0.86 * tf_scale, TOM_FLR_RY * 0.86 * tf_scale, 0.0, 12, hoop_inner)
+
+    // 5. Snare coated white head + articulation zone cues (16 tris)
+    let sn = anim.drums[DRUM_SNARE]
+    let sn_cy = SNARE_CY + sn.recoil.x * 5.0
+    let sn_scale = 1.0 - sn.recoil.x * 0.025
+    let sn_ctr = ui.Color.mix_srgb(ui.Color.srgb(248, 245, 238, 1.0), flash_warm, sn.flash * 0.65)
+    let sn_light = ui.Color.srgb(234, 230, 222, 1.0)
+    let sn_dark = ui.Color.srgb(192, 186, 176, 1.0)
+    draw_shaded_ellipse(mut c, SNARE_CX, sn_cy, SNARE_RX * sn_scale, SNARE_RY * sn_scale, 0.0, 16, sn_ctr, sn_light, sn_dark)
+
+    // Center coated dot & ghost zone guide arc
+    draw_ellipse_ring(mut c, SNARE_CX, sn_cy, SNARE_RX * 0.50 * sn_scale, SNARE_RY * 0.50 * sn_scale, 0.0, 12, ui.canvas.StrokeStyle { width: 1.1, ink: ui.Color.srgb(168, 162, 152, 0.55) })
+    draw_ellipse_arc(mut c, SNARE_CX, sn_cy, SNARE_RX * 0.74 * sn_scale, SNARE_RY * 0.74 * sn_scale, 0.0, 0.25, PI_F32 - 0.25, 8, ui.canvas.StrokeStyle { width: 1.3, ink: ui.Color.srgb(142, 148, 168, 0.50), dash_period: 6.0, dash_duty: 0.5 })
+
+    // Rimshot metallic hoop highlight (right/upper rim) vs Sidestick wooden cross-stick accent (left rim)
+    let rim_col = if sn.flash > 0.05 && sn.hit_zone == SNARE_ZONE_RIMSHOT {
+        ui.Color.mix_srgb(ui.Color.srgb(218, 226, 240, 1.0), ui.Color.srgb(255, 164, 88, 1.0), sn.flash)
+    } else {
+        ui.Color.srgb(218, 226, 240, 0.96)
+    }
+    draw_ellipse_ring(mut c, SNARE_CX, sn_cy, SNARE_RX * sn_scale, SNARE_RY * sn_scale, 0.0, 16, ui.canvas.StrokeStyle { width: 3.6, ink: rim_col })
+
+    // Subtle wooden drumstick cue across left snare rim for Sidestick zone
+    let stick_col = if sn.flash > 0.05 && sn.hit_zone == SNARE_ZONE_SIDESTICK {
+        ui.Color.srgb(255, 220, 142, 1.0)
+    } else {
+        ui.Color.srgb(196, 152, 92, 0.90)
+    }
+    c.line(
+        ui.canvas.Pt.new(SNARE_CX - 66.0 * sn_scale, sn_cy - 6.0),
+        ui.canvas.Pt.new(SNARE_CX - 46.0 * sn_scale, sn_cy + 20.0),
+        ui.canvas.StrokeStyle { width: 3.4, ink: stick_col, caps: ui.CAP_ROUND },
+    )
+}
+
+// ============================================================================
+// Layer 1B: 2.5D Lathed Bronze Cymbals (Animated Wobble, Hi-Hat Lift & Bell)
+// ============================================================================
+
+/// Paints Layer 1B of the 2.5D drumkit: all cymbals with anisotropic bronze shading,
+/// lathe grooves, spring-driven angular wobble, hi-hat top-cymbal lift gap, and ride bell dome.
+@budget(max_heap_allocs: 0)
+pub fn paint_kit_cymbals(anim: KitAnimationState, mut c: ui.canvas.Ctx) {
+    let brz_dark = ui.Color.srgb(138, 102, 42, 1.0)
+    let brz_mid = ui.Color.srgb(206, 164, 78, 1.0)
+    let brz_bright = ui.Color.srgb(250, 224, 142, 1.0)
+
+    let china_dark = ui.Color.srgb(124, 86, 38, 1.0)
+    let china_mid = ui.Color.srgb(192, 142, 68, 1.0)
+    let china_bright = ui.Color.srgb(244, 206, 126, 1.0)
+
+    let lathe_st = ui.canvas.StrokeStyle { width: 0.9, ink: ui.Color.srgb(96, 70, 28, 0.42) }
+    let edge_st = ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.srgb(255, 232, 164, 0.72) }
+    let wing_st = ui.canvas.StrokeStyle { width: 4.5, ink: ui.Color.srgb(220, 226, 238, 0.95), caps: ui.CAP_ROUND }
+
+    // 1. Hi-Hat Bottom Cymbal (fixed) + Top Cymbal (lifts visibly on Open / HalfOpen!)
+    let hh = anim.cymbals[CYM_HIHAT]
+    let hh_tilt = hh.wobble.x * 0.14
+    let hh_lift_px = audio.clamp_f32(anim.hh_lift.x, 0.0, 1.2) * 13.0
+
+    // Bottom cymbal (slightly darker bronze, sits below top cymbal)
+    draw_cymbal_disc(
+        mut c,
+        HH_CX,
+        HH_CY + 5.0,
+        HH_RX,
+        HH_RY,
+        0.0,
+        hh.shimmer * 0.35,
+        hh.shimmer_phase,
+        12,
+        ui.Color.srgb(104, 76, 30, 1.0),
+        ui.Color.srgb(154, 118, 52, 1.0),
+        ui.Color.srgb(198, 162, 86, 1.0),
+    )
+
+    // Visible chrome pull rod between bottom and lifted top cymbal when open/half-open
+    if hh_lift_px > 1.0 {
+        c.line(
+            ui.canvas.Pt.new(HH_CX, HH_CY + 5.0),
+            ui.canvas.Pt.new(HH_CX, HH_CY - hh_lift_px),
+            ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(196, 206, 224, 0.92) },
+        )
+    }
+
+    // Top hi-hat cymbal
+    let hh_top_y = HH_CY - hh_lift_px
+    draw_cymbal_disc(mut c, HH_CX, hh_top_y, HH_RX, HH_RY, hh_tilt, hh.shimmer, hh.shimmer_phase, 14, brz_dark, brz_mid, brz_bright)
+    draw_ellipse_ring(mut c, HH_CX, hh_top_y, HH_RX, HH_RY, hh_tilt, 14, edge_st)
+    draw_ellipse_ring(mut c, HH_CX, hh_top_y, HH_RX * 0.56, HH_RY * 0.56, hh_tilt, 10, lathe_st)
+    draw_ellipse_ring(mut c, HH_CX, hh_top_y, HH_RX * 0.82, HH_RY * 0.82, hh_tilt, 10, lathe_st)
+    // Chrome hi-hat clutch
+    c.line(ui.canvas.Pt.new(HH_CX, hh_top_y - 10.0), ui.canvas.Pt.new(HH_CX, hh_top_y + 1.0), wing_st)
+
+    // 2. Crash 1 (upper left, 14 tris)
+    let c1 = anim.cymbals[CYM_CRASH1]
+    let c1_tilt = c1.wobble.x * 0.22
+    let c1_ry = CRASH1_RY * (1.0 - c1.wobble.x.abs() * 0.10)
+    draw_cymbal_disc(mut c, CRASH1_CX, CRASH1_CY, CRASH1_RX, c1_ry, c1_tilt, c1.shimmer, c1.shimmer_phase, 14, brz_dark, brz_mid, brz_bright)
+    draw_ellipse_ring(mut c, CRASH1_CX, CRASH1_CY, CRASH1_RX, c1_ry, c1_tilt, 14, edge_st)
+    draw_ellipse_ring(mut c, CRASH1_CX, CRASH1_CY, CRASH1_RX * 0.62, c1_ry * 0.62, c1_tilt, 10, lathe_st)
+    draw_ellipse_ring(mut c, CRASH1_CX, CRASH1_CY, CRASH1_RX * 0.24, c1_ry * 0.24, c1_tilt, 8, edge_st)
+    c.line(ui.canvas.Pt.new(CRASH1_CX, CRASH1_CY - 4.0), ui.canvas.Pt.new(CRASH1_CX, CRASH1_CY + 1.0), wing_st)
+
+    // 3. Splash (compact bright cymbal, 12 tris)
+    let sp = anim.cymbals[CYM_SPLASH]
+    let sp_tilt = sp.wobble.x * 0.26
+    let sp_ry = SPLASH_RY * (1.0 - sp.wobble.x.abs() * 0.12)
+    draw_cymbal_disc(mut c, SPLASH_CX, SPLASH_CY, SPLASH_RX, sp_ry, sp_tilt, sp.shimmer, sp.shimmer_phase, 12, brz_dark, brz_mid, brz_bright)
+    draw_ellipse_ring(mut c, SPLASH_CX, SPLASH_CY, SPLASH_RX, sp_ry, sp_tilt, 12, edge_st)
+    c.line(ui.canvas.Pt.new(SPLASH_CX, SPLASH_CY - 3.0), ui.canvas.Pt.new(SPLASH_CX, SPLASH_CY + 1.0), wing_st)
+
+    // 4. Crash 2 (upper right, 14 tris)
+    let c2 = anim.cymbals[CYM_CRASH2]
+    let c2_tilt = c2.wobble.x * 0.22
+    let c2_ry = CRASH2_RY * (1.0 - c2.wobble.x.abs() * 0.10)
+    draw_cymbal_disc(mut c, CRASH2_CX, CRASH2_CY, CRASH2_RX, c2_ry, c2_tilt, c2.shimmer, c2.shimmer_phase, 14, brz_dark, brz_mid, brz_bright)
+    draw_ellipse_ring(mut c, CRASH2_CX, CRASH2_CY, CRASH2_RX, c2_ry, c2_tilt, 14, edge_st)
+    draw_ellipse_ring(mut c, CRASH2_CX, CRASH2_CY, CRASH2_RX * 0.62, c2_ry * 0.62, c2_tilt, 10, lathe_st)
+    draw_ellipse_ring(mut c, CRASH2_CX, CRASH2_CY, CRASH2_RX * 0.24, c2_ry * 0.24, c2_tilt, 8, edge_st)
+    c.line(ui.canvas.Pt.new(CRASH2_CX, CRASH2_CY - 4.0), ui.canvas.Pt.new(CRASH2_CX, CRASH2_CY + 1.0), wing_st)
+
+    // 5. China (far right upturned-lip china cymbal, 14 tris)
+    let ch = anim.cymbals[CYM_CHINA]
+    let ch_tilt = ch.wobble.x * 0.24
+    let ch_ry = CHINA_RY * (1.0 - ch.wobble.x.abs() * 0.11)
+    draw_cymbal_disc(mut c, CHINA_CX, CHINA_CY, CHINA_RX, ch_ry, ch_tilt, ch.shimmer, ch.shimmer_phase, 14, china_dark, china_mid, china_bright)
+    draw_ellipse_ring(mut c, CHINA_CX, CHINA_CY, CHINA_RX, ch_ry, ch_tilt, 14, ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.srgb(248, 214, 134, 0.85) })
+    draw_ellipse_ring(mut c, CHINA_CX, CHINA_CY, CHINA_RX * 0.72, ch_ry * 0.72, ch_tilt, 10, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(92, 62, 24, 0.68) })
+    c.line(ui.canvas.Pt.new(CHINA_CX, CHINA_CY - 4.0), ui.canvas.Pt.new(CHINA_CX, CHINA_CY + 1.0), wing_st)
+
+    // 6. Ride Bow (14 tris) + Distinct Raised Ride Bell Dome (10 tris)
+    let rd = anim.cymbals[CYM_RIDE]
+    let rd_tilt = rd.wobble.x * 0.14
+    let rd_ry = RIDE_RY * (1.0 - rd.wobble.x.abs() * 0.08)
+    draw_cymbal_disc(mut c, RIDE_CX, RIDE_CY, RIDE_RX, rd_ry, rd_tilt, rd.shimmer, rd.shimmer_phase, 14, brz_dark, brz_mid, brz_bright)
+    draw_ellipse_ring(mut c, RIDE_CX, RIDE_CY, RIDE_RX, rd_ry, rd_tilt, 14, edge_st)
+    draw_ellipse_ring(mut c, RIDE_CX, RIDE_CY, RIDE_RX * 0.68, rd_ry * 0.68, rd_tilt, 10, lathe_st)
+
+    // Raised Ride Bell dome
+    let bell_hi = ui.Color.mix_srgb(ui.Color.srgb(252, 228, 152, 1.0), ui.Color.srgb(255, 250, 224, 1.0), rd.bell_flash)
+    let bell_mid = ui.Color.mix_srgb(ui.Color.srgb(218, 178, 88, 1.0), ui.Color.srgb(255, 232, 148, 1.0), rd.bell_flash * 0.7)
+    draw_shaded_ellipse(mut c, RIDE_CX, RIDE_CY - 2.0, RIDE_RX * 0.34, rd_ry * 0.36, rd_tilt, 10, bell_hi, bell_mid, brz_dark)
+    draw_ellipse_ring(mut c, RIDE_CX, RIDE_CY - 2.0, RIDE_RX * 0.34, rd_ry * 0.36, rd_tilt, 10, ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.srgb(255, 238, 178, 0.85) })
+    c.line(ui.canvas.Pt.new(RIDE_CX, RIDE_CY - 6.0), ui.canvas.Pt.new(RIDE_CX, RIDE_CY - 1.0), wing_st)
+}
+
+// ============================================================================
+// Layer 2: Dynamic Hit Ripples, Cymbal Shimmer Arcs & Hover Highlight
+// ============================================================================
+
+priv fn draw_drum_ripple(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    d: DrumBodyAnim,
+    tint: ui.Color,
+) {
+    if d.ripple_progress >= 1.0 || d.ripple_intensity <= 0.01 {
+        return
+    }
+    let p = audio.clamp_f32(d.ripple_progress, 0.0, 1.0)
+    let fade = (1.0 - p) * (1.0 - p) * d.ripple_intensity
+    let r_scale = 0.22 + p * 0.92
+    let st1 = ui.canvas.StrokeStyle {
+        width: 2.6 * (1.0 - p * 0.55) + 0.8,
+        ink: tint.with_alpha(audio.clamp_f32(fade * 0.90, 0.0, 1.0)),
+    }
+    draw_ellipse_ring(mut c, cx, cy, rx * r_scale, ry * r_scale, 0.0, 14, st1)
+
+    if p > 0.16 {
+        let p2 = audio.clamp_f32((p - 0.16) / 0.84, 0.0, 1.0)
+        let fade2 = (1.0 - p2) * (1.0 - p2) * d.ripple_intensity * 0.6
+        let r2 = 0.16 + p2 * 0.78
+        let st2 = ui.canvas.StrokeStyle {
+            width: 1.6,
+            ink: tint.with_alpha(audio.clamp_f32(fade2, 0.0, 1.0)),
+        }
+        draw_ellipse_ring(mut c, cx, cy, rx * r2, ry * r2, 0.0, 12, st2)
+    }
+}
+
+priv fn draw_cymbal_shimmer(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    tilt: f32,
+    cym: CymbalAnim,
+) {
+    if cym.shimmer <= 0.02 {
+        return
+    }
+    let alpha = audio.clamp_f32(cym.shimmer * 0.88, 0.0, 0.92)
+    let glint = ui.canvas.StrokeStyle {
+        width: 2.8,
+        ink: ui.Color.srgb(255, 244, 192, alpha),
+        caps: ui.CAP_ROUND,
+    }
+    let a0 = cym.shimmer_phase
+    draw_ellipse_arc(mut c, cx, cy, rx * 0.88, ry * 0.88, tilt, a0, a0 + 1.15, 6, glint)
+    draw_ellipse_arc(mut c, cx, cy, rx * 0.88, ry * 0.88, tilt, a0 + PI_F32, a0 + PI_F32 + 1.15, 6, glint)
+}
+
+/// Paints Layer 2 of the 2.5D drumkit: velocity-scaled expanding drum head ripples,
+/// rotating cymbal shimmer glints, snare/ride zone flashes, and hovered piece cue.
+@budget(max_heap_allocs: 0)
+pub fn paint_kit_fx_overlay(
+    anim: KitAnimationState,
+    hovered: Option<bloodykit.kit.DrumPiece>,
+    mut c: ui.canvas.Ctx,
+) {
+    // 1. Expanding head ripples on struck drums
+    let kick_dy = anim.drums[DRUM_KICK].recoil.x * 4.0
+    draw_drum_ripple(mut c, KICK_CX, KICK_CY + kick_dy, KICK_RX, KICK_RY, anim.drums[DRUM_KICK], ui.Color.srgb(255, 118, 86, 1.0))
+
+    let sn = anim.drums[DRUM_SNARE]
+    let sn_dy = sn.recoil.x * 5.0
+    let sn_tint = if sn.hit_zone == SNARE_ZONE_RIMSHOT {
+        ui.Color.srgb(255, 168, 72, 1.0)
+    } else if sn.hit_zone == SNARE_ZONE_SIDESTICK {
+        ui.Color.srgb(246, 206, 118, 1.0)
+    } else if sn.hit_zone == SNARE_ZONE_GHOST {
+        ui.Color.srgb(156, 214, 255, 1.0)
+    } else {
+        ui.Color.srgb(255, 226, 152, 1.0)
+    }
+    draw_drum_ripple(mut c, SNARE_CX, SNARE_CY + sn_dy, SNARE_RX, SNARE_RY, sn, sn_tint)
+
+    draw_drum_ripple(mut c, TOM_HI_CX, TOM_HI_CY + anim.drums[DRUM_TOM_HIGH].recoil.x * 5.0, TOM_HI_RX, TOM_HI_RY, anim.drums[DRUM_TOM_HIGH], ui.Color.srgb(255, 186, 116, 1.0))
+    draw_drum_ripple(mut c, TOM_MID_CX, TOM_MID_CY + anim.drums[DRUM_TOM_MID].recoil.x * 5.0, TOM_MID_RX, TOM_MID_RY, anim.drums[DRUM_TOM_MID], ui.Color.srgb(255, 186, 116, 1.0))
+    draw_drum_ripple(mut c, TOM_FLR_CX, TOM_FLR_CY + anim.drums[DRUM_TOM_FLOOR].recoil.x * 5.5, TOM_FLR_RX, TOM_FLR_RY, anim.drums[DRUM_TOM_FLOOR], ui.Color.srgb(255, 164, 98, 1.0))
+
+    // 2. Shimmering glint arcs on struck cymbals
+    let hh_lift_px = audio.clamp_f32(anim.hh_lift.x, 0.0, 1.2) * 13.0
+    draw_cymbal_shimmer(mut c, HH_CX, HH_CY - hh_lift_px, HH_RX, HH_RY, anim.cymbals[CYM_HIHAT].wobble.x * 0.14, anim.cymbals[CYM_HIHAT])
+    draw_cymbal_shimmer(mut c, CRASH1_CX, CRASH1_CY, CRASH1_RX, CRASH1_RY, anim.cymbals[CYM_CRASH1].wobble.x * 0.22, anim.cymbals[CYM_CRASH1])
+    draw_cymbal_shimmer(mut c, SPLASH_CX, SPLASH_CY, SPLASH_RX, SPLASH_RY, anim.cymbals[CYM_SPLASH].wobble.x * 0.26, anim.cymbals[CYM_SPLASH])
+    draw_cymbal_shimmer(mut c, CRASH2_CX, CRASH2_CY, CRASH2_RX, CRASH2_RY, anim.cymbals[CYM_CRASH2].wobble.x * 0.22, anim.cymbals[CYM_CRASH2])
+    draw_cymbal_shimmer(mut c, CHINA_CX, CHINA_CY, CHINA_RX, CHINA_RY, anim.cymbals[CYM_CHINA].wobble.x * 0.24, anim.cymbals[CYM_CHINA])
+    draw_cymbal_shimmer(mut c, RIDE_CX, RIDE_CY, RIDE_RX, RIDE_RY, anim.cymbals[CYM_RIDE].wobble.x * 0.14, anim.cymbals[CYM_RIDE])
+
+    // 3. Hover ring highlight on hovered piece
+    if hovered is .Some(hp) {
+        let hover_st = ui.canvas.StrokeStyle {
+            width: 2.2,
+            ink: ui.Color.srgb(112, 208, 255, 0.85),
+            caps: ui.CAP_ROUND,
+        }
+        match hp {
+            .Kick => draw_ellipse_ring(mut c, KICK_CX, KICK_CY, KICK_RX + 3.0, KICK_RY + 3.0, 0.0, 14, hover_st)
+            .SnareCenter => draw_ellipse_ring(mut c, SNARE_CX, SNARE_CY, SNARE_RX * 0.52, SNARE_RY * 0.52, 0.0, 12, hover_st)
+            .SnareGhost => draw_ellipse_arc(mut c, SNARE_CX, SNARE_CY, SNARE_RX * 0.74, SNARE_RY * 0.74, 0.0, 0.12, PI_F32 - 0.12, 8, hover_st)
+            .SnareSidestick => draw_ellipse_arc(mut c, SNARE_CX, SNARE_CY, SNARE_RX + 3.0, SNARE_RY + 3.0, 0.0, PI_F32 * 0.65, PI_F32 * 1.35, 8, hover_st)
+            .SnareRimshot => draw_ellipse_arc(mut c, SNARE_CX, SNARE_CY, SNARE_RX + 3.0, SNARE_RY + 3.0, 0.0, -PI_F32 * 0.45, PI_F32 * 0.45, 8, hover_st)
+            .HhClosed => draw_ellipse_ring(mut c, HH_CX, HH_CY - hh_lift_px, HH_RX * 0.56, HH_RY * 0.56, 0.0, 12, hover_st)
+            .HhHalfOpen => draw_ellipse_ring(mut c, HH_CX, HH_CY - hh_lift_px, HH_RX * 0.82, HH_RY * 0.82, 0.0, 12, hover_st)
+            .HhOpen => draw_ellipse_ring(mut c, HH_CX, HH_CY - hh_lift_px, HH_RX + 3.0, HH_RY + 3.0, 0.0, 14, hover_st)
+            .HhPedal => {
+                c.line(ui.canvas.Pt.new(HH_PEDAL_CX - 22.0, 224.0), ui.canvas.Pt.new(HH_PEDAL_CX + 22.0, 224.0), hover_st)
+                c.line(ui.canvas.Pt.new(HH_PEDAL_CX + 22.0, 224.0), ui.canvas.Pt.new(HH_PEDAL_CX + 22.0, 268.0), hover_st)
+                c.line(ui.canvas.Pt.new(HH_PEDAL_CX + 22.0, 268.0), ui.canvas.Pt.new(HH_PEDAL_CX - 22.0, 268.0), hover_st)
+                c.line(ui.canvas.Pt.new(HH_PEDAL_CX - 22.0, 268.0), ui.canvas.Pt.new(HH_PEDAL_CX - 22.0, 224.0), hover_st)
+            }
+            .TomHigh => draw_ellipse_ring(mut c, TOM_HI_CX, TOM_HI_CY, TOM_HI_RX + 3.0, TOM_HI_RY + 3.0, 0.0, 14, hover_st)
+            .TomMid => draw_ellipse_ring(mut c, TOM_MID_CX, TOM_MID_CY, TOM_MID_RX + 3.0, TOM_MID_RY + 3.0, 0.0, 14, hover_st)
+            .TomFloor => draw_ellipse_ring(mut c, TOM_FLR_CX, TOM_FLR_CY, TOM_FLR_RX + 3.0, TOM_FLR_RY + 3.0, 0.0, 14, hover_st)
+            .RideBell => draw_ellipse_ring(mut c, RIDE_CX, RIDE_CY - 2.0, RIDE_RX * 0.36, RIDE_RY * 0.38, 0.0, 10, hover_st)
+            .RideBow => draw_ellipse_ring(mut c, RIDE_CX, RIDE_CY, RIDE_RX + 3.0, RIDE_RY + 3.0, 0.0, 14, hover_st)
+            .Crash1 => draw_ellipse_ring(mut c, CRASH1_CX, CRASH1_CY, CRASH1_RX + 3.0, CRASH1_RY + 3.0, 0.0, 14, hover_st)
+            .Crash2 => draw_ellipse_ring(mut c, CRASH2_CX, CRASH2_CY, CRASH2_RX + 3.0, CRASH2_RY + 3.0, 0.0, 14, hover_st)
+            .China => draw_ellipse_ring(mut c, CHINA_CX, CHINA_CY, CHINA_RX + 3.0, CHINA_RY + 3.0, 0.0, 14, hover_st)
+            .Splash => draw_ellipse_ring(mut c, SPLASH_CX, SPLASH_CY, SPLASH_RX + 3.0, SPLASH_RY + 3.0, 0.0, 12, hover_st)
+        }
+    }
+}
+
+// ============================================================================
+// Live Input Level Meter Canvas (RMS Bar + Decaying Peak-Hold + Clip LED)
+// ============================================================================
+
+/// Paints the live input level meter on a compact `ui.canvas.Ctx`:
+/// dark recessed track, segmented/color-zoned RMS fill (green -> amber -> red),
+/// bright decaying peak-hold marker, and clipping indicator LED on the right.
+@budget(max_heap_allocs: 0)
+pub fn paint_input_meter(m: InputMeterState, mut c: ui.canvas.Ctx) {
+    let bar_x0: f32 = 2.0
+    let bar_w: f32 = METER_CANVAS_W - 26.0
+    let bar_y0: f32 = 4.0
+    let bar_y1: f32 = METER_CANVAS_H - 4.0
+    let bar_ym: f32 = (bar_y0 + bar_y1) * 0.5
+
+    // Dark meter track background
+    let track_bg = ui.Color.srgb(20, 23, 30, 1.0)
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(bar_x0, bar_y0),
+        ui.canvas.Pt.new(bar_x0 + bar_w, bar_y0),
+        ui.canvas.Pt.new(bar_x0 + bar_w, bar_y1),
+        ui.canvas.Pt.new(bar_x0, bar_y1),
+        track_bg,
+        track_bg,
+        track_bg,
+        track_bg,
+    )
+
+    // Color-zoned RMS fill: 0..0.70 emerald green, 0.70..0.90 amber, 0.90..1.0 red
+    let rms = audio.clamp_f32(m.rms_norm, 0.0, 1.0)
+    if rms > 0.004 {
+        let g_end = if rms < 0.70 { rms } else { 0.70 }
+        let gx1 = bar_x0 + bar_w * g_end
+        let c_g0 = ui.Color.srgb(42, 190, 110, 1.0)
+        let c_g1 = ui.Color.srgb(96, 228, 132, 1.0)
+        draw_quad_shaded(
+            mut c,
+            ui.canvas.Pt.new(bar_x0, bar_y0 + 1.5),
+            ui.canvas.Pt.new(gx1, bar_y0 + 1.5),
+            ui.canvas.Pt.new(gx1, bar_y1 - 1.5),
+            ui.canvas.Pt.new(bar_x0, bar_y1 - 1.5),
+            c_g0,
+            c_g1,
+            c_g1,
+            c_g0,
+        )
+
+        if rms > 0.70 {
+            let y_end = if rms < 0.90 { rms } else { 0.90 }
+            let yx0 = bar_x0 + bar_w * 0.70
+            let yx1 = bar_x0 + bar_w * y_end
+            let c_y = ui.Color.srgb(242, 192, 62, 1.0)
+            draw_quad_shaded(
+                mut c,
+                ui.canvas.Pt.new(yx0, bar_y0 + 1.5),
+                ui.canvas.Pt.new(yx1, bar_y0 + 1.5),
+                ui.canvas.Pt.new(yx1, bar_y1 - 1.5),
+                ui.canvas.Pt.new(yx0, bar_y1 - 1.5),
+                c_y,
+                c_y,
+                c_y,
+                c_y,
+            )
+        }
+
+        if rms > 0.90 {
+            let rx0 = bar_x0 + bar_w * 0.90
+            let rx1 = bar_x0 + bar_w * rms
+            let c_r = ui.Color.srgb(246, 76, 72, 1.0)
+            draw_quad_shaded(
+                mut c,
+                ui.canvas.Pt.new(rx0, bar_y0 + 1.5),
+                ui.canvas.Pt.new(rx1, bar_y0 + 1.5),
+                ui.canvas.Pt.new(rx1, bar_y1 - 1.5),
+                ui.canvas.Pt.new(rx0, bar_y1 - 1.5),
+                c_r,
+                c_r,
+                c_r,
+                c_r,
+            )
+        }
+    }
+
+    // Subtle dB tick marks (-48, -36, -24, -12, -6 dB)
+    let tick_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(16, 18, 24, 0.75) }
+    let ticks: [f32; 5] = [0.20, 0.40, 0.60, 0.80, 0.90]
+    for tf in ticks {
+        let tx = bar_x0 + bar_w * tf
+        c.line(ui.canvas.Pt.new(tx, bar_y0), ui.canvas.Pt.new(tx, bar_y1), tick_st)
+    }
+
+    // Decaying peak-hold marker
+    let ph = audio.clamp_f32(m.peak_hold_norm, 0.0, 1.0)
+    if ph > 0.008 {
+        let px = bar_x0 + bar_w * ph
+        let pcol = if ph >= 0.92 {
+            ui.Color.srgb(255, 112, 96, 1.0)
+        } else if ph >= 0.70 {
+            ui.Color.srgb(255, 224, 118, 1.0)
+        } else {
+            ui.Color.srgb(236, 246, 255, 0.96)
+        }
+        c.line(
+            ui.canvas.Pt.new(px, bar_y0 + 1.0),
+            ui.canvas.Pt.new(px, bar_y1 - 1.0),
+            ui.canvas.StrokeStyle { width: 2.5, ink: pcol, caps: ui.CAP_ROUND },
+        )
+    }
+
+    // Clip LED on right end
+    let led_x0 = bar_x0 + bar_w + 5.0
+    let led_x1 = METER_CANVAS_W - 2.0
+    let led_col = if m.clipping {
+        ui.Color.srgb(255, 64, 60, 1.0)
+    } else if m.signal_present {
+        ui.Color.srgb(44, 72, 56, 1.0)
+    } else {
+        ui.Color.srgb(38, 42, 52, 1.0)
+    }
+    draw_quad_shaded(
+        mut c,
+        ui.canvas.Pt.new(led_x0, bar_y0 + 1.0),
+        ui.canvas.Pt.new(led_x1, bar_y0 + 1.0),
+        ui.canvas.Pt.new(led_x1, bar_y1 - 1.0),
+        ui.canvas.Pt.new(led_x0, bar_y1 - 1.0),
+        led_col,
+        led_col,
+        led_col,
+        led_col,
+    )
+    let _ = bar_ym
+}

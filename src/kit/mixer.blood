@@ -78,6 +78,27 @@ pub fn Sampler.choking_voice_count(s: Sampler) -> u64 {
     n
 }
 
+/// Replaces `s.kit` between render blocks with zero heap allocations and returns the previous
+/// `DrumKit` so the caller can retire/drop its sample buffers off the audio thread.
+/// Clears active voices and round-robin cursors so no voice can reference stale layer/sample
+/// indices in the newly installed kit. If `new_kit` is malformed (`pieces.len() != PIECE_COUNT`),
+/// returns `new_kit` untouched and leaves the current kit active.
+pub fn Sampler.swap_kit(mut s: Sampler, move new_kit: DrumKit) -> DrumKit {
+    if new_kit.pieces.len() != PIECE_COUNT {
+        return new_kit
+    }
+    for i in 0..s.voices.len() {
+        s.voices[i].active = false
+        s.voices[i].choking = false
+        s.voices[i].cursor = 0
+        s.voices[i].delay_frames = 0
+    }
+    for i in 0..s.rr_cursors.len() {
+        s.rr_cursors[i] = 0
+    }
+    std.mem.replace(mut s.kit, move new_kit)
+}
+
 /// Initiates a smooth click-free choke fade-out on all active voices whose `choke_group`
 /// matches `group_mask`, starting after `delay_frames` samples.
 pub fn Sampler.choke_mask_at(mut s: Sampler, group_mask: u32, delay_frames: u32) {

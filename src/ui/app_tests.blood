@@ -286,3 +286,308 @@ test "single-device cycling does not reconfigure and sync_devices detects unplug
     let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
     assert shell.presented >= 1
 }
+
+test "headless 2.5D canvas pointer clicks hit-test drum pieces and enqueue HitEventRing events" {
+    let devices = sample_mock_devices()
+    let status = bloodykit.audio_io.StreamStatus {
+        running: true,
+        input_active: true,
+        output_active: true,
+        sample_rate: 48000,
+        buffer_frames: 128,
+        input_peak: 0.25f32,
+        input_rms: 0.12f32,
+        input_signal_present: true,
+    }
+    let state = UiState.from_devices(devices, move status, "BloodyKit Synth (Built-in)")
+    let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let event_ring = bloodykit.audio_io.HitEventRing.new(64)
+    let telemetry_ring = bloodykit.audio_io.TelemetryRing.new(64)
+
+    let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+    let .Some(stage_rect) = scene.rect_of(kit_stage_id()) else { assert false; return }
+    assert (stage_rect.w - KIT_CANVAS_W).abs() < 1.0f32
+    assert (stage_rect.h - KIT_CANVAS_H).abs() < 1.0f32
+
+    // Click representative pieces across all drums, snare zones, hi-hat states/pedal, ride bell/bow, and cymbals
+    let canvas_pieces: [bloodykit.kit.DrumPiece; 10] = [
+        .Kick,
+        .SnareCenter,
+        .SnareRimshot,
+        .SnareSidestick,
+        .SnareGhost,
+        .HhOpen,
+        .HhPedal,
+        .RideBell,
+        .Crash1,
+        .China,
+    ]
+    for p in canvas_pieces {
+        let local = piece_canvas_target(p)
+        let wx = stage_rect.x + local.x
+        let wy = stage_rect.y + local.y
+
+        // Hover updates hovered_piece
+        scene.input_with(
+            mut state,
+            ui.Input.Move { x: wx, y: wy },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let _ = update_state(mut s, move msg, mut cmds)
+                cmds
+            },
+        )
+        assert state.hovered_piece is .Some(hp) && hp == p
+
+        // Pointer Down triggers CanvasHit -> HitEventRing
+        scene.input_with(
+            mut state,
+            ui.Input.Down { x: wx, y: wy },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let action = update_state(mut s, move msg, mut cmds)
+                if action is .TriggerHit { piece, velocity } {
+                    assert piece == p
+                    assert event_ring.try_push(bloodykit.audio_io.DrumHitEvent {
+                        piece,
+                        velocity,
+                        sample_offset: 0,
+                    })
+                }
+                cmds
+            },
+        )
+        scene.input_with(
+            mut state,
+            ui.Input.Up { x: wx, y: wy },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let _ = update_state(mut s, move msg, mut cmds)
+                cmds
+            },
+        )
+    }
+
+    assert event_ring.len() == 10
+
+    // Moving to empty background clears hover state
+    scene.input_with(
+        mut state,
+        ui.Input.Move { x: stage_rect.x + 4.0, y: stage_rect.y + 4.0 },
+        { s, mut v => draw_view(s, mut v) },
+        { mut s, move msg, move cmds =>
+            let _ = update_state(mut s, move msg, mut cmds)
+            cmds
+        },
+    )
+    assert state.hovered_piece is .None
+
+    // Render all 10 canvas hits through Sampler -> TelemetryRing -> UiState.record_telemetry -> animations
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix_buf: Vec<f32> = Vec.filled(256, 0.0f32)
+    assert bloodykit.audio_io.render_block_with_rings(mut sampler, event_ring, telemetry_ring, mut mix_buf, 128) == 10
+    while telemetry_ring.try_pop() is .Some(tel) {
+        state.record_telemetry(tel)
+    }
+    assert state.total_hits == 10
+    assert state.anim.drums[DRUM_KICK].recoil.x > 0.0f32
+    assert state.anim.cymbals[CYM_CRASH1].shimmer > 0.0f32
+    assert state.anim.hh_state == .Closed
+
+    // Step animation and re-render cleanly
+    state.step_frame(FRAME_DT_S)
+    let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+    assert shell.presented >= 2
+}
+
+test "headless transport bar, time signature, and style override pills transition state cleanly" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let state = UiState.from_devices(
+            sample_mock_devices(),
+            bloodykit.audio_io.StreamStatus { running: true, sample_rate: 48000, buffer_frames: 128 },
+            "BloodyKit Synth (Built-in)",
+        )
+        assert state.play_along == .Idle
+        assert state.bpm is .None
+        assert state.time_sig == .FourFour
+        assert state.style_override == .Auto
+
+        let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
+        let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
+
+        // Toggle Play Along: Idle -> Listening
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: play_along_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let _ = update_state(mut s, move msg, mut cmds)
+                cmds
+            },
+        )
+        assert state.play_along == .Listening
+
+        // Phase 3/4 scaffold transitions: PlayingAlong with BPM -> AutoStop -> Stop resets to Idle
+        state.set_play_along_state(.PlayingAlong)
+        state.bpm = .Some(124.5f32)
+        let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
+        state.set_play_along_state(.AutoStop)
+        let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
+
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: play_along_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let _ = update_state(mut s, move msg, mut cmds)
+                cmds
+            },
+        )
+        assert state.play_along == .Idle
+        assert state.bpm is .None
+
+        // Select time signatures: 3/4, 6/8, 4/4
+        for ts in ALL_TIME_SIGNATURES {
+            scene.input_with(
+                mut state,
+                ui.Input.Activate { id: meter_pill_id(ts) },
+                { s, mut v => draw_view(s, mut v) },
+                { mut s, move msg, move cmds =>
+                    let _ = update_state(mut s, move msg, mut cmds)
+                    cmds
+                },
+            )
+            assert state.time_sig == ts
+        }
+
+        // Select every manual style override pill
+        for st_opt in ALL_STYLE_OVERRIDES {
+            scene.input_with(
+                mut state,
+                ui.Input.Activate { id: style_pill_id(st_opt) },
+                { s, mut v => draw_view(s, mut v) },
+                { mut s, move msg, move cmds =>
+                    let _ = update_state(mut s, move msg, mut cmds)
+                    cmds
+                },
+            )
+            assert state.style_override == st_opt
+        }
+
+        let kind = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
+        assert !(kind is .Idle)
+    }
+}
+
+test "kit folder picker, direct kit loader, error handling, and built-in synth reset work cleanly" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bk_phase2_kit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Write a tiny valid 48 kHz stereo WAV file and kit.json manifest into tmp
+        let tmp_dir = tmp.path()
+        let samples_dir = std.path.join(tmp_dir, "samples")
+        std.sys.Fs.make_dir_all(samples_dir)?
+        let samples: Vec<f32> = Vec.with_capacity(512)
+        for _ in 0u64..256 {
+            samples.push(0.5f32)
+            samples.push(0.5f32)
+        }
+        let wav_bytes = audio.encode_wav_i16(audio.Buffer { sample_rate: 48000, samples })?
+        std.sys.Fs.write(std.path.join(samples_dir, "kick.wav"), wav_bytes)?
+
+        let manifest = """
+        {
+          "schema_version": 1,
+          "name": "Phase 2 Studio Kit",
+          "pieces": {
+            "kick": {
+              "layers": [
+                { "min_velocity": 0.0, "max_velocity": 1.0, "samples": ["samples/kick.wav"] }
+              ]
+            }
+          }
+        }
+        """
+        std.sys.write_text(std.path.join(tmp_dir, "kit.json"), manifest)?
+
+        let state = UiState.from_devices(
+            sample_mock_devices(),
+            bloodykit.audio_io.StreamStatus { running: true, sample_rate: 48000, buffer_frames: 128 },
+            "BloodyKit Synth (Built-in)",
+        )
+        let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move kit_swap)
+
+        let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+
+        // 1. Clicking Load Kit when user cancels dialog leaves kit untouched with no error
+        let saw_browse = Atomic.new(false)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: kit_button_id("load_kit_btn") },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                if update_state(mut s, move msg, mut cmds) == .BrowseKitFolder {
+                    saw_browse.store(true, .Relaxed)
+                }
+                cmds
+            },
+        )
+        assert saw_browse.load(.Acquire)
+        assert !browse_and_load_kit(mut state, kit_swap)
+        assert state.kit_name == "BloodyKit Synth (Built-in)"
+        assert state.kit_load_error.is_empty()
+        assert kit_swap.try_recv() is .Err(_)
+
+        // 2. Picking valid kit folder loads DrumKit, pushes it into kit_swap, and updates UI state
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([tmp_dir.clone()]))
+        assert browse_and_load_kit(mut state, kit_swap)
+        assert state.kit_name == "Phase 2 Studio Kit"
+        assert state.kit_is_custom
+        assert state.kit_load_error.is_empty()
+        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls.len() == 2
+        assert calls[1].can_choose_directories && !calls[1].can_choose_files
+
+        let .Ok(swapped_kit) = kit_swap.try_recv() else { assert false; return }
+        assert swapped_kit.name == "Phase 2 Studio Kit"
+
+        // 3. Programmatic LoadKitDir on bad path surfaces clean error without losing active kit
+        let cmds = ui.Cmds.new<UiMsg>()
+        let bad_action = update_state(mut state, .LoadKitDir { path: std.path.join(tmp_dir, "missing_dir") }, mut cmds)
+        assert bad_action is .LoadKitDir { .. }
+        if bad_action is .LoadKitDir { path } {
+            assert !load_kit_and_swap(mut state, path, kit_swap)
+        }
+        assert !state.kit_load_error.is_empty()
+        assert state.kit_name == "Phase 2 Studio Kit"
+        assert kit_swap.try_recv() is .Err(_)
+
+        // 4. Clicking Built-in Synth resets kit, clears error, and pushes synth kit to kit_swap
+        let saw_reset = Atomic.new(false)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: kit_button_id("reset_kit_btn") },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                if update_state(mut s, move msg, mut cmds) == .ResetBuiltinKit {
+                    saw_reset.store(true, .Relaxed)
+                }
+                cmds
+            },
+        )
+        assert saw_reset.load(.Acquire)
+        assert reset_builtin_kit_and_swap(mut state, kit_swap)
+        assert !state.kit_is_custom
+        assert state.kit_load_error.is_empty()
+        let .Ok(reset_kit) = kit_swap.try_recv() else { assert false; return }
+        assert reset_kit.name == state.kit_name
+    }
+}

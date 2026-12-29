@@ -1,0 +1,87 @@
+namespace bloodykit.ui
+
+/// Loads a custom kit directory off the audio thread, pushes it into `kit_swap` for lock-free
+/// audio-thread hot-swap, and updates `UiState` without interrupting playback on errors.
+pub fn load_kit_and_swap(
+    mut s: UiState,
+    dir: str,
+    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
+) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() {
+        s.kit_load_error = "Kit path is empty"
+        return false
+    }
+    let loaded = try {
+        bloodykit.kit.load_kit_dir(dir)?
+    } catch {
+        e => {
+            s.kit_load_error = "Kit load failed ($e)"
+            return false
+        }
+    }
+    let next_name = loaded.name.clone()
+    match kit_swap.try_send(move loaded) {
+        .Ok(_) => {
+            s.kit_name = next_name
+            s.kit_dir = dir.clone()
+            s.kit_is_custom = true
+            s.kit_load_error = ""
+            true
+        }
+        .Err(_) => {
+            s.kit_load_error = "Audio engine busy; retry loading kit"
+            false
+        }
+    }
+}
+
+/// Resets playback back to the built-in 18-piece synthesized drum kit via `kit_swap`.
+pub fn reset_builtin_kit_and_swap(
+    mut s: UiState,
+    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
+) -> bool {
+    let synth = bloodykit.kit.DrumKit.builtin_synth()
+    let synth_name = synth.name.clone()
+    match kit_swap.try_send(move synth) {
+        .Ok(_) => {
+            s.kit_name = synth_name
+            s.kit_dir = ""
+            s.kit_is_custom = false
+            s.kit_load_error = ""
+            true
+        }
+        .Err(_) => {
+            s.kit_load_error = "Audio engine busy; retry synth reset"
+            false
+        }
+    }
+}
+
+/// Opens the native folder picker via `ui.desktop.open_files` (selecting directories only)
+/// and, if the user chose a directory, loads and hot-swaps the kit cleanly off the audio thread.
+pub fn browse_and_load_kit(
+    mut s: UiState,
+    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
+) -> bool needs { std.sys.Fs, ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Select BloodyKit Drum Kit Folder"),
+        prompt: .Some("Load Kit"),
+        directory: if s.kit_dir.is_empty() { .None } else { .Some(s.kit_dir.clone()) },
+        can_choose_files: false,
+        can_choose_directories: true,
+        allows_multiple: false,
+        allowed_extensions: [],
+    }
+    let picked = try {
+        ui.desktop.open_files(opts)?
+    } catch {
+        e => {
+            s.kit_load_error = "Folder picker unavailable ($e)"
+            return false
+        }
+    }
+    if picked is .Some(paths) && !paths.is_empty() {
+        return load_kit_and_swap(mut s, paths[0], kit_swap)
+    }
+    false
+}

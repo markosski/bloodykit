@@ -80,15 +80,35 @@ pub fn render_block_with_rings(
     triggered
 }
 
+/// Non-blockingly drains any pending `DrumKit` swaps from `kit_swap`, installs the newest kit
+/// on `sampler` between render blocks, and forwards displaced kits to `kit_retire` for off-thread
+/// deallocation. Returns the number of kits swapped.
+pub fn drain_kit_swaps(
+    mut sampler: bloodykit.kit.Sampler,
+    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
+    kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
+) -> u64 {
+    let swapped: u64 = 0
+    while kit_swap.try_recv() is .Ok(next_kit) {
+        let old_kit = sampler.swap_kit(move next_kit)
+        let _ = kit_retire.try_send(move old_kit)
+        swapped += 1
+    }
+    swapped
+}
+
 /// Runs the dedicated audio render & capture pump loop until `stop_flag` becomes `true`.
 /// Keeps `AudioBackend`'s lock-free playback ring topped up to `target_buffer_frames`,
 /// drains captured mono frames into `capture_ring` (accounting drops in `capture_drops`),
-/// and bounds per-tick work so virtual/null backends never spin indefinitely.
+/// hot-swaps any incoming `DrumKit` from `kit_swap` cleanly between render blocks (returning
+/// displaced kits on `kit_retire`), and bounds per-tick work so virtual/null backends never spin.
 pub fn run_audio_render_loop(
     move sampler: bloodykit.kit.Sampler,
     events: HitEventRing,
     telemetry: TelemetryRing,
     capture_ring: SpscF32Ring,
+    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
+    kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
     target_buffer_frames: Atomic<u64>,
     capture_drops: Atomic<u64>,
     stop_flag: Atomic<bool>,
@@ -97,6 +117,9 @@ pub fn run_audio_render_loop(
     let cap_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 4, 0.0f32)
 
     while !stop_flag.load(.Acquire) {
+        // Apply any queued DrumKit hot-swaps cleanly between render blocks.
+        let _ = drain_kit_swaps(mut sampler, kit_swap, kit_retire)
+
         // Drain captured mono audio from OS backend until empty (bounded per tick).
         for _ in 0u64..MAX_CAPTURE_DRAIN_ITERS_PER_TICK {
             if stop_flag.load(.Acquire) {
@@ -128,6 +151,7 @@ pub fn run_audio_render_loop(
             && refill_iters < MAX_REFILL_ITERS_PER_TICK
             && AudioBackend.playback_buffered_frames() < clamped_target
         {
+            let _ = drain_kit_swaps(mut sampler, kit_swap, kit_retire)
             let _ = render_block_with_rings(
                 mut sampler,
                 events,

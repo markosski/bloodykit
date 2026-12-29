@@ -280,6 +280,11 @@ test "run_audio_render_loop processes events and shuts down cleanly under AudioB
         defer std.sync.Channel.release(move handoff)
         let _ = handoff.try_send(move sampler)
 
+        let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move kit_swap)
+        let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move kit_retire)
+
         assert events.try_push(DrumHitEvent {
             piece: bloodykit.kit.DrumPiece.Kick,
             velocity: 0.9f32,
@@ -290,7 +295,7 @@ test "run_audio_render_loop processes events and shuts down cleanly under AudioB
         scope {
             let worker = fork {
                 if handoff.try_recv() is .Ok(ws) {
-                    run_audio_render_loop(move ws, events, telemetry, capture, target_buf, drops, stop_flag)
+                    run_audio_render_loop(move ws, events, telemetry, capture, kit_swap, kit_retire, target_buf, drops, stop_flag)
                 }
             }
 
@@ -310,5 +315,88 @@ test "run_audio_render_loop processes events and shuts down cleanly under AudioB
 
         assert got_kick
         assert drops.load(.Acquire) == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_swap_kit(mut sampler: bloodykit.kit.Sampler, move next_kit: bloodykit.kit.DrumKit) -> bloodykit.kit.DrumKit {
+    sampler.swap_kit(move next_kit)
+}
+
+test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_loop hot-swaps kits live" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, AudioBackend.Null } {
+        // 1. Direct zero-alloc swap_kit check
+        let initial_kit = bloodykit.kit.DrumKit.builtin_synth()
+        let direct_sampler = bloodykit.kit.Sampler.new(move initial_kit)
+        assert direct_sampler.trigger(.Kick, 0.9f32)
+        assert direct_sampler.active_voice_count() == 1
+
+        let next_kit = bloodykit.kit.DrumKit.builtin_synth()
+        next_kit.name = "Swapped Direct Kit"
+        let displaced = zero_alloc_swap_kit(mut direct_sampler, move next_kit)
+        assert displaced.name == "BloodyKit Synth (Built-in)"
+        assert direct_sampler.kit.name == "Swapped Direct Kit"
+        assert direct_sampler.active_voice_count() == 0
+
+        // 2. Live multi-threaded hot-swap inside run_audio_render_loop
+        let worker_kit = bloodykit.kit.DrumKit.builtin_synth()
+        let sampler = bloodykit.kit.Sampler.new(move worker_kit)
+        let events = HitEventRing.new(32)
+        let telemetry = TelemetryRing.new(32)
+        let capture = SpscF32Ring.new(256)
+        let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+        let drops = Atomic.new(0u64)
+        let stop_flag = Atomic.new(false)
+
+        let handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move handoff)
+        let _ = handoff.try_send(move sampler)
+
+        let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move kit_swap)
+        let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move kit_retire)
+
+        let retired_name = ""
+        let got_post_swap_snare = false
+        scope {
+            let worker = fork {
+                if handoff.try_recv() is .Ok(ws) {
+                    run_audio_render_loop(move ws, events, telemetry, capture, kit_swap, kit_retire, target_buf, drops, stop_flag)
+                }
+            }
+
+            // Send a live kit hot-swap while the render loop is running
+            let custom = bloodykit.kit.DrumKit.builtin_synth()
+            custom.name = "Hot-Swapped Studio Kit"
+            assert kit_swap.try_send(move custom) is .Ok(_)
+
+            // Wait until the audio worker retires the displaced initial kit
+            while retired_name.is_empty() {
+                if kit_retire.try_recv() is .Ok(old_kit) {
+                    retired_name = old_kit.name.clone()
+                }
+            }
+
+            // Trigger a hit AFTER the hot-swap and confirm telemetry & rendering stay completely healthy
+            assert events.try_push(DrumHitEvent {
+                piece: bloodykit.kit.DrumPiece.SnareRimshot,
+                velocity: 0.92f32,
+                sample_offset: 0,
+            })
+            while !got_post_swap_snare {
+                if telemetry.try_pop() is .Some(tel) {
+                    if tel.piece == bloodykit.kit.DrumPiece.SnareRimshot {
+                        got_post_swap_snare = true
+                    }
+                }
+            }
+
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+        }
+
+        assert retired_name == "BloodyKit Synth (Built-in)"
+        assert got_post_swap_snare
     }
 }

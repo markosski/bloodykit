@@ -2,19 +2,19 @@ namespace bloodykit
 
 /// Loads a custom `kit.json` directory if `--kit <dir>` was passed on the command line,
 /// otherwise falls back to the built-in 18-piece 48 kHz synthesized drum kit.
-priv fn load_startup_kit(args: [str]) -> (bloodykit.kit.DrumKit, str) needs { std.sys.Fs } {
+priv fn load_startup_kit(args: [str]) -> (bloodykit.kit.DrumKit, str, str) needs { std.sys.Fs } {
     for i in 0..args.len() {
         if args[i] == "--kit" && (i + 1) < args.len() {
             let dir = args[i + 1]
             let loaded = try {
                 bloodykit.kit.load_kit_dir(dir)?
             } catch {
-                e => return (bloodykit.kit.DrumKit.builtin_synth(), "Kit load failed ($e); using built-in synth")
+                e => return (bloodykit.kit.DrumKit.builtin_synth(), "", "Kit load failed ($e); using built-in synth")
             }
-            return (loaded, "")
+            return (loaded, dir.clone(), "")
         }
     }
-    (bloodykit.kit.DrumKit.builtin_synth(), "")
+    (bloodykit.kit.DrumKit.builtin_synth(), "", "")
 }
 
 /// Applies a requested `StreamConfig` to `AudioBackend`, updating the dynamic playback
@@ -61,13 +61,15 @@ priv fn apply_stream_config(
     }
 }
 
-/// Runs the Phase 1 BloodyKit audio engine and pad-audition desktop window.
-priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
+/// Runs the BloodyKit audio engine and Phase 2 60fps animated 2.5D drumkit desktop window.
+priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move startup_note: str) -> u8
     needs {
         bloodykit.audio_io.AudioBackend,
+        std.sys.Fs,
         std.tasks.Tasks,
         std.sys.Clock,
         ui.WindowHost,
+        ui.desktop.Host,
     }
 {
     let kit_name = kit.name.clone()
@@ -80,15 +82,23 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
     let capture_drops = Atomic.new(0u64)
     let stop_flag = Atomic.new(false)
 
-    // One-time startup handoff of the owned Sampler into the audio render worker.
+    // Lock-free channel handoffs: one-time Sampler launch, plus runtime DrumKit hot-swap & retirement.
     let sampler_handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move sampler_handoff)
     let _ = sampler_handoff.try_send(move sampler)
 
+    let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_swap)
+
+    let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_retire)
+
     let devices = bloodykit.audio_io.AudioBackend.list_devices()
     let initial_status = bloodykit.audio_io.AudioBackend.status()
     let state = bloodykit.ui.UiState.from_devices(devices, move initial_status, kit_name)
-    state.last_error = startup_note
+    state.kit_dir = startup_dir
+    state.kit_is_custom = !state.kit_dir.is_empty()
+    state.kit_load_error = startup_note
     let capture_drain: Vec<f32> = Vec.filled(2048, 0.0f32)
 
     let initial_cfg = state.current_config()
@@ -117,6 +127,8 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
                     events,
                     telemetry,
                     capture,
+                    kit_swap,
+                    kit_retire,
                     target_buffer_frames,
                     capture_drops,
                     stop_flag,
@@ -131,14 +143,14 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
         while runner.next(
             mut state,
             { _s, mut sh =>
-                sh.window(ui.app.MAIN, "BloodyKit", 940.0, 600.0)
-                // Repeating 50 ms status & telemetry timer starts immediately on launch.
-                sh.every("poll_status", std.time.millis(50), .PollStatus)
+                sh.window(ui.app.MAIN, "BloodyKit", 1040.0, 690.0)
+                // 60 Hz UI tick draining TelemetryRing, stepping motion springs, and updating input meter.
+                sh.every("frame_tick", std.time.millis(16), .FrameTick)
             },
             { _wid, s, mut v => bloodykit.ui.draw_view(s, mut v) },
             { mut s, move msg, mut cmds =>
                 let action = bloodykit.ui.update_state(mut s, move msg, mut cmds)
-                match action {
+                match move action {
                     .None => ()
                     .TriggerHit { piece, velocity } => {
                         let ev = bloodykit.audio_io.DrumHitEvent {
@@ -159,7 +171,16 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
                             apply_stream_config(mut s, next_cfg, target_buffer_frames)
                         }
                     }
-                    .PollStatus => {
+                    .BrowseKitFolder => {
+                        let _ = bloodykit.ui.browse_and_load_kit(mut s, kit_swap)
+                    }
+                    .LoadKitDir { path } => {
+                        let _ = bloodykit.ui.load_kit_and_swap(mut s, path, kit_swap)
+                    }
+                    .ResetBuiltinKit => {
+                        let _ = bloodykit.ui.reset_builtin_kit_and_swap(mut s, kit_swap)
+                    }
+                    .FrameTick | .PollStatus => {
                         s.status = bloodykit.audio_io.AudioBackend.status()
                         // Drain captured mono audio frames from the SPSC ring so capture never stalls
                         // before Phase 3 DSP consumes them directly.
@@ -167,6 +188,9 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_note: str) -> u8
                         while telemetry.try_pop() is .Some(tel) {
                             s.record_telemetry(tel)
                         }
+                        // Retire displaced kits off the audio thread.
+                        while kit_retire.try_recv() is .Ok(_old_kit) {}
+                        s.step_frame(bloodykit.ui.FRAME_DT_S)
                     }
                 }
             },
@@ -195,11 +219,13 @@ pub fn main() -> u8 {
         std.sys.Host,
         std.tasks.PoolTasks,
         ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
         bloodykit.audio_io.CoreAudioShim,
         bloodykit.audio_io.AudioBackend.CoreAudio,
     } {
         let args = std.os.args()
-        let (kit, note) = load_startup_kit(args)
-        run_app(move kit, move note)
+        let (kit, dir, note) = load_startup_kit(args)
+        run_app(move kit, move dir, move note)
     }
 }
