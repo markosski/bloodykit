@@ -146,6 +146,9 @@ pub fn SpscF32Ring.pop_slice(r: SpscF32Ring, mut dst: [f32]) -> u64 {
 // Cancellation history uses monotonic revision watermarks. Reusing a bucket
 // cancels older revisions in that bucket, including ones from a stalled renderer.
 priv const BAR_REVISION_BUCKETS: u64 = 256
+priv const METER_EPOCH_BITS: u64 = 24
+priv const METER_EPOCH_MASK: u64 = (1u64 << METER_EPOCH_BITS) - 1
+pub const ARRANGER_TIMING_SLOTS: u64 = 256
 
 /// Pre-allocated, lock-free SPSC ring buffer for `(piece, velocity, sample_offset)` events.
 pub struct HitEventRing {
@@ -158,7 +161,9 @@ pub struct HitEventRing {
     priv generation_slots: Vec<Atomic<u64>>
     priv bar_revision_slots: Vec<Atomic<u64>>
     priv cancelled_revisions: Vec<Atomic<u64>>
-    priv render_frontier_sample: Atomic<u64>
+    priv render_cursor: Atomic<u64>
+    priv timing_slots: Vec<Atomic<u64>>
+    priv event_timing_slots: Vec<Atomic<u64>>
     priv generation: Atomic<u64>
 }
 
@@ -168,6 +173,11 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
     let offset_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let generation_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let bar_revision_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let timing_slots: Vec<Atomic<u64>> = Vec.with_capacity(ARRANGER_TIMING_SLOTS)
+    for _ in 0u64..ARRANGER_TIMING_SLOTS {
+        timing_slots.push(Atomic.new(0u64))
+    }
+    let event_timing_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
     let cancelled_revisions: Vec<Atomic<u64>> = Vec.with_capacity(BAR_REVISION_BUCKETS)
     for _ in 0u64..BAR_REVISION_BUCKETS {
         cancelled_revisions.push(Atomic.new(0u64))
@@ -177,6 +187,7 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
         offset_slots.push(Atomic.new(0u64))
         generation_slots.push(Atomic.new(0u64))
         bar_revision_slots.push(Atomic.new(0u64))
+        event_timing_slots.push(Atomic.new(0u64))
     }
     HitEventRing {
         capacity: cap,
@@ -188,7 +199,9 @@ pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
         generation_slots,
         bar_revision_slots,
         cancelled_revisions,
-        render_frontier_sample: Atomic.new(0u64),
+        render_cursor: Atomic.new(0u64),
+        timing_slots,
+        event_timing_slots,
         generation: Atomic.new(0u64),
     }
 }
@@ -224,27 +237,83 @@ pub fn HitEventRing.generation(r: HitEventRing) -> u64 {
     r.generation.load(.Acquire)
 }
 
-/// Cancels a superseded preview without invalidating events from the current bar.
+/// Publish a cancellation and return the frontier it inherited. Reservations
+/// before publication keep the old revision for their entire block.
 @budget(max_heap_allocs: 0)
-pub fn HitEventRing.cancel_bar_revision(r: HitEventRing, revision: u64) {
-    r.cancelled_revisions[revision % BAR_REVISION_BUCKETS].store(revision, .SeqCst)
+pub fn HitEventRing.cancel_bar_revision(r: HitEventRing, revision: u64) -> u64 {
+    let epoch = (r.render_cursor.load(.SeqCst) & METER_EPOCH_MASK) + 1
+    r.cancelled_revisions[revision % BAR_REVISION_BUCKETS].store((revision << METER_EPOCH_BITS) | epoch, .SeqCst)
+    let cursor = r.render_cursor.fetch_add(1, .SeqCst)
+    cursor >> METER_EPOCH_BITS
 }
 
-/// Exclusive end of the latest block reserved by the consumer.
+/// Exclusive end of the most recently reserved render block.
 @budget(max_heap_allocs: 0)
 pub fn HitEventRing.render_frontier(r: HitEventRing) -> u64 {
-    r.render_frontier_sample.load(.SeqCst)
+    r.render_cursor.load(.SeqCst) >> METER_EPOCH_BITS
+}
+
+/// Reserve a block and simultaneously snapshot its meter cancellation epoch.
+/// Only the consumer advances the frontier; only the producer advances the epoch.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.reserve_render_block(r: HitEventRing, end: u64) -> u64 {
+    let previous_end = r.render_cursor.load(.SeqCst) >> METER_EPOCH_BITS
+    let delta = end - std.num.min(end, previous_end)
+    let cursor = r.render_cursor.fetch_add(delta << METER_EPOCH_BITS, .SeqCst)
+    cursor & METER_EPOCH_MASK
 }
 
 @budget(max_heap_allocs: 0)
-pub fn HitEventRing.reserve_render_block(r: HitEventRing, end: u64) {
-    r.render_frontier_sample.store(end, .SeqCst)
+pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent, epoch: u64) -> bool {
+    if ev.generation != r.generation() {
+        return false
+    }
+    if ev.bar_revision == 0 {
+        return true
+    }
+    let cancel = r.cancelled_revisions[ev.bar_revision % BAR_REVISION_BUCKETS].load(.SeqCst)
+    ev.bar_revision > (cancel >> METER_EPOCH_BITS) || (cancel & METER_EPOCH_MASK) > epoch
+}
+
+pub fn HitEventRing.timing_available(r: HitEventRing, slot: u64) -> bool {
+    r.timing_slots[slot - 1].load(.Acquire) == 0
+}
+
+/// A zero cell is free. The producer publishes a target plus one, and the
+/// consumer alone releases a published slot when it claims or discards the event.
+pub fn HitEventRing.try_push_timed(r: HitEventRing, ev: DrumHitEvent) -> bool {
+    r.timing_slots[ev.timing_slot - 1].store(ev.sample_offset + 1, .Release)
+    if r.try_push(ev) {
+        return true
+    }
+    r.release_timing(ev)
+    false
+}
+
+pub fn HitEventRing.retime(r: HitEventRing, slot: u64, previous: u64, target: u64) -> bool {
+    let (_, updated) = r.timing_slots[slot - 1].compare_exchange(previous + 1, target + 1, .AcqRel, .Acquire)
+    updated
 }
 
 @budget(max_heap_allocs: 0)
-pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent) -> bool {
-    ev.generation == r.generation() && (ev.bar_revision == 0
-        || ev.bar_revision > r.cancelled_revisions[ev.bar_revision % BAR_REVISION_BUCKETS].load(.SeqCst))
+pub fn HitEventRing.resolve_timing(r: HitEventRing, ev: DrumHitEvent) -> u64 {
+    if ev.timing_slot == 0 { ev.sample_offset } else { r.timing_slots[ev.timing_slot - 1].load(.Acquire) - 1 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.claim_timing(r: HitEventRing, ev: DrumHitEvent) -> bool {
+    if ev.timing_slot == 0 {
+        return true
+    }
+    let (_, claimed) = r.timing_slots[ev.timing_slot - 1].compare_exchange(ev.sample_offset + 1, 0, .AcqRel, .Acquire)
+    claimed
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.release_timing(r: HitEventRing, ev: DrumHitEvent) {
+    if ev.timing_slot != 0 {
+        r.timing_slots[ev.timing_slot - 1].store(0, .Release)
+    }
 }
 
 @overflow(wrap)
@@ -259,6 +328,7 @@ pub fn HitEventRing.try_push(r: HitEventRing, ev: DrumHitEvent) -> bool {
     r.offset_slots[idx].store(ev.sample_offset, .Relaxed)
     r.generation_slots[idx].store(ev.generation, .Relaxed)
     r.bar_revision_slots[idx].store(ev.bar_revision, .Relaxed)
+    r.event_timing_slots[idx].store(ev.timing_slot, .Relaxed)
     r.write_pos.value.store(w + 1, .Release)
     true
 }
@@ -277,13 +347,14 @@ pub fn HitEventRing.try_peek(r: HitEventRing) -> Option<DrumHitEvent> {
     let sample_offset = r.offset_slots[idx].load(.Relaxed)
     let generation = r.generation_slots[idx].load(.Relaxed)
     let bar_revision = r.bar_revision_slots[idx].load(.Relaxed)
+    let timing_slot = r.event_timing_slots[idx].load(.Relaxed)
     let (piece, velocity) = unpack_piece_velocity(meta)
-    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision })
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision, timing_slot })
 }
 
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
-pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
+pub fn HitEventRing.try_pop_pending(r: HitEventRing) -> Option<DrumHitEvent> {
     let rd = r.read_pos.value.load(.Relaxed)
     let w = r.write_pos.value.load(.Acquire)
     if rd == w {
@@ -294,9 +365,22 @@ pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
     let sample_offset = r.offset_slots[idx].load(.Relaxed)
     let generation = r.generation_slots[idx].load(.Relaxed)
     let bar_revision = r.bar_revision_slots[idx].load(.Relaxed)
+    let timing_slot = r.event_timing_slots[idx].load(.Relaxed)
     r.read_pos.value.store(rd + 1, .Release)
     let (piece, velocity) = unpack_piece_velocity(meta)
-    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision })
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision, timing_slot })
+}
+
+/// Removes an event and releases any arranger timing slot immediately.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
+    if r.try_pop_pending() is .Some(ev) {
+        let resolved = ev
+        resolved.sample_offset = r.resolve_timing(ev)
+        r.release_timing(ev)
+        return .Some(resolved)
+    }
+    .None
 }
 
 // ============================================================================

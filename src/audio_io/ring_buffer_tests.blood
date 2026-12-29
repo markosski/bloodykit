@@ -535,3 +535,28 @@ test "B2: KitSwapState fades active voices smoothly over 5 ms before swapping wi
     let .Ok(retired) = kit_retire.try_recv() else { assert false; return }
     assert retired.name == "DC Plateau Kit"
 }
+
+test "A render reservation made before meter cancellation owns its old downbeat" {
+    let ring = HitEventRing.new(16)
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let telemetry = TelemetryRing.new(16)
+    let pending = ArrangerRenderQueue.new()
+    let old = DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 100, bar_revision: 1, timing_slot: 1 }
+    assert ring.try_push_timed(old)
+    let reserved_epoch = ring.reserve_render_block(128)
+    // The producer replaces the preview after reservation, before any event check.
+    let frontier = ring.cancel_bar_revision(1)
+    assert frontier == 128
+    assert ring.try_push(DrumHitEvent { piece: .China, velocity: 0.8, sample_offset: 144, bar_revision: 2 })
+    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 0, 128, reserved_epoch) == 1
+    let .Some(downbeat) = telemetry.try_pop() else { assert false; return }
+    assert downbeat.sample_time == 100 && downbeat.piece == .Kick
+    assert telemetry.try_pop() is .None
+    assert ring.timing_available(1)
+
+    let next_epoch = ring.reserve_render_block(256)
+    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 128, 256, next_epoch) == 1
+    let .Some(following) = telemetry.try_pop() else { assert false; return }
+    assert following.sample_time == 144 && following.piece == .China
+    assert telemetry.try_pop() is .None
+}

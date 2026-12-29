@@ -29,6 +29,13 @@ pub struct ScheduledHit {
     pub bar_revision: u64 = 0
 }
 
+@derive(Copy)
+priv struct SubmittedHit {
+    priv hit: ScheduledHit
+    priv target: u64
+    priv generation: u64
+}
+
 /// Metadata for the single bar previewed ahead of the capture transport.
 @derive(Copy)
 priv struct BarPreview {
@@ -115,8 +122,11 @@ pub struct LiveArranger {
     priv current_bar_beats: f64 = 4.0
     priv preview: Option<BarPreview> = .None
     priv next_bar_revision: u64 = 1
+    priv submitted: Vec<Option<SubmittedHit>> = []
+    priv next_timing_slot: u64 = 1
+    priv tempo_pivot_sample: Option<u64> = .None
     priv cancelled_preview: Option<(u64, u64)> = .None
-    priv replacement_floor: Option<(u64, u64)> = .None
+    priv replacement_floor: Option<(u64, u64, bool)> = .None
     priv last_sample_clock: Option<u64> = .None
     priv phase_origin_beats: f64 = 0.0
     priv pending_section_lift: bool = false
@@ -140,6 +150,7 @@ pub fn LiveArranger.new(
         intensity_tracker: IntensityTracker.new(),
         humanizer: Humanizer.new(humanizer_seed),
         queue: Vec.with_capacity(MAX_LOOKAHEAD_QUEUE),
+        submitted: Vec.filled(bloodykit.audio_io.ARRANGER_TIMING_SLOTS, .None),
         time_sig,
         current_time_sig: time_sig,
         style_override,
@@ -174,6 +185,7 @@ pub fn LiveArranger.reset(
     a.last_sample_clock = .None
     a.phase_origin_beats = 0.0
     a.preview = .None
+    a.tempo_pivot_sample = .None
     a.cancelled_preview = .None
     a.replacement_floor = .None
     a.current_bar_index = 0
@@ -493,12 +505,38 @@ pub fn LiveArranger.dispatch_due_hits(
     if a.machine.state != .PlayingAlong {
         return 0
     }
+    let generation = arranger_events.generation()
     if a.cancelled_preview.take() is .Some(cancelled) {
         let (index, revision) = cancelled
-        arranger_events.cancel_bar_revision(revision)
-        // The consumer may have already reserved a block with the old preview.
-        // Preserve that audio and replace only its still-unrendered remainder.
-        a.replacement_floor = .Some((index, std.num.max(render_sample, arranger_events.render_frontier())))
+        let frontier = std.num.max(render_sample, arranger_events.cancel_bar_revision(revision))
+        let downbeat_owned = false
+        for i in 0u64..a.submitted.len() {
+            if a.submitted[i] is .Some(previous) && previous.hit.bar_revision == revision {
+                if previous.generation == generation && previous.hit.beat_pos == 0.0 && previous.target < frontier {
+                    downbeat_owned = true
+                }
+                a.submitted[i] = .None
+            }
+        }
+        a.replacement_floor = .Some((index, frontier, downbeat_owned))
+    }
+    if a.tempo_pivot_sample.take() is .Some(pivot) {
+        let frontier = std.num.max(render_sample, arranger_events.render_frontier())
+        for i in 0u64..a.submitted.len() {
+            if a.submitted[i] is .Some(previous) && previous.generation == generation {
+                let hit = previous.hit
+                if hit.sample_time >= pivot && hit.bar_index >= a.anchor_bar_index {
+                    let updated = previous
+                    updated.hit.sample_time = a.compute_hit_sample_time(hit.bar_index, hit.beat_pos, hit.timing_offset_samples)
+                    // Keep a speedup that crosses the cursor playable at the first
+                    // unreserved sample. A hit already claimed by audio stays there.
+                    updated.target = std.num.max(frontier, bridge.target(updated.hit.sample_time))
+                    if arranger_events.retime(i + 1, previous.target, updated.target) {
+                        a.submitted[i] = .Some(updated)
+                    }
+                }
+            }
+        }
     }
     let horizon = render_sample + window_samples
     let emitted: u64 = 0
@@ -509,8 +547,8 @@ pub fn LiveArranger.dispatch_due_hits(
         let h = a.queue[i]
         let target = bridge.target(h.sample_time)
         let replaced_behind_frontier = if a.replacement_floor is .Some(floor) {
-            let (index, frontier) = floor
-            h.bar_index == index && target < frontier
+            let (index, frontier, downbeat_owned) = floor
+            h.bar_index == index && (target < frontier || (downbeat_owned && h.beat_pos == 0.0))
         } else {
             false
         }
@@ -521,15 +559,19 @@ pub fn LiveArranger.dispatch_due_hits(
         if target >= horizon {
             break
         }
-        if !arranger_events.try_push(bloodykit.audio_io.DrumHitEvent {
+        let slot = a.next_timing_slot
+        if !arranger_events.timing_available(slot) || !arranger_events.try_push_timed(bloodykit.audio_io.DrumHitEvent {
             piece: h.piece,
             velocity: h.velocity,
             sample_offset: target,
-            generation: arranger_events.generation(),
+            generation,
             bar_revision: h.bar_revision,
+            timing_slot: slot,
         }) {
             break
         }
+        a.submitted[slot - 1] = .Some(SubmittedHit { hit: h, target, generation })
+        a.next_timing_slot = slot % a.submitted.len() + 1
         consumed += 1
         emitted += 1
         a.dispatched_hits += 1
@@ -694,6 +736,7 @@ pub fn LiveArranger.advance(mut a: LiveArranger, snap: bloodykit.dsp.DspSnapshot
                 a.active_bpm = if diff >= BPM_SNAP_DELTA { raw } else { a.active_bpm + BPM_FOLLOW_ALPHA * (raw - a.active_bpm) }
                 let cur_beats = (now - a.anchor_bar_start_f) / old_period
                 a.beat_period_samples = bpm_to_beat_samples(a.active_bpm)
+                a.tempo_pivot_sample = .Some(snap.sample_clock)
                 a.anchor_bar_start_f = now - cur_beats * a.beat_period_samples
                 a.update_bar_end()
             }

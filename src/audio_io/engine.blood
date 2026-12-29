@@ -123,18 +123,19 @@ priv fn drain_arranger_ring(
     mut pending: ArrangerRenderQueue,
     telemetry: TelemetryRing,
     block_start: u64,
-    frames: u64,
+    block_end: u64,
+    meter_epoch: u64,
 ) -> u64 {
     let triggered: u64 = 0
-    let block_end = block_start + frames
-    arranger_events.reserve_render_block(block_end)
     let kept: u64 = 0
     for i in 0u64..pending.count {
         let ev = pending.hits[i]
-        if !arranger_events.is_current(ev) {
+        if !arranger_events.is_current(ev, meter_epoch) {
+            arranger_events.release_timing(ev)
             continue
         }
-        if ev.sample_offset < block_end {
+        ev.sample_offset = arranger_events.resolve_timing(ev)
+        if ev.sample_offset < block_end && arranger_events.claim_timing(ev) {
             triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
         } else {
             pending.hits[kept] = ev
@@ -143,14 +144,19 @@ priv fn drain_arranger_ring(
     }
     pending.count = kept
     for _ in 0u64..arranger_events.capacity() {
-        let .Some(ev) = arranger_events.try_peek() else { break }
-        if !arranger_events.is_current(ev) {
-            let _ = arranger_events.try_pop()
-        } else if ev.sample_offset < block_end {
-            let _ = arranger_events.try_pop()
+        let .Some(next) = arranger_events.try_peek() else { break }
+        let ev = next
+        if !arranger_events.is_current(ev, meter_epoch) {
+            let _ = arranger_events.try_pop_pending()
+            arranger_events.release_timing(ev)
+            continue
+        }
+        ev.sample_offset = arranger_events.resolve_timing(ev)
+        if ev.sample_offset < block_end && arranger_events.claim_timing(ev) {
+            let _ = arranger_events.try_pop_pending()
             triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
         } else if pending.count < pending.hits.len() {
-            let _ = arranger_events.try_pop()
+            let _ = arranger_events.try_pop_pending()
             pending.hits[pending.count] = ev
             pending.count += 1
         } else {
@@ -181,8 +187,10 @@ pub fn render_block_with_rings(
     frames: u64,
 ) -> u64 {
     let block_start = sampler.sample_clock
+    let block_end = block_start + frames
+    let meter_epoch = arranger_events.reserve_render_block(block_end)
     let triggered = drain_hit_ring(mut sampler, ui_events, telemetry, block_start, frames)
-        + drain_arranger_ring(mut sampler, arranger_events, mut pending, telemetry, block_start, frames)
+        + drain_arranger_ring(mut sampler, arranger_events, mut pending, telemetry, block_start, block_end, meter_epoch)
     sampler.render_block(mut mix_buf, frames)
     triggered
 }

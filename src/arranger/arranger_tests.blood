@@ -1098,3 +1098,38 @@ test "Refinements cleared by a meter change cannot return on a meter round-trip"
     assert arr.current_time_sig == .FourFour && !arr.snapshot().using_refinement
     assert arr.active_refinement.is_none()
 }
+
+test "Submitted hits retime once under speedup and slowdown while pending in audio" {
+    for new_bpm in [140.0f32, 100.0f32] {
+        let arr = LiveArranger.new()
+        let ring = bloodykit.audio_io.HitEventRing.new(32)
+        let ui_ring = bloodykit.audio_io.HitEventRing.new(4)
+        let telemetry = bloodykit.audio_io.TelemetryRing.new(16)
+        let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+        let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+        let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+        let pivot = 48000u64
+        let bridge = RenderClockBridge.align(0, 0)
+        arr.set_enabled(true)
+        arr.advance(timing_snapshot(0, 120.0))
+        arr.queue.clear()
+        arr.queue.push(ScheduledHit {
+            bar_index: 0, beat_pos: 2.025, timing_offset_samples: 0,
+            sample_time: pivot + 600, piece: .China, velocity: 0.8, is_fill: false,
+        })
+        sampler.sample_clock = pivot - 128
+        assert arr.dispatch_due_hits(sampler.sample_clock, bridge, ring, 1024) == 1
+        assert bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 0
+        assert ring.is_empty()
+        arr.advance(timing_snapshot(pivot, new_bpm, 2))
+        assert arr.dispatch_due_hits(sampler.sample_clock, bridge, ring, 1024) == 0
+        let count: u64 = 0
+        for _ in 0u64..8 {
+            count += bloodykit.audio_io.render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
+        }
+        let .Some(hit) = telemetry.try_pop() else { assert false; return }
+        let expected = if new_bpm > 120.0 { pivot + 514 } else { pivot + 720 }
+        assert count == 1 && hit.sample_time == expected && hit.piece == .China
+        assert telemetry.try_pop() is .None
+    }
+}

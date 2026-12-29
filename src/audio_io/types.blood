@@ -66,6 +66,7 @@ pub struct DrumHitEvent {
     pub sample_offset: u64 = 0
     pub generation: u64 = 0
     pub bar_revision: u64 = 0
+    pub timing_slot: u64 = 0
 }
 
 /// Trigger telemetry emitted by audio render thread -> UI consumer.
