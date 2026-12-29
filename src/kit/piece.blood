@@ -1,0 +1,233 @@
+namespace bloodykit.kit
+
+/// Total number of canonical drumkit articulations.
+pub const PIECE_COUNT: u64 = 18
+
+/// Canonical 18-articulation drum vocabulary (superdrummer-compatible).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DrumPiece {
+    Kick
+    SnareCenter
+    SnareRimshot
+    SnareGhost
+    SnareSidestick
+    HhClosed
+    HhHalfOpen
+    HhOpen
+    HhPedal
+    TomHigh
+    TomMid
+    TomFloor
+    RideBow
+    RideBell
+    Crash1
+    Crash2
+    China
+    Splash
+}
+
+/// All 18 canonical pieces in index order.
+pub const ALL_PIECES: [DrumPiece; 18] = [
+    .Kick,
+    .SnareCenter,
+    .SnareRimshot,
+    .SnareGhost,
+    .SnareSidestick,
+    .HhClosed,
+    .HhHalfOpen,
+    .HhOpen,
+    .HhPedal,
+    .TomHigh,
+    .TomMid,
+    .TomFloor,
+    .RideBow,
+    .RideBell,
+    .Crash1,
+    .Crash2,
+    .China,
+    .Splash,
+]
+
+/// Bit-index identifiers for canonical choke groups (bit `1u32 << group_id` in bitmasks).
+pub const CHOKE_GROUP_NONE: u32 = 0
+pub const CHOKE_GROUP_HIHAT: u32 = 1
+pub const CHOKE_GROUP_CRASH1: u32 = 2
+pub const CHOKE_GROUP_CRASH2: u32 = 3
+pub const CHOKE_GROUP_CHINA: u32 = 4
+pub const CHOKE_GROUP_SPLASH: u32 = 5
+
+/// Converts a choke group ID (`1..31`) to a bitmask (`0` for `CHOKE_GROUP_NONE`).
+pub fn choke_bit(group_id: u32) -> u32 {
+    if group_id == 0 || group_id >= 32 { 0 } else { 1u32 << group_id }
+}
+
+/// Returns the 0..17 array index for a piece.
+pub fn DrumPiece.index(p: DrumPiece) -> u64 {
+    match p {
+        .Kick => 0
+        .SnareCenter => 1
+        .SnareRimshot => 2
+        .SnareGhost => 3
+        .SnareSidestick => 4
+        .HhClosed => 5
+        .HhHalfOpen => 6
+        .HhOpen => 7
+        .HhPedal => 8
+        .TomHigh => 9
+        .TomMid => 10
+        .TomFloor => 11
+        .RideBow => 12
+        .RideBell => 13
+        .Crash1 => 14
+        .Crash2 => 15
+        .China => 16
+        .Splash => 17
+    }
+}
+
+/// Converts a 0..17 index back to a canonical `DrumPiece`.
+pub fn DrumPiece.from_index(i: u64) -> Option<DrumPiece> {
+    if i < PIECE_COUNT { .Some(ALL_PIECES[i]) } else { .None }
+}
+
+/// Canonical `kit.json` / `superdrummer` snake_case name.
+pub fn DrumPiece.canonical_name(p: DrumPiece) -> str {
+    match p {
+        .Kick => "kick"
+        .SnareCenter => "snare_center"
+        .SnareRimshot => "snare_rimshot"
+        .SnareGhost => "snare_ghost"
+        .SnareSidestick => "snare_sidestick"
+        .HhClosed => "hh_closed"
+        .HhHalfOpen => "hh_half_open"
+        .HhOpen => "hh_open"
+        .HhPedal => "hh_pedal"
+        .TomHigh => "tom_high"
+        .TomMid => "tom_mid"
+        .TomFloor => "tom_floor"
+        .RideBow => "ride_bow"
+        .RideBell => "ride_bell"
+        .Crash1 => "crash_1"
+        .Crash2 => "crash_2"
+        .China => "china"
+        .Splash => "splash"
+    }
+}
+
+/// Human-friendly display label for UI pads.
+pub fn DrumPiece.display_name(p: DrumPiece) -> str {
+    match p {
+        .Kick => "Kick"
+        .SnareCenter => "Snare"
+        .SnareRimshot => "Rimshot"
+        .SnareGhost => "Snare Ghost"
+        .SnareSidestick => "Sidestick"
+        .HhClosed => "HH Closed"
+        .HhHalfOpen => "HH Half"
+        .HhOpen => "HH Open"
+        .HhPedal => "HH Pedal"
+        .TomHigh => "High Tom"
+        .TomMid => "Mid Tom"
+        .TomFloor => "Floor Tom"
+        .RideBow => "Ride Bow"
+        .RideBell => "Ride Bell"
+        .Crash1 => "Crash 1"
+        .Crash2 => "Crash 2"
+        .China => "China"
+        .Splash => "Splash"
+    }
+}
+
+/// Parses a canonical snake_case `kit.json` piece name.
+pub fn DrumPiece.from_name(name: str) -> Option<DrumPiece> {
+    match name {
+        "kick" => .Some(.Kick)
+        "snare_center" => .Some(.SnareCenter)
+        "snare_rimshot" => .Some(.SnareRimshot)
+        "snare_ghost" => .Some(.SnareGhost)
+        "snare_sidestick" => .Some(.SnareSidestick)
+        "hh_closed" => .Some(.HhClosed)
+        "hh_half_open" => .Some(.HhHalfOpen)
+        "hh_open" => .Some(.HhOpen)
+        "hh_pedal" => .Some(.HhPedal)
+        "tom_high" => .Some(.TomHigh)
+        "tom_mid" => .Some(.TomMid)
+        "tom_floor" => .Some(.TomFloor)
+        "ride_bow" => .Some(.RideBow)
+        "ride_bell" => .Some(.RideBell)
+        "crash_1" => .Some(.Crash1)
+        "crash_2" => .Some(.Crash2)
+        "china" => .Some(.China)
+        "splash" => .Some(.Splash)
+        _ => .None
+    }
+}
+
+/// Default drummer's-perspective stereo pan (`-1.0` left .. `+1.0` right).
+pub fn DrumPiece.default_pan(p: DrumPiece) -> f32 {
+    match p {
+        .Kick => 0.0
+        .SnareCenter => 0.0
+        .SnareRimshot => 0.0
+        .SnareGhost => -0.04
+        .SnareSidestick => -0.06
+        .HhClosed => -0.45
+        .HhHalfOpen => -0.45
+        .HhOpen => -0.45
+        .HhPedal => -0.45
+        .TomHigh => -0.28
+        .TomMid => 0.14
+        .TomFloor => 0.48
+        .RideBow => 0.42
+        .RideBell => 0.42
+        .Crash1 => -0.58
+        .Crash2 => 0.56
+        .China => 0.68
+        .Splash => -0.30
+    }
+}
+
+/// Default per-piece linear mix gain.
+pub fn DrumPiece.default_gain(p: DrumPiece) -> f32 {
+    match p {
+        .Kick => 1.0
+        .SnareCenter => 0.95
+        .SnareRimshot => 1.0
+        .SnareGhost => 0.55
+        .SnareSidestick => 0.80
+        .HhClosed => 0.72
+        .HhHalfOpen => 0.76
+        .HhOpen => 0.80
+        .HhPedal => 0.70
+        .TomHigh => 0.88
+        .TomMid => 0.90
+        .TomFloor => 0.94
+        .RideBow => 0.75
+        .RideBell => 0.82
+        .Crash1 => 0.80
+        .Crash2 => 0.78
+        .China => 0.76
+        .Splash => 0.75
+    }
+}
+
+/// Default choke group membership for each piece.
+pub fn DrumPiece.default_choke_group(p: DrumPiece) -> u32 {
+    match p {
+        .HhClosed | .HhHalfOpen | .HhOpen | .HhPedal => CHOKE_GROUP_HIHAT
+        .Crash1 => CHOKE_GROUP_CRASH1
+        .Crash2 => CHOKE_GROUP_CRASH2
+        .China => CHOKE_GROUP_CHINA
+        .Splash => CHOKE_GROUP_SPLASH
+        _ => CHOKE_GROUP_NONE
+    }
+}
+
+/// Default bitmask of choke groups muted when this piece is struck.
+/// Hi-hat closed, pedal, and half-open mute active voices in `CHOKE_GROUP_HIHAT`.
+pub fn DrumPiece.default_chokes_mask(p: DrumPiece) -> u32 {
+    match p {
+        .HhClosed | .HhPedal | .HhHalfOpen => choke_bit(CHOKE_GROUP_HIHAT)
+        _ => 0
+    }
+}

@@ -1,0 +1,305 @@
+namespace bloodykit.kit
+
+/// Fixed pre-allocated polyphonic voice pool size (never allocates at runtime).
+pub const MAX_VOICES: u64 = 64
+
+/// Maximum velocity layers tracked per piece in the pre-allocated round-robin cursor table.
+pub const MAX_LAYERS_PER_PIECE: u64 = 16
+
+/// Smooth linear choke fade-out duration (240 frames = 5.0 ms at 48 kHz) to prevent clicks.
+pub const CHOKE_FADE_FRAMES: u32 = 240
+
+/// Pre-allocated voice slot inside `Sampler`.
+@derive(Copy)
+pub struct Voice {
+    pub active: bool = false
+    pub piece: DrumPiece = DrumPiece.Kick
+    pub layer_idx: u64 = 0
+    pub sample_idx: u64 = 0
+    pub cursor: u64 = 0
+    pub delay_frames: u32 = 0
+    pub gain_l: f32 = 0.0
+    pub gain_r: f32 = 0.0
+    pub age: u64 = 0
+    pub choke_group: u32 = 0
+    pub choking: bool = false
+    pub choke_fade_remaining: u32 = 0
+    pub choke_fade_total: u32 = CHOKE_FADE_FRAMES
+}
+
+/// Real-time-safe polyphonic stereo drum sampler & mixer.
+///
+/// Hard real-time guarantees after `Sampler.new(...)`:
+/// - `trigger`, `trigger_at`, `choke_group`, and `render_block` perform ZERO heap allocations
+///   and acquire ZERO locks.
+pub struct Sampler {
+    pub kit: DrumKit
+    pub master_gain: f32 = 1.0
+    pub sample_clock: u64 = 0
+    priv voices: Vec<Voice>
+    priv rr_cursors: Vec<u64>
+    priv trigger_seq: u64 = 0
+}
+
+/// Creates a new `Sampler` with a pre-allocated 64-voice pool and round-robin state table.
+pub fn Sampler.new(move kit: DrumKit) -> Sampler {
+    let voices: Vec<Voice> = Vec.with_capacity(MAX_VOICES)
+    for _ in 0..MAX_VOICES {
+        voices.push(Voice {})
+    }
+    let rr_len = PIECE_COUNT * MAX_LAYERS_PER_PIECE
+    let rr_cursors: Vec<u64> = Vec.with_capacity(rr_len)
+    for _ in 0..rr_len {
+        rr_cursors.push(0)
+    }
+    Sampler { kit, voices, rr_cursors }
+}
+
+/// Returns the number of currently active voices.
+pub fn Sampler.active_voice_count(s: Sampler) -> u64 {
+    let n: u64 = 0
+    for v in s.voices {
+        if v.active {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Returns the number of currently active voices that are fading out due to a choke.
+pub fn Sampler.choking_voice_count(s: Sampler) -> u64 {
+    let n: u64 = 0
+    for v in s.voices {
+        if v.active && v.choking {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Initiates a smooth click-free choke fade-out on all active voices whose `choke_group`
+/// matches `group_mask`.
+pub fn Sampler.choke_mask(mut s: Sampler, group_mask: u32) {
+    if group_mask == 0 {
+        return
+    }
+    for i in 0..s.voices.len() {
+        let v = s.voices[i]
+        if v.active && v.choke_group != CHOKE_GROUP_NONE {
+            let bit = choke_bit(v.choke_group)
+            if (group_mask & bit) != 0 {
+                if !v.choking {
+                    s.voices[i].choking = true
+                    s.voices[i].choke_fade_remaining = CHOKE_FADE_FRAMES
+                    s.voices[i].choke_fade_total = CHOKE_FADE_FRAMES
+                }
+            }
+        }
+    }
+}
+
+/// Initiates a smooth choke fade-out on all active voices in `group_id` (e.g., cymbal grab).
+pub fn Sampler.choke_group(mut s: Sampler, group_id: u32) {
+    s.choke_mask(choke_bit(group_id))
+}
+
+/// Selects a free voice slot, or steals a voice when all `MAX_VOICES` slots are busy.
+/// Stealing preference:
+/// 1. Already-choking voice with fewest fade frames remaining.
+/// 2. Oldest active voice (lowest `age`).
+priv fn pick_voice_slot(voices: [Voice]) -> u64 {
+    for i in 0..voices.len() {
+        if !voices[i].active {
+            return i
+        }
+    }
+
+    let found_choking = false
+    let best_choking_idx: u64 = 0
+    let best_choking_rem: u32 = std.u32.MAX
+    let oldest_idx: u64 = 0
+    let oldest_age: u64 = std.u64.MAX
+
+    for i in 0..voices.len() {
+        let v = voices[i]
+        if v.choking && v.choke_fade_remaining < best_choking_rem {
+            found_choking = true
+            best_choking_idx = i
+            best_choking_rem = v.choke_fade_remaining
+        }
+        if v.age < oldest_age {
+            oldest_age = v.age
+            oldest_idx = i
+        }
+    }
+
+    if found_choking { best_choking_idx } else { oldest_idx }
+}
+
+/// Triggers `piece` at normalized `velocity` in `(0.0, 1.0]` with an optional sub-block
+/// `delay_frames` offset. Returns `true` if a voice was triggered.
+pub fn Sampler.trigger_at(mut s: Sampler, piece: DrumPiece, velocity: f32, delay_frames: u32) -> bool {
+    if !velocity.is_finite() || velocity <= 0.0 {
+        return false
+    }
+    let vel = audio.clamp_f32(velocity, 0.0, 1.0)
+    let pk_idx = piece.index()
+    if pk_idx >= s.kit.pieces.len() {
+        return false
+    }
+
+    // Read piece metadata before mutating voices for choke handling.
+    let pk = s.kit.piece_view(piece)
+    let chokes_mask = pk.chokes_mask
+    let choke_group = pk.choke_group
+    let piece_gain = pk.gain
+    let piece_pan = pk.pan
+    let layer_count = pk.layers.len()
+    if layer_count == 0 {
+        return false
+    }
+
+    let layer_idx = pk.select_layer_index(vel)
+    let sample_count = pk.layers[layer_idx].samples.len()
+    if sample_count == 0 {
+        return false
+    }
+
+    // Apply choke groups before activating the new voice so the new voice itself is not choked.
+    if chokes_mask != 0 {
+        s.choke_mask(chokes_mask)
+    }
+
+    // Round-robin selection (zero alloc, flat pre-allocated table).
+    let sample_idx: u64 = if layer_idx < MAX_LAYERS_PER_PIECE {
+        let rr_slot = pk_idx * MAX_LAYERS_PER_PIECE + layer_idx
+        let cur = s.rr_cursors[rr_slot] % sample_count
+        s.rr_cursors[rr_slot] = (cur + 1) % sample_count
+        cur
+    } else {
+        0
+    }
+
+    let (pan_l, pan_r) = audio.equal_power_pan(piece_pan)
+    let amp = vel * piece_gain * s.master_gain
+    let slot = pick_voice_slot(s.voices)
+    s.trigger_seq += 1
+
+    s.voices[slot] = Voice {
+        active: true,
+        piece,
+        layer_idx,
+        sample_idx,
+        cursor: 0,
+        delay_frames,
+        gain_l: amp * pan_l,
+        gain_r: amp * pan_r,
+        age: s.trigger_seq,
+        choke_group,
+        choking: false,
+        choke_fade_remaining: 0,
+        choke_fade_total: CHOKE_FADE_FRAMES,
+    }
+    true
+}
+
+/// Triggers `piece` immediately at offset `0`.
+pub fn Sampler.trigger(mut s: Sampler, piece: DrumPiece, velocity: f32) -> bool {
+    s.trigger_at(piece, velocity, 0)
+}
+
+/// Soft knee limiter: strictly linear for `|x| <= 0.95`, smoothly compressed into `[-1.0, 1.0]` above.
+priv fn soft_limit(x: f32) -> f32 {
+    let knee: f32 = 0.95
+    let ax = x.abs()
+    if ax <= knee {
+        return x
+    }
+    let excess = ax - knee
+    let compressed = knee + 0.05 * audio.tanh7(excess / 0.05)
+    if x < 0.0 { -compressed } else { compressed }
+}
+
+/// Renders `frames` interleaved stereo samples into `out_stereo[0 .. frames * 2]`.
+/// Performs ZERO heap allocations and acquires ZERO locks.
+pub fn Sampler.render_block(mut s: Sampler, mut out_stereo: [f32], frames: u64) {
+    let sample_len = frames * 2
+    if sample_len == 0 || out_stereo.len() < sample_len {
+        return
+    }
+    for i in 0..sample_len {
+        out_stereo[i] = 0.0
+    }
+
+    for vi in 0..s.voices.len() {
+        let v = s.voices[vi]
+        if !v.active {
+            continue
+        }
+
+        let pk_idx = v.piece.index()
+        let sample_buf = s.kit.pieces[pk_idx].layers[v.layer_idx].samples[v.sample_idx].samples
+        let total_frames = sample_buf.len() / 2
+        if total_frames == 0 {
+            s.voices[vi].active = false
+            continue
+        }
+
+        let cursor = v.cursor
+        let delay = v.delay_frames
+        let choking = v.choking
+        let fade_rem = v.choke_fade_remaining
+        let fade_tot_f = if v.choke_fade_total > 0 { v.choke_fade_total.to_f32() } else { 1.0 }
+        let gl = v.gain_l
+        let gr = v.gain_r
+        let still_active = true
+
+        for fi in 0..frames {
+            if delay > 0 {
+                delay -= 1
+                continue
+            }
+            if cursor >= total_frames {
+                still_active = false
+                break
+            }
+
+            let env: f32 = if choking {
+                if fade_rem == 0 {
+                    still_active = false
+                    break
+                }
+                let e = fade_rem.to_f32() / fade_tot_f
+                fade_rem -= 1
+                if fade_rem == 0 {
+                    still_active = false
+                }
+                e
+            } else {
+                1.0
+            }
+
+            let src_i = cursor * 2
+            let dst_i = fi * 2
+            out_stereo[dst_i] += sample_buf[src_i] * gl * env
+            out_stereo[dst_i + 1] += sample_buf[src_i + 1] * gr * env
+            cursor += 1
+            if !still_active {
+                break
+            }
+        }
+
+        if cursor >= total_frames {
+            still_active = false
+        }
+        s.voices[vi].cursor = cursor
+        s.voices[vi].delay_frames = delay
+        s.voices[vi].choke_fade_remaining = fade_rem
+        s.voices[vi].active = still_active
+    }
+
+    for i in 0..sample_len {
+        out_stereo[i] = soft_limit(out_stereo[i])
+    }
+    s.sample_clock += frames
+}

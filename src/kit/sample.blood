@@ -1,0 +1,209 @@
+namespace bloodykit.kit
+
+/// Canonical internal engine sample rate (48 kHz).
+pub const TARGET_SAMPLE_RATE: u32 = 48000
+
+/// Maximum decoded FLAC PCM byte buffer size per drum sample (64 MiB).
+pub const MAX_FLAC_PCM_BYTES: u64 = 67_108_864
+
+/// Errors returned while loading or decoding drum kit samples and manifests.
+@derive(Eq, Show)
+pub enum KitError {
+    IoFailed { path: str }
+    InvalidJson { detail: str }
+    UnsupportedSchemaVersion { version: u64 }
+    UnknownPiece { name: str }
+    InvalidLayer { piece: str, detail: str }
+    InvalidSamplePath { path: str }
+    DecodeFailed { path: str, detail: str }
+}
+
+/// Interleaved stereo PCM sample buffer normalized to `[-1.0, 1.0]` at `sample_rate`.
+/// Invariant: `samples.len() == frames * 2` (`[L0, R0, L1, R1, ...]`).
+pub struct StereoSample {
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+}
+
+pub fn StereoSample.frames(s: StereoSample) -> u64 {
+    s.samples.len() / 2
+}
+
+pub fn StereoSample.is_empty(s: StereoSample) -> bool {
+    s.samples.len() < 2
+}
+
+pub fn StereoSample.all_finite(s: StereoSample) -> bool {
+    for x in s.samples {
+        if !x.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn StereoSample.peak_abs(s: StereoSample) -> f32 {
+    let peak: f32 = 0.0
+    for x in s.samples {
+        let a = x.abs()
+        if a > peak {
+            peak = a
+        }
+    }
+    peak
+}
+
+/// Helper clamping an integer index into `[0, max_idx]`.
+priv fn clamp_frame_idx(i: i64, max_idx: i64) -> u64 {
+    if i <= 0 {
+        0
+    } else if i >= max_idx {
+        max_idx.to_u64()
+    } else {
+        i.to_u64()
+    }
+}
+
+/// Resamples interleaved stereo `[L0, R0, ...]` PCM from `src_rate` to `48000` Hz
+/// using 4-point cubic Hermite (Catmull-Rom) interpolation.
+pub fn resample_stereo_to_48k(src: [f32], src_rate: u32) -> StereoSample {
+    let src_frames = src.len() / 2
+    if src_frames == 0 || src_rate == 0 {
+        return StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples: [] }
+    }
+    if src_rate == TARGET_SAMPLE_RATE {
+        let out: Vec<f32> = Vec.with_capacity(src_frames * 2)
+        for i in 0..(src_frames * 2) {
+            out.push(src[i])
+        }
+        return StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples: out }
+    }
+
+    let ratio = src_rate.to_f64() / TARGET_SAMPLE_RATE.to_f64()
+    let raw_out = (src_frames.to_f64() / ratio).round().to_u64()
+    let out_frames = if raw_out == 0 { 1u64 } else { raw_out }
+    let out: Vec<f32> = Vec.with_capacity(out_frames * 2)
+    let max_idx = (src_frames - 1).to_i64()
+
+    for oi in 0..out_frames {
+        let pos = oi.to_f64() * ratio
+        let base_f = pos.floor()
+        let base = base_f.to_i64()
+        let frac = (pos - base_f).to_f32()
+
+        let i0 = clamp_frame_idx(base - 1, max_idx) * 2
+        let i1 = clamp_frame_idx(base, max_idx) * 2
+        let i2 = clamp_frame_idx(base + 1, max_idx) * 2
+        let i3 = clamp_frame_idx(base + 2, max_idx) * 2
+
+        let l = audio.hermite4(src[i0], src[i1], src[i2], src[i3], frac)
+        let r = audio.hermite4(src[i0 + 1], src[i1 + 1], src[i2 + 1], src[i3 + 1], frac)
+        out.push(l)
+        out.push(r)
+    }
+
+    StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples: out }
+}
+
+/// Decodes a WAV file byte slice to a 48 kHz interleaved stereo `StereoSample`.
+pub fn decode_wav_48k(path: str, data: [u8]) -> StereoSample fails { KitError } {
+    let buf = try {
+        audio.decode_wav(data)?
+    } catch {
+        e => fail .DecodeFailed { path: path.clone(), detail: "$e" }
+    }
+    if buf.sample_rate == 0 || buf.samples.len() < 2 {
+        fail .DecodeFailed { path: path.clone(), detail: "WAV buffer is empty or has 0 Hz sample rate" }
+    }
+    resample_stereo_to_48k(buf.samples, buf.sample_rate)
+}
+
+/// Decodes one signed little-endian integer PCM sample from `pcm_le[off .. off + byte_width]`
+/// normalized to `[-1.0, 1.0]` per RFC 9639 §8.2.
+priv fn decode_flac_sample_norm(pcm: [u8], off: u64, byte_width: u64, inv_scale: f32) -> f32 {
+    let signed_val: i32 = match byte_width {
+        1 => pcm[off].to_i8().to_i32()
+        2 => {
+            let raw = pcm[off].to_u16() | (pcm[off + 1].to_u16() << 8)
+            raw.to_i16().to_i32()
+        }
+        3 => {
+            let b0 = pcm[off].to_u32()
+            let b1 = pcm[off + 1].to_u32() << 8
+            let b2 = pcm[off + 2].to_u32() << 16
+            let raw = b0 | b1 | b2
+            // Sign-extend 24-bit two's complement to 32-bit signed integer.
+            (raw << 8).to_i32() >> 8
+        }
+        _ => {
+            let b0 = pcm[off].to_u32()
+            let b1 = pcm[off + 1].to_u32() << 8
+            let b2 = pcm[off + 2].to_u32() << 16
+            let b3 = pcm[off + 3].to_u32() << 24
+            (b0 | b1 | b2 | b3).to_i32()
+        }
+    }
+    audio.clamp_f32(signed_val.to_f32() * inv_scale, -1.0, 1.0)
+}
+
+/// Decodes a FLAC file byte slice to a 48 kHz interleaved stereo `StereoSample`.
+pub fn decode_flac_48k(path: str, data: [u8]) -> StereoSample fails { KitError } {
+    let decoded = try {
+        flac.decode(data, MAX_FLAC_PCM_BYTES)?
+    } catch {
+        e => fail .DecodeFailed { path: path.clone(), detail: "$e" }
+    }
+
+    let fmt = decoded.format
+    if fmt.sample_rate == 0 || fmt.channels == 0 || fmt.bits_per_sample < 4 || fmt.bits_per_sample > 32 {
+        fail .DecodeFailed { path: path.clone(), detail: "unsupported FLAC stream format" }
+    }
+
+    let byte_width = ((fmt.bits_per_sample.to_u64() + 7) / 8)
+    let frame_bytes = byte_width * fmt.channels.to_u64()
+    if frame_bytes == 0 || decoded.pcm_le.len() < frame_bytes {
+        fail .DecodeFailed { path: path.clone(), detail: "FLAC decoded zero PCM frames" }
+    }
+
+    let frames = decoded.pcm_le.len() / frame_bytes
+    let denom = (1u64 << (fmt.bits_per_sample.to_u64() - 1)).to_f64()
+    let inv_scale = (1.0 / denom).to_f32()
+    let stereo_src: Vec<f32> = Vec.with_capacity(frames * 2)
+    let has_right = fmt.channels >= 2
+
+    for f in 0..frames {
+        let base = f * frame_bytes
+        let l = decode_flac_sample_norm(decoded.pcm_le, base, byte_width, inv_scale)
+        let r = if has_right {
+            decode_flac_sample_norm(decoded.pcm_le, base + byte_width, byte_width, inv_scale)
+        } else {
+            l
+        }
+        stereo_src.push(l)
+        stereo_src.push(r)
+    }
+
+    resample_stereo_to_48k(stereo_src, fmt.sample_rate)
+}
+
+priv fn has_magic(data: [u8], magic: [u8; 4]) -> bool {
+    if data.len() < 4 {
+        return false
+    }
+    data[0] == magic[0] && data[1] == magic[1] && data[2] == magic[2] && data[3] == magic[3]
+}
+
+/// Decodes either WAV or FLAC bytes (detected by magic bytes or extension) and resamples to 48 kHz.
+pub fn decode_audio_bytes_48k(path: str, data: [u8]) -> StereoSample fails { KitError } {
+    let sample = if has_magic(data, b"fLaC") || path.ends_with(".flac") || path.ends_with(".FLAC") {
+        decode_flac_48k(path, data)?
+    } else if has_magic(data, b"RIFF") || path.ends_with(".wav") || path.ends_with(".WAV") {
+        decode_wav_48k(path, data)?
+    } else {
+        fail .DecodeFailed { path: path.clone(), detail: "unsupported audio format (expected WAV or FLAC)" }
+    }
+    if sample.frames() == 0 || !sample.all_finite() {
+        fail .DecodeFailed { path: path.clone(), detail: "decoded audio contains empty or non-finite samples" }
+    }
+    sample
+}

@@ -1,0 +1,89 @@
+namespace bloodykit.audio_io
+
+/// Target playback ring pre-fill (stereo frames at 48 kHz; 384 frames = 8.0 ms headroom).
+pub const TARGET_PLAYBACK_BUFFER_FRAMES: u64 = 384
+
+/// Render quantum per iteration on the audio render thread (128 stereo frames = 2.67 ms).
+pub const RENDER_QUANTUM_FRAMES: u64 = 128
+
+/// Drains pending scheduled drum hit events from `events`, triggers them on `sampler`,
+/// publishes `HitTelemetry` to `telemetry`, and renders one interleaved stereo block
+/// into `mix_buf[0 .. frames * 2]`.
+///
+/// Real-time discipline: ZERO heap allocations, ZERO locks.
+pub fn render_block_with_rings(
+    mut sampler: bloodykit.kit.Sampler,
+    events: HitEventRing,
+    telemetry: TelemetryRing,
+    mut mix_buf: [f32],
+    frames: u64,
+) -> u64 {
+    let triggered: u64 = 0
+    let block_start = sampler.sample_clock
+    while events.try_pop() is .Some(ev) {
+        let clamped_off = if ev.sample_offset >= frames {
+            if frames > 0 { (frames - 1).to_u32() } else { 0u32 }
+        } else {
+            ev.sample_offset.to_u32()
+        }
+        let did_trigger = if clamped_off == 0 {
+            sampler.trigger(ev.piece, ev.velocity)
+        } else {
+            sampler.trigger_at(ev.piece, ev.velocity, clamped_off)
+        }
+        if did_trigger {
+            triggered += 1
+            let _ = telemetry.try_push(HitTelemetry {
+                piece: ev.piece,
+                velocity: ev.velocity,
+                sample_time: block_start + clamped_off.to_u64(),
+            })
+        }
+    }
+    sampler.render_block(mut mix_buf, frames)
+    triggered
+}
+
+/// Runs the dedicated audio render & capture pump loop until `stop_flag` becomes `true`.
+/// Keeps `AudioBackend`'s lock-free playback ring topped up with rendered drum blocks
+/// and forwards captured mono input frames into `capture_ring`.
+pub fn run_audio_render_loop(
+    move sampler: bloodykit.kit.Sampler,
+    events: HitEventRing,
+    telemetry: TelemetryRing,
+    capture_ring: SpscF32Ring,
+    stop_flag: Atomic<bool>,
+) needs { AudioBackend, std.sys.Clock } {
+    let mix_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 2, 0.0f32)
+    let cap_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 4, 0.0f32)
+
+    while !stop_flag.load(.Acquire) {
+        // Drain captured mono audio from OS backend into the lock-free capture SPSC ring.
+        let cap_n = AudioBackend.read_capture(mut cap_buf)
+        if cap_n > 0 {
+            let cap_slice = cap_buf.view_of()[0..cap_n]
+            let _ = capture_ring.push_slice(cap_slice)
+        }
+
+        // Render drum blocks until playback ring meets low-latency target fill.
+        let rendered_any = false
+        while AudioBackend.playback_buffered_frames() < TARGET_PLAYBACK_BUFFER_FRAMES {
+            let _ = render_block_with_rings(
+                mut sampler,
+                events,
+                telemetry,
+                mut mix_buf,
+                RENDER_QUANTUM_FRAMES,
+            )
+            let written = AudioBackend.write_playback(mix_buf)
+            rendered_any = true
+            if written < RENDER_QUANTUM_FRAMES {
+                break
+            }
+        }
+
+        if !rendered_any {
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+}

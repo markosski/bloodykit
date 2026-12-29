@@ -1,0 +1,19 @@
+# Build outputs
+/bloodykit
+/target/
+*.o
+*.a
+*.dylib
+*.so
+*.ll
+*.bc
+*.profraw
+*.profdata
+
+# Blood local cache/store if ever created locally
+.blood/
+
+# OS / editor
+.DS_Store
+*.swp
+*~

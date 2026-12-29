@@ -1,0 +1,84 @@
+namespace bloodykit.audio_io
+
+/// Canonical engine audio sample rate (Hz).
+pub const ENGINE_SAMPLE_RATE: u32 = 48000
+
+/// Minimum and maximum preferred hardware I/O buffer size (frames).
+pub const MIN_BUFFER_FRAMES: u32 = 128
+pub const MAX_BUFFER_FRAMES: u32 = 256
+
+/// Input peak threshold above which we report active input signal presence (~ -48 dBFS).
+pub const INPUT_SIGNAL_THRESHOLD: f32 = 0.004
+
+/// Description of an OS audio device discovered by the active backend.
+@derive(Eq, Show)
+pub struct AudioDeviceInfo {
+    pub id: u32
+    pub name: str
+    pub input_channels: u32
+    pub output_channels: u32
+    pub nominal_sample_rate: f64
+    pub is_default_input: bool
+    pub is_default_output: bool
+}
+
+/// Configuration for opening/reconfiguring a duplex (or separate in/out) audio stream.
+/// Device ID `0` selects the OS system default device.
+@derive(Copy, Eq, Show)
+pub struct StreamConfig {
+    pub input_device_id: u32 = 0
+    pub input_channel: u32 = 0
+    pub output_device_id: u32 = 0
+    pub buffer_frames: u32 = 128
+    pub target_sample_rate: u32 = 48000
+}
+
+/// Live status snapshot of the audio hardware stream.
+@derive(Eq, Show)
+pub struct StreamStatus {
+    pub running: bool = false
+    pub input_active: bool = false
+    pub output_active: bool = false
+    pub sample_rate: u32 = 48000
+    pub hw_input_sample_rate: u32 = 48000
+    pub hw_output_sample_rate: u32 = 48000
+    pub buffer_frames: u32 = 128
+    pub input_device_id: u32 = 0
+    pub input_channel: u32 = 0
+    pub input_channel_count: u32 = 0
+    pub output_device_id: u32 = 0
+    pub output_channel_count: u32 = 0
+    pub input_peak: f32 = 0.0
+    pub input_rms: f32 = 0.0
+    pub input_signal_present: bool = false
+    pub capture_overruns: u64 = 0
+    pub playback_underruns: u64 = 0
+    pub output_frames_played: u64 = 0
+    pub playback_buffered_frames: u32 = 0
+}
+
+/// Scheduled drum hit event sent from UI/arranger -> audio render thread.
+@derive(Copy, Eq, Show)
+pub struct DrumHitEvent {
+    pub piece: bloodykit.kit.DrumPiece
+    pub velocity: f32
+    pub sample_offset: u64 = 0
+}
+
+/// Trigger telemetry emitted by audio render thread -> UI consumer.
+@derive(Copy, Eq, Show)
+pub struct HitTelemetry {
+    pub piece: bloodykit.kit.DrumPiece
+    pub velocity: f32
+    pub sample_time: u64 = 0
+}
+
+/// Audio backend errors.
+@derive(Copy, Eq, Show)
+pub enum AudioError {
+    InitFailed
+    DeviceNotFound
+    StartFailed
+    UnsupportedPlatform
+    InvalidConfig
+}

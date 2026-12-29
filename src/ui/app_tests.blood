@@ -1,0 +1,197 @@
+namespace bloodykit.ui
+
+priv fn sample_mock_devices() -> Vec<bloodykit.audio_io.AudioDeviceInfo> {
+    [
+        bloodykit.audio_io.AudioDeviceInfo {
+            id: 10,
+            name: "USB Guitar Interface",
+            input_channels: 2,
+            output_channels: 2,
+            nominal_sample_rate: 48000.0,
+            is_default_input: true,
+            is_default_output: false,
+        },
+        bloodykit.audio_io.AudioDeviceInfo {
+            id: 11,
+            name: "MacBook Pro Microphone",
+            input_channels: 1,
+            output_channels: 0,
+            nominal_sample_rate: 48000.0,
+            is_default_input: false,
+            is_default_output: false,
+        },
+        bloodykit.audio_io.AudioDeviceInfo {
+            id: 20,
+            name: "Studio Headphones",
+            input_channels: 0,
+            output_channels: 2,
+            nominal_sample_rate: 48000.0,
+            is_default_input: false,
+            is_default_output: true,
+        },
+    ]
+}
+
+test "headless pkg/ui renders all 18 pads and selectors, and pad clicks trigger lock-free drum events" {
+    let devices = sample_mock_devices()
+    let status = bloodykit.audio_io.StreamStatus {
+        running: true,
+        input_active: true,
+        output_active: true,
+        sample_rate: 48000,
+        hw_input_sample_rate: 48000,
+        hw_output_sample_rate: 48000,
+        buffer_frames: 128,
+        input_device_id: 10,
+        input_channel: 0,
+        input_channel_count: 2,
+        output_device_id: 20,
+        output_channel_count: 2,
+        input_peak: 0.125f32,
+        input_rms: 0.05f32,
+        input_signal_present: true,
+    }
+
+    let state = UiState.from_devices(devices, move status, "BloodyKit Synth (Built-in)")
+    // Defaults to OS default separate input (USB Guitar Interface) and output (Studio Headphones)
+    assert state.current_config().input_device_id == 10
+    assert state.current_config().output_device_id == 20
+    assert state.current_config().input_channel == 0
+
+    let scene = ui.Scene.open<UiMsg>(512, 940.0, 600.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let event_ring = bloodykit.audio_io.HitEventRing.new(64)
+    let reconfig_count = Atomic.new(0u64)
+
+    let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+    assert shell.presented >= 1
+    assert shell.quads > 0
+    assert shell.runs > 0
+    // At least 18 pad buttons + 8 selector/toggle buttons
+    assert shell.hits >= 26
+
+    // Verify all 18 canonical DrumPiece pads are laid out with valid control routes
+    for i in 0u64..bloodykit.kit.PIECE_COUNT {
+        let p = bloodykit.kit.ALL_PIECES[i]
+        let ctrl = scene.control(pad_button_id(p))
+        assert ctrl is .Some(_)
+    }
+
+    // Click several audition pads via pointer Down/Up and Activate, verifying HitEventRing receives exact events
+    let clicked_pieces: [bloodykit.kit.DrumPiece; 5] = [.Kick, .SnareCenter, .HhOpen, .HhClosed, .Crash1]
+    for p in clicked_pieces {
+        let id = pad_button_id(p)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let action = update_state(mut s, move msg, mut cmds)
+                if action is .TriggerHit { piece, velocity } {
+                    assert event_ring.try_push(bloodykit.audio_io.DrumHitEvent {
+                        piece,
+                        velocity,
+                        sample_offset: 0,
+                    })
+                }
+                cmds
+            },
+        )
+    }
+
+    assert state.total_hits == 5
+    assert state.last_hit_piece is .Some(.Crash1)
+    assert event_ring.len() == 5
+
+    for expected_p in clicked_pieces {
+        let .Some(ev) = event_ring.try_pop() else { assert false; return }
+        assert ev.piece == expected_p
+        assert (ev.velocity - DEFAULT_PAD_VELOCITY).abs() < 0.001f32
+    }
+    assert event_ring.is_empty()
+
+    // Verify pointer Down/Up click on a pad rect also triggers a hit event
+    let .Some(splash_rect) = scene.rect_of(pad_button_id(.Splash)) else { assert false; return }
+    assert splash_rect.w > 20.0 && splash_rect.h > 20.0
+    let click_x = splash_rect.x + splash_rect.w * 0.5
+    let click_y = splash_rect.y + splash_rect.h * 0.5
+    scene.input_with(
+        mut state,
+        ui.Input.Down { x: click_x, y: click_y },
+        { s, mut v => draw_view(s, mut v) },
+        { mut s, move msg, move cmds =>
+            let _ = update_state(mut s, move msg, mut cmds)
+            cmds
+        },
+    )
+    scene.input_with(
+        mut state,
+        ui.Input.Up { x: click_x, y: click_y },
+        { s, mut v => draw_view(s, mut v) },
+        { mut s, move msg, move cmds =>
+            let action = update_state(mut s, move msg, mut cmds)
+            if action is .TriggerHit { piece, velocity } {
+                assert event_ring.try_push(bloodykit.audio_io.DrumHitEvent {
+                    piece,
+                    velocity,
+                    sample_offset: 0,
+                })
+            }
+            cmds
+        },
+    )
+    let .Some(splash_ev) = event_ring.try_pop() else { assert false; return }
+    assert splash_ev.piece == bloodykit.kit.DrumPiece.Splash
+    assert state.total_hits == 6
+
+    // Click input channel next, input device next, output device next, and buffer toggle
+    let selector_ids: [ui.Id; 4] = [
+        selector_button_id("in_row", "in_ch_next"),
+        selector_button_id("in_row", "in_dev_next"),
+        selector_button_id("out_row", "out_dev_next"),
+        ui.key("root").child("header").child("status_pills").child("buf_toggle"),
+    ]
+    for sid in selector_ids {
+        assert scene.control(sid) is .Some(_)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: sid },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let action = update_state(mut s, move msg, mut cmds)
+                if action is .Reconfigure { .. } {
+                    let _ = reconfig_count.fetch_add(1, .Relaxed)
+                }
+                cmds
+            },
+        )
+        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+    }
+
+    assert reconfig_count.load(.Acquire) == 4
+    // After in_dev_next, selected input switched to MacBook Pro Microphone (id 11), channel reset to 0
+    assert state.current_config().input_device_id == 11
+    assert state.current_config().input_channel == 0
+    // After out_dev_next, selected output cycled to USB Guitar Interface (id 10)
+    assert state.current_config().output_device_id == 10
+    // After buf_toggle, buffer toggled 128 -> 256
+    assert state.current_config().buffer_frames == 256
+}
+
+test "headless ui.Window.headless renders pad-audition view cleanly" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let devices = sample_mock_devices()
+        let state = UiState.from_devices(
+            devices,
+            bloodykit.audio_io.StreamStatus { running: true, sample_rate: 48000, buffer_frames: 128 },
+            "BloodyKit Synth (Built-in)",
+        )
+        let scene = ui.Scene.open<UiMsg>(512, 940.0, 600.0)
+        let kind = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
+        assert !(kind is .Idle)
+        assert scene.control(pad_button_id(.Kick)) is .Some(_)
+        assert scene.control(pad_button_id(.Splash)) is .Some(_)
+    }
+}

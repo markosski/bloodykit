@@ -1,0 +1,67 @@
+namespace bloodykit.kit
+
+test "DrumPiece canonical 18-piece vocabulary round-trips cleanly" {
+    assert ALL_PIECES.len() == PIECE_COUNT
+    assert PIECE_COUNT == 18
+
+    for i in 0u64..PIECE_COUNT {
+        let p = ALL_PIECES[i]
+        assert p.index() == i
+        let .Some(by_idx) = DrumPiece.from_index(i) else { assert false; return }
+        assert by_idx == p
+
+        let name = p.canonical_name()
+        assert !name.is_empty()
+        let .Some(by_name) = DrumPiece.from_name(name) else { assert false; return }
+        assert by_name == p
+        assert !p.display_name().is_empty()
+    }
+
+    assert DrumPiece.from_index(18) is .None
+    assert DrumPiece.from_name("cowbell") is .None
+}
+
+test "18-piece built-in synth produces finite, non-silent, bounded, click-free 48 kHz samples" {
+    let kit = DrumKit.builtin_synth()
+    assert kit.pieces.len() == PIECE_COUNT
+
+    for i in 0u64..PIECE_COUNT {
+        let piece = ALL_PIECES[i]
+        let pk = kit.pieces[i]
+        assert pk.piece == piece
+        assert pk.layers.len() >= 1
+        assert pk.layers[0].samples.len() >= 1
+
+        let sample = pk.layers[0].samples[0]
+        assert sample.sample_rate == TARGET_SAMPLE_RATE
+        assert sample.frames() >= 2000
+        assert sample.samples.len() == sample.frames() * 2
+        assert sample.all_finite()
+
+        let peak = sample.peak_abs()
+        assert peak >= 0.15f32
+        assert peak <= 0.98f32
+
+        // Click-free start and tail edges
+        assert sample.samples[0].abs() < 0.05f32
+        assert sample.samples[1].abs() < 0.05f32
+        let last_l = sample.samples[sample.samples.len() - 2]
+        let last_r = sample.samples[sample.samples.len() - 1]
+        assert last_l.abs() < 0.05f32
+        assert last_r.abs() < 0.05f32
+    }
+
+    // Distinct musical lengths: open hi-hat rings significantly longer than closed hi-hat
+    let hh_closed_frames = kit.piece_view(.HhClosed).layers[0].samples[0].frames()
+    let hh_open_frames = kit.piece_view(.HhOpen).layers[0].samples[0].frames()
+    assert hh_open_frames > hh_closed_frames * 4
+
+    // Distinct waveforms: kick and snare_center are not identical
+    let kick_s = kit.piece_view(.Kick).layers[0].samples[0]
+    let snare_s = kit.piece_view(.SnareCenter).layers[0].samples[0]
+    let diff: f32 = 0.0
+    for f in 0u64..1000 {
+        diff += (kick_s.samples[f * 2] - snare_s.samples[f * 2]).abs()
+    }
+    assert diff > 10.0f32
+}

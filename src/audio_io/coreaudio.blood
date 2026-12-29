@@ -1,0 +1,201 @@
+namespace bloodykit.audio_io
+
+/// Raw C ABI device description matching `BkDeviceInfo` in `c/coreaudio_shim.c`.
+@repr(C)
+priv struct RawDeviceInfo {
+    device_id: u32 = 0
+    input_channels: u32 = 0
+    output_channels: u32 = 0
+    name_len: u32 = 0
+    nominal_sample_rate: f64 = 48000.0
+    is_default_input: u8 = 0
+    is_default_output: u8 = 0
+    pad0: u8 = 0
+    pad1: u8 = 0
+    pad2: u8 = 0
+    pad3: u8 = 0
+    pad4: u8 = 0
+    pad5: u8 = 0
+    name: [u8; 128] = [0; 128]
+}
+
+/// Raw C ABI stream status matching `BkStreamStatus` in `c/coreaudio_shim.c`.
+@repr(C)
+priv struct RawStreamStatus {
+    capture_overruns: u64 = 0
+    playback_underruns: u64 = 0
+    output_frames_played: u64 = 0
+    sample_rate: u32 = 48000
+    hw_input_sample_rate: u32 = 48000
+    hw_output_sample_rate: u32 = 48000
+    buffer_frames: u32 = 128
+    input_device_id: u32 = 0
+    input_channel: u32 = 0
+    input_channel_count: u32 = 0
+    output_device_id: u32 = 0
+    output_channel_count: u32 = 0
+    input_peak_bits: u32 = 0
+    input_rms_bits: u32 = 0
+    playback_buffered_frames: u32 = 0
+    running: u8 = 0
+    input_active: u8 = 0
+    output_active: u8 = 0
+    pad0: u8 = 0
+    pad1: u8 = 0
+    pad2: u8 = 0
+    pad3: u8 = 0
+    pad4: u8 = 0
+}
+
+/// Thin FFI binding to `c/coreaudio_shim.c` (macOS AUHAL).
+/// Marked `shareable` because ring buffer I/O (`read_capture`, `write_playback`,
+/// `playback_buffered_frames`) uses strictly SPSC C11 atomics on fixed inline storage,
+/// while control operations (`start`, `stop`, `get_status`, device enumeration) run on
+/// the control thread and preserve SPSC cursor ownership across reconfigurations.
+pub shareable extern service CoreAudioShim {
+    fn create() -> u64 = "bk_ca_create"
+    fn destroy(handle: u64) -> () = "bk_ca_destroy"
+    fn device_count() -> u32 = "bk_ca_device_count"
+    fn device_info(index: u32, mut out_info: RawDeviceInfo) -> i32 = "bk_ca_device_info"
+    fn start(
+        handle: u64,
+        input_device_id: u32,
+        input_channel: u32,
+        output_device_id: u32,
+        preferred_buffer_frames: u32,
+    ) -> i32 = "bk_ca_start"
+    fn stop(handle: u64) -> () = "bk_ca_stop"
+    fn get_status(handle: u64, mut out_status: RawStreamStatus) -> i32 = "bk_ca_get_status"
+    fn read_capture(handle: u64, mut dst: [f32]) -> u64 = "bk_ca_read_capture"
+    fn write_playback(handle: u64, src: [f32]) -> u64 = "bk_ca_write_playback"
+    fn playback_buffered_frames(handle: u64) -> u64 = "bk_ca_playback_buffered_frames"
+}
+
+priv fn decode_device_name(raw: [u8; 128], raw_len: u32) -> str {
+    let clamped = if raw_len.to_u64() > 128 { 128u64 } else { raw_len.to_u64() }
+    if clamped == 0 {
+        return "Audio Device"
+    }
+    std.text.from_utf8_lossy(raw[0..clamped])
+}
+
+priv fn create_ca_handle() -> u64 needs { CoreAudioShim } {
+    CoreAudioShim.create()
+}
+
+priv fn destroy_ca_handle(handle: u64) needs { CoreAudioShim } {
+    if handle != 0 {
+        CoreAudioShim.destroy(handle)
+    }
+}
+
+/// Live macOS CoreAudio AUHAL implementation of `AudioBackend`.
+pub layer AudioBackend.CoreAudio: AudioBackend needs { CoreAudioShim } {
+    let handle: u64 = create_ca_handle()
+    defer destroy_ca_handle(handle)
+
+    fn list_devices() -> Vec<AudioDeviceInfo> {
+        let count = CoreAudioShim.device_count()
+        let out: Vec<AudioDeviceInfo> = Vec.with_capacity(count.to_u64())
+        for i in 0u32..count {
+            let info = RawDeviceInfo {}
+            let rc = CoreAudioShim.device_info(i, mut info)
+            if rc == 0 {
+                out.push(AudioDeviceInfo {
+                    id: info.device_id,
+                    name: decode_device_name(info.name, info.name_len),
+                    input_channels: info.input_channels,
+                    output_channels: info.output_channels,
+                    nominal_sample_rate: info.nominal_sample_rate,
+                    is_default_input: info.is_default_input != 0,
+                    is_default_output: info.is_default_output != 0,
+                })
+            }
+        }
+        out
+    }
+
+    fn start(config: StreamConfig) -> () fails { AudioError } {
+        if handle == 0 {
+            fail .InitFailed
+        }
+        let buf_frames = if config.buffer_frames < MIN_BUFFER_FRAMES {
+            MIN_BUFFER_FRAMES
+        } else if config.buffer_frames > MAX_BUFFER_FRAMES {
+            MAX_BUFFER_FRAMES
+        } else {
+            config.buffer_frames
+        }
+        let rc = CoreAudioShim.start(
+            handle,
+            config.input_device_id,
+            config.input_channel,
+            config.output_device_id,
+            buf_frames,
+        )
+        if rc != 0 {
+            fail .StartFailed
+        }
+    }
+
+    fn stop() -> () {
+        if handle != 0 {
+            CoreAudioShim.stop(handle)
+        }
+    }
+
+    fn status() -> StreamStatus {
+        if handle == 0 {
+            return StreamStatus {}
+        }
+        let raw = RawStreamStatus {}
+        let rc = CoreAudioShim.get_status(handle, mut raw)
+        if rc != 0 {
+            return StreamStatus {}
+        }
+        let peak = std.f32.from_bits(raw.input_peak_bits)
+        let rms = std.f32.from_bits(raw.input_rms_bits)
+        StreamStatus {
+            running: raw.running != 0,
+            input_active: raw.input_active != 0,
+            output_active: raw.output_active != 0,
+            sample_rate: raw.sample_rate,
+            hw_input_sample_rate: raw.hw_input_sample_rate,
+            hw_output_sample_rate: raw.hw_output_sample_rate,
+            buffer_frames: raw.buffer_frames,
+            input_device_id: raw.input_device_id,
+            input_channel: raw.input_channel,
+            input_channel_count: raw.input_channel_count,
+            output_device_id: raw.output_device_id,
+            output_channel_count: raw.output_channel_count,
+            input_peak: peak,
+            input_rms: rms,
+            input_signal_present: raw.input_active != 0 && peak >= INPUT_SIGNAL_THRESHOLD,
+            capture_overruns: raw.capture_overruns,
+            playback_underruns: raw.playback_underruns,
+            output_frames_played: raw.output_frames_played,
+            playback_buffered_frames: raw.playback_buffered_frames,
+        }
+    }
+
+    fn read_capture(mut dst: [f32]) -> u64 {
+        if handle == 0 || dst.len() == 0 {
+            return 0
+        }
+        CoreAudioShim.read_capture(handle, mut dst)
+    }
+
+    fn write_playback(src: [f32]) -> u64 {
+        if handle == 0 || src.len() < 2 {
+            return 0
+        }
+        CoreAudioShim.write_playback(handle, src)
+    }
+
+    fn playback_buffered_frames() -> u64 {
+        if handle == 0 {
+            return 0
+        }
+        CoreAudioShim.playback_buffered_frames(handle)
+    }
+}

@@ -1,0 +1,75 @@
+namespace bloodykit.kit
+
+/// One velocity layer containing one or more round-robin 48 kHz stereo samples.
+pub struct VelocityLayer {
+    pub min_velocity: f32
+    pub max_velocity: f32
+    pub samples: Vec<StereoSample>
+}
+
+/// Loaded drum piece configuration and velocity-layered samples.
+pub struct PieceKit {
+    pub piece: DrumPiece
+    pub gain: f32
+    pub pan: f32
+    pub choke_group: u32
+    pub chokes_mask: u32
+    pub layers: Vec<VelocityLayer>
+}
+
+/// Complete 18-piece drum kit ready for real-time polyphonic playback.
+pub struct DrumKit {
+    pub name: str
+    pub author: str
+    pub description: str
+    pub pieces: Vec<PieceKit>
+}
+
+/// Returns the `PieceKit` view for `piece` (always valid; `pieces.len() == 18`).
+pub fn DrumKit.piece_view(kit: DrumKit, piece: DrumPiece) -> view PieceKit {
+    kit.pieces[piece.index()]
+}
+
+/// Selects the best matching velocity layer index for `velocity` in `[0.0, 1.0]`.
+///
+/// Rules:
+/// 1. Clamps `velocity` to `[0.0, 1.0]`.
+/// 2. Among layers where `min_velocity <= v <= max_velocity`, picks the highest-index match
+///    (so boundary overlaps like `[0.0, 0.5]` and `[0.5, 1.0]` pick the upper layer at `0.5`).
+/// 3. If `v` falls in a gap between layers, picks the nearest layer interval.
+pub fn PieceKit.select_layer_index(pk: PieceKit, velocity: f32) -> u64 {
+    let n = pk.layers.len()
+    if n <= 1 {
+        return 0
+    }
+    let v = audio.clamp_f32(velocity, 0.0, 1.0)
+    let found = false
+    let matched_idx: u64 = 0
+    for i in 0..n {
+        let layer = pk.layers[i]
+        if v >= layer.min_velocity && v <= layer.max_velocity {
+            found = true
+            matched_idx = i
+        }
+    }
+    if found {
+        return matched_idx
+    }
+
+    // Gap fallback: pick nearest layer boundary.
+    let best_idx: u64 = 0
+    let best_dist: f32 = 10.0
+    for i in 0..n {
+        let layer = pk.layers[i]
+        let d = if v < layer.min_velocity {
+            layer.min_velocity - v
+        } else {
+            v - layer.max_velocity
+        }
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+        }
+    }
+    best_idx
+}

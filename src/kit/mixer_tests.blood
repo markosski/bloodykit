@@ -1,0 +1,174 @@
+namespace bloodykit.kit
+
+/// Builds a deterministic synthetic test kit with constant-amplitude samples for exact mixer math tests.
+priv fn make_constant_test_kit(frames: u64) -> DrumKit {
+    let kit = DrumKit.builtin_synth()
+    for i in 0u64..PIECE_COUNT {
+        let p = ALL_PIECES[i]
+        let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+        for _ in 0..frames {
+            samples.push(0.4f32)
+            samples.push(0.4f32)
+        }
+        let pk = PieceKit {
+            piece: p,
+            gain: 1.0,
+            pan: 0.0,
+            choke_group: p.default_choke_group(),
+            chokes_mask: p.default_chokes_mask(),
+            layers: [VelocityLayer {
+                min_velocity: 0.0,
+                max_velocity: 1.0,
+                samples: [StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples }],
+            }],
+        }
+        let _ = std.mem.replace(mut kit.pieces[i], move pk)
+    }
+    kit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_trigger_and_render(mut sampler: Sampler, mut out: [f32]) {
+    let _ = sampler.trigger(.Kick, 0.8f32)
+    let _ = sampler.trigger(.HhOpen, 0.7f32)
+    sampler.render_block(mut out, 128)
+    let _ = sampler.trigger(.HhClosed, 0.9f32)
+    sampler.render_block(mut out, 128)
+}
+
+test "Sampler multi-voice mixing and exact velocity scaling" {
+    let kit = make_constant_test_kit(512)
+    let sampler = Sampler.new(move kit)
+    let out: Vec<f32> = Vec.filled(256, 0.0f32)
+
+    // Single voice at velocity 0.5 -> 0.4 * 0.5 = 0.2
+    assert sampler.trigger(.Kick, 0.5f32)
+    sampler.render_block(mut out, 128)
+    assert (out[0] - 0.2f32).abs() < 0.002f32
+    assert (out[1] - 0.2f32).abs() < 0.002f32
+
+    // Trigger second voice (SnareCenter) at velocity 1.0 -> total 0.2 + 0.4 = 0.6
+    assert sampler.trigger(.SnareCenter, 1.0f32)
+    assert sampler.active_voice_count() == 2
+    sampler.render_block(mut out, 128)
+    assert (out[0] - 0.6f32).abs() < 0.003f32
+    assert (out[1] - 0.6f32).abs() < 0.003f32
+}
+
+test "Sampler per-piece equal-power panning routes left and right channels" {
+    let kit = make_constant_test_kit(256)
+    kit.pieces[DrumPiece.Crash1.index()].pan = -1.0f32
+    kit.pieces[DrumPiece.Crash2.index()].pan = 1.0f32
+    let sampler = Sampler.new(move kit)
+    let out: Vec<f32> = Vec.filled(128, 0.0f32)
+
+    // Hard left
+    assert sampler.trigger(.Crash1, 1.0f32)
+    sampler.render_block(mut out, 64)
+    assert out[0] > 0.5f32
+    assert out[1].abs() < 0.005f32
+
+    // Render rest to silence Crash1, then trigger hard right
+    sampler.render_block(mut out, 64)
+    sampler.render_block(mut out, 64)
+    sampler.render_block(mut out, 64)
+    sampler.render_block(mut out, 64)
+    assert sampler.active_voice_count() == 0
+
+    assert sampler.trigger(.Crash2, 1.0f32)
+    sampler.render_block(mut out, 64)
+    assert out[0].abs() < 0.005f32
+    assert out[1] > 0.5f32
+}
+
+test "Sampler voice stealing caps active voices at MAX_VOICES" {
+    let kit = make_constant_test_kit(4096)
+    let sampler = Sampler.new(move kit)
+
+    for _ in 0u64..(MAX_VOICES + 16) {
+        assert sampler.trigger(.RideBow, 0.5f32)
+    }
+    assert sampler.active_voice_count() == MAX_VOICES
+
+    let out: Vec<f32> = Vec.filled(256, 0.0f32)
+    sampler.render_block(mut out, 128)
+    // Soft limiter must bound extreme polyphonic sum safely within [-1.0, 1.0]
+    for s in out {
+        assert s.is_finite()
+        assert s >= -1.0f32 && s <= 1.0f32
+    }
+}
+
+test "Sampler enforces hi-hat choke group with smooth fade-out and full mute" {
+    // Use long constant HhOpen (4096 frames) and very short silent/tiny HhClosed (16 frames)
+    // so we can observe HhOpen's smooth fade envelope cleanly!
+    let kit = make_constant_test_kit(4096)
+    let silent_closed: Vec<f32> = Vec.filled(32, 0.0f32)
+    kit.pieces[DrumPiece.HhClosed.index()].layers[0].samples[0] = StereoSample {
+        sample_rate: TARGET_SAMPLE_RATE,
+        samples: silent_closed,
+    }
+    kit.pieces[DrumPiece.HhPedal.index()].layers[0].samples[0] = StereoSample {
+        sample_rate: TARGET_SAMPLE_RATE,
+        samples: Vec.filled(32, 0.0f32),
+    }
+
+    let sampler = Sampler.new(move kit)
+    let out: Vec<f32> = Vec.filled(512, 0.0f32)
+
+    // Trigger HhOpen and verify sustained amplitude 0.4
+    assert sampler.trigger(.HhOpen, 1.0f32)
+    assert sampler.active_voice_count() == 1
+    assert sampler.choking_voice_count() == 0
+    sampler.render_block(mut out, 128)
+    assert (out[0] - 0.4f32).abs() < 0.002f32
+
+    // Trigger HhClosed: must choke HhOpen smoothly over CHOKE_FADE_FRAMES (240 frames)
+    assert sampler.trigger(.HhClosed, 1.0f32)
+    assert sampler.choking_voice_count() == 1
+
+    // Render 256 frames covering the entire 240-frame fade-out
+    sampler.render_block(mut out, 256)
+    // Frame 0 of choke starts near 0.4 (no instantaneous jump to 0!)
+    assert (out[0] - 0.4f32).abs() < 0.01f32
+    // Mid-fade (frame 120) should be near half (~0.2)
+    assert out[120 * 2] > 0.15f32 && out[120 * 2] < 0.25f32
+    // Monotonically decreasing step-to-step (click-free!)
+    for f in 1u64..240 {
+        let prev = out[(f - 1) * 2]
+        let cur = out[f * 2]
+        assert cur <= prev + 0.0001f32
+        assert (prev - cur) < 0.005f32
+    }
+    // After 240 frames, HhOpen is completely silent and deactivated
+    assert out[245 * 2].abs() < 0.0001f32
+    assert sampler.active_voice_count() == 0
+
+    // Also verify HhPedal chokes HhHalfOpen identically
+    assert sampler.trigger(.HhHalfOpen, 1.0f32)
+    assert sampler.trigger(.HhPedal, 1.0f32)
+    assert sampler.choking_voice_count() == 1
+    sampler.render_block(mut out, 256)
+    assert out[245 * 2].abs() < 0.0001f32
+    assert sampler.active_voice_count() == 0
+}
+
+test "Sampler enforces cymbal choke group smoothly and allocates zero heap memory on render" {
+    let kit = make_constant_test_kit(4096)
+    let sampler = Sampler.new(move kit)
+    let out: Vec<f32> = Vec.filled(512, 0.0f32)
+
+    assert sampler.trigger(.Crash1, 1.0f32)
+    sampler.render_block(mut out, 64)
+    assert (out[0] - 0.4f32).abs() < 0.002f32
+
+    sampler.choke_group(CHOKE_GROUP_CRASH1)
+    assert sampler.choking_voice_count() == 1
+    sampler.render_block(mut out, 256)
+    assert out[245 * 2].abs() < 0.0001f32
+    assert sampler.active_voice_count() == 0
+
+    // Prove real-time zero heap allocation during trigger + choke + render
+    let rt_buf: Vec<f32> = Vec.filled(256, 0.0f32)
+    zero_alloc_trigger_and_render(mut sampler, mut rt_buf)
+}

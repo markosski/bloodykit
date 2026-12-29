@@ -1,0 +1,297 @@
+namespace bloodykit.audio_io
+
+/// Rounds `min_cap` up to the next power of two (minimum 2) for bitmask indexing.
+priv fn next_pow2(min_cap: u64) -> u64 {
+    let target = if min_cap < 2 { 2 } else { min_cap }
+    loop (p: u64 = 2) {
+        if p >= target || p >= (1u64 << 30) { break p }
+        continue(p << 1)
+    }
+}
+
+/// Packs `(piece_index: u8, velocity: f32)` into a single `u64` for lock-free atomic storage.
+priv fn pack_piece_velocity(piece: bloodykit.kit.DrumPiece, velocity: f32) -> u64 {
+    let idx = piece.index() & 0xffu64
+    let vel_bits = velocity.to_bits().to_u64()
+    idx | (vel_bits << 32)
+}
+
+/// Unpacks `(piece, velocity)` from a packed `u64`.
+priv fn unpack_piece_velocity(word: u64) -> (bloodykit.kit.DrumPiece, f32) {
+    let idx = word & 0xffu64
+    let piece = bloodykit.kit.DrumPiece.from_index(idx) ?? bloodykit.kit.DrumPiece.Kick
+    let vel_bits = ((word >> 32) & 0xffff_ffffu64).to_u32()
+    (piece, std.f32.from_bits(vel_bits))
+}
+
+// ============================================================================
+// Lock-Free SPSC Ring Buffer for Mono f32 Audio Frames
+// ============================================================================
+
+/// Pre-allocated, lock-free single-producer single-consumer ring buffer for `f32` audio samples.
+/// Uses cache-line-padded monotonic `u64` write/read cursors with Acquire/Release ordering
+/// and zero heap allocations after construction.
+pub struct SpscF32Ring {
+    priv capacity: u64
+    priv mask: u64
+    priv write_pos: std.sync.CachePadded<Atomic<u64>>
+    priv read_pos: std.sync.CachePadded<Atomic<u64>>
+    priv slots: Vec<Atomic<u32>>
+}
+
+pub fn SpscF32Ring.new(min_capacity: u64) -> SpscF32Ring {
+    let cap = next_pow2(min_capacity)
+    let slots: Vec<Atomic<u32>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        slots.push(Atomic.new(0u32))
+    }
+    SpscF32Ring {
+        capacity: cap,
+        mask: cap - 1,
+        write_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        slots,
+    }
+}
+
+pub fn SpscF32Ring.capacity(r: SpscF32Ring) -> u64 {
+    r.capacity
+}
+
+@overflow(wrap)
+pub fn SpscF32Ring.len(r: SpscF32Ring) -> u64 {
+    let w = r.write_pos.value.load(.Acquire)
+    let rd = r.read_pos.value.load(.Acquire)
+    w - rd
+}
+
+pub fn SpscF32Ring.available_space(r: SpscF32Ring) -> u64 {
+    r.capacity - r.len()
+}
+
+pub fn SpscF32Ring.is_empty(r: SpscF32Ring) -> bool {
+    r.len() == 0
+}
+
+pub fn SpscF32Ring.is_full(r: SpscF32Ring) -> bool {
+    r.len() >= r.capacity
+}
+
+/// Attempts to push one sample without blocking or allocating. Returns `false` if full.
+@overflow(wrap)
+pub fn SpscF32Ring.try_push(r: SpscF32Ring, sample: f32) -> bool {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    if (w - rd) >= r.capacity {
+        return false
+    }
+    r.slots[w & r.mask].store(sample.to_bits(), .Relaxed)
+    r.write_pos.value.store(w + 1, .Release)
+    true
+}
+
+/// Attempts to pop one sample without blocking or allocating. Returns `.None` if empty.
+@overflow(wrap)
+pub fn SpscF32Ring.try_pop(r: SpscF32Ring) -> Option<f32> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let bits = r.slots[rd & r.mask].load(.Relaxed)
+    r.read_pos.value.store(rd + 1, .Release)
+    .Some(std.f32.from_bits(bits))
+}
+
+/// Pushes as many samples from `src` as fit without blocking. Returns count pushed.
+@overflow(wrap)
+pub fn SpscF32Ring.push_slice(r: SpscF32Ring, src: [f32]) -> u64 {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    let free = r.capacity - (w - rd)
+    let count = if src.len() < free { src.len() } else { free }
+    for i in 0..count {
+        r.slots[(w + i) & r.mask].store(src[i].to_bits(), .Relaxed)
+    }
+    if count > 0 {
+        r.write_pos.value.store(w + count, .Release)
+    }
+    count
+}
+
+/// Pops up to `dst.len()` samples without blocking. Returns count popped.
+@overflow(wrap)
+pub fn SpscF32Ring.pop_slice(r: SpscF32Ring, mut dst: [f32]) -> u64 {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    let avail = w - rd
+    let count = if dst.len() < avail { dst.len() } else { avail }
+    for i in 0..count {
+        let bits = r.slots[(rd + i) & r.mask].load(.Relaxed)
+        dst[i] = std.f32.from_bits(bits)
+    }
+    if count > 0 {
+        r.read_pos.value.store(rd + count, .Release)
+    }
+    count
+}
+
+// ============================================================================
+// Lock-Free SPSC Ring Buffer for Scheduled Drum Hit Events
+// ============================================================================
+
+/// Pre-allocated, lock-free SPSC ring buffer for `(piece, velocity, sample_offset)` events.
+pub struct HitEventRing {
+    priv capacity: u64
+    priv mask: u64
+    priv write_pos: std.sync.CachePadded<Atomic<u64>>
+    priv read_pos: std.sync.CachePadded<Atomic<u64>>
+    priv meta_slots: Vec<Atomic<u64>>
+    priv offset_slots: Vec<Atomic<u64>>
+}
+
+pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
+    let cap = next_pow2(min_capacity)
+    let meta_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let offset_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        meta_slots.push(Atomic.new(0u64))
+        offset_slots.push(Atomic.new(0u64))
+    }
+    HitEventRing {
+        capacity: cap,
+        mask: cap - 1,
+        write_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        meta_slots,
+        offset_slots,
+    }
+}
+
+pub fn HitEventRing.capacity(r: HitEventRing) -> u64 {
+    r.capacity
+}
+
+@overflow(wrap)
+pub fn HitEventRing.len(r: HitEventRing) -> u64 {
+    let w = r.write_pos.value.load(.Acquire)
+    let rd = r.read_pos.value.load(.Acquire)
+    w - rd
+}
+
+pub fn HitEventRing.is_empty(r: HitEventRing) -> bool {
+    r.len() == 0
+}
+
+pub fn HitEventRing.is_full(r: HitEventRing) -> bool {
+    r.len() >= r.capacity
+}
+
+@overflow(wrap)
+pub fn HitEventRing.try_push(r: HitEventRing, ev: DrumHitEvent) -> bool {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    if (w - rd) >= r.capacity {
+        return false
+    }
+    let idx = w & r.mask
+    r.meta_slots[idx].store(pack_piece_velocity(ev.piece, ev.velocity), .Relaxed)
+    r.offset_slots[idx].store(ev.sample_offset, .Relaxed)
+    r.write_pos.value.store(w + 1, .Release)
+    true
+}
+
+@overflow(wrap)
+pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let idx = rd & r.mask
+    let meta = r.meta_slots[idx].load(.Relaxed)
+    let sample_offset = r.offset_slots[idx].load(.Relaxed)
+    r.read_pos.value.store(rd + 1, .Release)
+    let (piece, velocity) = unpack_piece_velocity(meta)
+    .Some(DrumHitEvent { piece, velocity, sample_offset })
+}
+
+// ============================================================================
+// Lock-Free SPSC Ring Buffer for Hit Telemetry (Audio Thread -> UI Thread)
+// ============================================================================
+
+/// Pre-allocated, lock-free SPSC ring buffer for `(piece, velocity, sample_time)` telemetry.
+pub struct TelemetryRing {
+    priv capacity: u64
+    priv mask: u64
+    priv write_pos: std.sync.CachePadded<Atomic<u64>>
+    priv read_pos: std.sync.CachePadded<Atomic<u64>>
+    priv meta_slots: Vec<Atomic<u64>>
+    priv time_slots: Vec<Atomic<u64>>
+}
+
+pub fn TelemetryRing.new(min_capacity: u64) -> TelemetryRing {
+    let cap = next_pow2(min_capacity)
+    let meta_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let time_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        meta_slots.push(Atomic.new(0u64))
+        time_slots.push(Atomic.new(0u64))
+    }
+    TelemetryRing {
+        capacity: cap,
+        mask: cap - 1,
+        write_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        meta_slots,
+        time_slots,
+    }
+}
+
+pub fn TelemetryRing.capacity(r: TelemetryRing) -> u64 {
+    r.capacity
+}
+
+@overflow(wrap)
+pub fn TelemetryRing.len(r: TelemetryRing) -> u64 {
+    let w = r.write_pos.value.load(.Acquire)
+    let rd = r.read_pos.value.load(.Acquire)
+    w - rd
+}
+
+pub fn TelemetryRing.is_empty(r: TelemetryRing) -> bool {
+    r.len() == 0
+}
+
+pub fn TelemetryRing.is_full(r: TelemetryRing) -> bool {
+    r.len() >= r.capacity
+}
+
+@overflow(wrap)
+pub fn TelemetryRing.try_push(r: TelemetryRing, ev: HitTelemetry) -> bool {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    if (w - rd) >= r.capacity {
+        return false
+    }
+    let idx = w & r.mask
+    r.meta_slots[idx].store(pack_piece_velocity(ev.piece, ev.velocity), .Relaxed)
+    r.time_slots[idx].store(ev.sample_time, .Relaxed)
+    r.write_pos.value.store(w + 1, .Release)
+    true
+}
+
+@overflow(wrap)
+pub fn TelemetryRing.try_pop(r: TelemetryRing) -> Option<HitTelemetry> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let idx = rd & r.mask
+    let meta = r.meta_slots[idx].load(.Relaxed)
+    let sample_time = r.time_slots[idx].load(.Relaxed)
+    r.read_pos.value.store(rd + 1, .Release)
+    let (piece, velocity) = unpack_piece_velocity(meta)
+    .Some(HitTelemetry { piece, velocity, sample_time })
+}

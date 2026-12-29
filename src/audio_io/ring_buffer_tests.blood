@@ -1,0 +1,253 @@
+namespace bloodykit.audio_io
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_f32_roundtrip(r: SpscF32Ring) -> bool {
+    if !r.try_push(0.25f32) { return false }
+    if !r.try_push(-0.75f32) { return false }
+    let a = r.try_pop() ?? 0.0f32
+    let b = r.try_pop() ?? 0.0f32
+    (a - 0.25f32).abs() < 0.0001 && (b + 0.75f32).abs() < 0.0001
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_event_roundtrip(ev_ring: HitEventRing, tel_ring: TelemetryRing) -> bool {
+    let ev = DrumHitEvent { piece: bloodykit.kit.DrumPiece.SnareRimshot, velocity: 0.75f32, sample_offset: 42 }
+    if !ev_ring.try_push(ev) { return false }
+    let .Some(popped) = ev_ring.try_pop() else { return false }
+    let tel = HitTelemetry { piece: popped.piece, velocity: popped.velocity, sample_time: 1000 + popped.sample_offset }
+    if !tel_ring.try_push(tel) { return false }
+    let .Some(ptel) = tel_ring.try_pop() else { return false }
+    ptel.piece == bloodykit.kit.DrumPiece.SnareRimshot && ptel.sample_time == 1042
+}
+
+test "SpscF32Ring FIFO ordering, bounds, and wraparound" {
+    let r = SpscF32Ring.new(5)
+    // Power-of-two rounding: 5 -> 8
+    assert r.capacity() == 8
+    assert r.is_empty()
+    assert !r.is_full()
+    assert r.try_pop() is .None
+
+    // Fill to exact capacity
+    for i in 0u64..8 {
+        assert r.try_push(i.to_f32() * 0.125f32)
+    }
+    assert r.is_full()
+    assert r.len() == 8
+    assert r.available_space() == 0
+    // Extra push must fail cleanly without overwriting
+    assert !r.try_push(99.0f32)
+
+    // Pop half and push again to test wraparound over multiple laps
+    for lap in 0u64..6 {
+        for j in 0u64..4 {
+            let expected = (lap * 4 + j).to_f32() * 0.125f32
+            let .Some(got) = r.try_pop() else { assert false; return }
+            assert (got - expected).abs() < 0.00001f32
+        }
+        assert r.len() == 4
+        for j in 0u64..4 {
+            let next_val = ((lap + 2) * 4 + j).to_f32() * 0.125f32
+            assert r.try_push(next_val)
+        }
+        assert r.is_full()
+    }
+
+    // Drain remaining 8 entries and verify FIFO order
+    for k in 0u64..8 {
+        let expected = (6 * 4 + k).to_f32() * 0.125f32
+        let .Some(got) = r.try_pop() else { assert false; return }
+        assert (got - expected).abs() < 0.00001f32
+    }
+    assert r.is_empty()
+    assert r.try_pop() is .None
+}
+
+test "SpscF32Ring slice push/pop wraparound and zero allocations" {
+    let r = SpscF32Ring.new(8)
+    let src: [f32; 6] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    assert r.push_slice(src) == 6
+    let dst: [f32; 4] = [0.0; 4]
+    assert r.pop_slice(mut dst) == 4
+    assert (dst[0] - 0.1f32).abs() < 0.0001
+    assert (dst[3] - 0.4f32).abs() < 0.0001
+
+    // Push 6 more (wraps around end of 8-slot backing array)
+    let src2: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert r.push_slice(src2) == 6
+    assert r.is_full()
+    // Trying to push when full returns 0
+    assert r.push_slice(src2) == 0
+
+    let out: [f32; 8] = [0.0; 8]
+    assert r.pop_slice(mut out) == 8
+    assert (out[0] - 0.5f32).abs() < 0.0001
+    assert (out[1] - 0.6f32).abs() < 0.0001
+    assert (out[2] - 1.0f32).abs() < 0.0001
+    assert (out[7] - 6.0f32).abs() < 0.0001
+    assert r.is_empty()
+
+    assert zero_alloc_f32_roundtrip(r)
+}
+
+test "HitEventRing and TelemetryRing FIFO, bounds, wraparound, and zero allocs" {
+    let ev_ring = HitEventRing.new(4)
+    let tel_ring = TelemetryRing.new(4)
+    assert ev_ring.capacity() == 4
+    assert tel_ring.capacity() == 4
+    assert ev_ring.is_empty()
+    assert tel_ring.is_empty()
+
+    // Test all 18 canonical pieces across multiple wraparound cycles
+    for i in 0u64..18 {
+        let p = bloodykit.kit.ALL_PIECES[i]
+        let vel = (i + 1).to_f32() / 18.0f32
+        let off = i * 17
+        assert ev_ring.try_push(DrumHitEvent { piece: p, velocity: vel, sample_offset: off })
+        let .Some(got) = ev_ring.try_pop() else { assert false; return }
+        assert got.piece == p
+        assert (got.velocity - vel).abs() < 0.00001f32
+        assert got.sample_offset == off
+    }
+
+    // Fill HitEventRing completely and verify full rejection
+    for i in 0u64..4 {
+        assert ev_ring.try_push(DrumHitEvent {
+            piece: bloodykit.kit.ALL_PIECES[i],
+            velocity: 0.8f32,
+            sample_offset: i,
+        })
+    }
+    assert ev_ring.is_full()
+    assert !ev_ring.try_push(DrumHitEvent {
+        piece: bloodykit.kit.DrumPiece.Crash1,
+        velocity: 1.0f32,
+        sample_offset: 99,
+    })
+    for i in 0u64..4 {
+        let .Some(got) = ev_ring.try_pop() else { assert false; return }
+        assert got.piece == bloodykit.kit.ALL_PIECES[i]
+        assert got.sample_offset == i
+    }
+    assert ev_ring.is_empty()
+
+    // Fill TelemetryRing and verify wraparound + exact sample_time
+    for i in 0u64..4 {
+        assert tel_ring.try_push(HitTelemetry {
+            piece: bloodykit.kit.ALL_PIECES[i + 5],
+            velocity: 0.6f32,
+            sample_time: 48000 + i * 128,
+        })
+    }
+    assert tel_ring.is_full()
+    assert !tel_ring.try_push(HitTelemetry {
+        piece: bloodykit.kit.DrumPiece.Kick,
+        velocity: 1.0f32,
+        sample_time: 0,
+    })
+    for i in 0u64..4 {
+        let .Some(got) = tel_ring.try_pop() else { assert false; return }
+        assert got.piece == bloodykit.kit.ALL_PIECES[i + 5]
+        assert got.sample_time == 48000 + i * 128
+    }
+    assert tel_ring.is_empty()
+
+    assert zero_alloc_event_roundtrip(ev_ring, tel_ring)
+}
+
+test "render_block_with_rings drains events, mixes audio, and publishes telemetry" {
+    let kit = bloodykit.kit.DrumKit.builtin_synth()
+    let sampler = bloodykit.kit.Sampler.new(move kit)
+    let ev_ring = HitEventRing.new(16)
+    let tel_ring = TelemetryRing.new(16)
+
+    assert ev_ring.try_push(DrumHitEvent {
+        piece: bloodykit.kit.DrumPiece.Kick,
+        velocity: 0.9f32,
+        sample_offset: 16,
+    })
+    assert ev_ring.try_push(DrumHitEvent {
+        piece: bloodykit.kit.DrumPiece.SnareCenter,
+        velocity: 0.7f32,
+        sample_offset: 64,
+    })
+
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+    let count = render_block_with_rings(mut sampler, ev_ring, tel_ring, mut mix, 128)
+    assert count == 2
+    assert ev_ring.is_empty()
+
+    let .Some(t0) = tel_ring.try_pop() else { assert false; return }
+    let .Some(t1) = tel_ring.try_pop() else { assert false; return }
+    assert tel_ring.try_pop() is .None
+    assert t0.piece == bloodykit.kit.DrumPiece.Kick && t0.sample_time == 16
+    assert t1.piece == bloodykit.kit.DrumPiece.SnareCenter && t1.sample_time == 64
+
+    // First 16 frames (before Kick offset) must be silent
+    for f in 0u64..16 {
+        assert mix[f * 2] == 0.0f32 && mix[f * 2 + 1] == 0.0f32
+    }
+    // After frame 16 audio must be finite and non-silent
+    let peak: f32 = 0.0
+    for s in mix {
+        assert s.is_finite()
+        let a = s.abs()
+        if a > peak { peak = a }
+    }
+    assert peak > 0.05f32
+}
+
+test "SpscF32Ring preserves exact FIFO ordering across OS threads" {
+    provide { std.tasks.PoolTasks } {
+        let ring = SpscF32Ring.new(64)
+        let total: u64 = 2000
+        let mismatch = Atomic.new(false)
+
+        scope {
+            let producer = fork {
+                let sent: u64 = 0
+                while sent < total {
+                    if ring.try_push(sent.to_f32()) {
+                        sent += 1
+                    }
+                }
+            }
+            let received: u64 = 0
+            while received < total {
+                if ring.try_pop() is .Some(v) {
+                    if (v - received.to_f32()).abs() > 0.001f32 {
+                        mismatch.store(true, .Relaxed)
+                    }
+                    received += 1
+                }
+            }
+            std.tasks.Task.join_ok(move producer)
+        }
+        assert !mismatch.load(.Acquire)
+        assert ring.is_empty()
+    }
+}
+
+test "AudioBackend.Null and AudioBackend.CoreAudio enumerate devices cleanly" {
+    provide { AudioBackend.Null } {
+        let devs = AudioBackend.list_devices()
+        assert input_devices(devs).len() == 1
+        assert output_devices(devs).len() == 1
+        AudioBackend.start(StreamConfig {})?
+        let st = AudioBackend.status()
+        assert st.running && st.sample_rate == ENGINE_SAMPLE_RATE
+        AudioBackend.stop()
+    }
+
+    provide { CoreAudioShim, AudioBackend.CoreAudio } {
+        // Non-disruptive hardware enumeration smoke test on macOS CoreAudio
+        let devs = AudioBackend.list_devices()
+        for d in devs {
+            assert !d.name.is_empty()
+            assert d.nominal_sample_rate > 0.0
+        }
+        let st = AudioBackend.status()
+        assert !st.running
+        assert st.sample_rate == ENGINE_SAMPLE_RATE
+    }
+}

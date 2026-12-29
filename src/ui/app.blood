@@ -1,0 +1,478 @@
+namespace bloodykit.ui
+
+/// Default velocity used when clicking a pad button in the Phase 1 audition UI.
+pub const DEFAULT_PAD_VELOCITY: f32 = 0.88
+
+/// Messages emitted by the minimal Phase 1 pad-audition window.
+@derive(Copy, Eq, Show)
+pub enum UiMsg {
+    HitPad { piece: bloodykit.kit.DrumPiece }
+    PrevInputDevice
+    NextInputDevice
+    PrevInputChannel
+    NextInputChannel
+    PrevOutputDevice
+    NextOutputDevice
+    ToggleBufferFrames
+    RefreshDevices
+    PollStatus
+}
+
+/// Side-effect request returned by `update_state` for the host/audio bridge to execute.
+@derive(Copy, Eq, Show)
+pub enum UiAction {
+    None
+    TriggerHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
+    Reconfigure { config: bloodykit.audio_io.StreamConfig }
+    RefreshDevices
+    PollStatus
+}
+
+/// Pure UI state for the Phase 1 audition window (no linear handles, directly testable headlessly).
+pub struct UiState {
+    pub input_devices: Vec<bloodykit.audio_io.AudioDeviceInfo>
+    pub output_devices: Vec<bloodykit.audio_io.AudioDeviceInfo>
+    pub selected_input_idx: u64 = 0
+    pub selected_input_channel: u32 = 0
+    pub selected_output_idx: u64 = 0
+    pub buffer_frames: u32 = bloodykit.audio_io.MIN_BUFFER_FRAMES
+    pub status: bloodykit.audio_io.StreamStatus = bloodykit.audio_io.StreamStatus {}
+    pub kit_name: str = "BloodyKit Synth (Built-in)"
+    pub last_hit_piece: Option<bloodykit.kit.DrumPiece> = .None
+    pub last_hit_velocity: f32 = 0.0
+    pub total_hits: u64 = 0
+    pub last_error: str = ""
+    pub poll_scheduled: bool = false
+}
+
+/// Builds initial `UiState` from enumerated devices, defaulting to the OS default input/output devices.
+pub fn UiState.from_devices(
+    devices: [bloodykit.audio_io.AudioDeviceInfo],
+    move status: bloodykit.audio_io.StreamStatus,
+    kit_name: str,
+) -> UiState {
+    let in_devs = bloodykit.audio_io.input_devices(devices)
+    let out_devs = bloodykit.audio_io.output_devices(devices)
+
+    let sel_in: u64 = 0
+    for i in 0..in_devs.len() {
+        if in_devs[i].is_default_input {
+            sel_in = i
+            break
+        }
+    }
+    let sel_out: u64 = 0
+    for i in 0..out_devs.len() {
+        if out_devs[i].is_default_output {
+            sel_out = i
+            break
+        }
+    }
+
+    UiState {
+        input_devices: in_devs,
+        output_devices: out_devs,
+        selected_input_idx: sel_in,
+        selected_input_channel: 0,
+        selected_output_idx: sel_out,
+        buffer_frames: if status.buffer_frames >= bloodykit.audio_io.MIN_BUFFER_FRAMES
+            && status.buffer_frames <= bloodykit.audio_io.MAX_BUFFER_FRAMES
+        {
+            status.buffer_frames
+        } else {
+            bloodykit.audio_io.MIN_BUFFER_FRAMES
+        },
+        status,
+        kit_name: kit_name.clone(),
+    }
+}
+
+/// Replaces device lists after a refresh while preserving currently selected device IDs when possible.
+pub fn UiState.sync_devices(mut s: UiState, devices: [bloodykit.audio_io.AudioDeviceInfo]) {
+    let prev_in_id: u32 = if s.selected_input_idx < s.input_devices.len() {
+        s.input_devices[s.selected_input_idx].id
+    } else {
+        0
+    }
+    let prev_out_id: u32 = if s.selected_output_idx < s.output_devices.len() {
+        s.output_devices[s.selected_output_idx].id
+    } else {
+        0
+    }
+
+    s.input_devices = bloodykit.audio_io.input_devices(devices)
+    s.output_devices = bloodykit.audio_io.output_devices(devices)
+
+    let next_in: u64 = 0
+    let matched_in = false
+    for i in 0..s.input_devices.len() {
+        if prev_in_id != 0 && s.input_devices[i].id == prev_in_id {
+            next_in = i
+            matched_in = true
+            break
+        }
+        if !matched_in && s.input_devices[i].is_default_input {
+            next_in = i
+        }
+    }
+    s.selected_input_idx = next_in
+
+    let ch_count = s.selected_input_channel_count()
+    if ch_count == 0 {
+        s.selected_input_channel = 0
+    } else if s.selected_input_channel >= ch_count {
+        s.selected_input_channel = 0
+    }
+
+    let next_out: u64 = 0
+    let matched_out = false
+    for i in 0..s.output_devices.len() {
+        if prev_out_id != 0 && s.output_devices[i].id == prev_out_id {
+            next_out = i
+            matched_out = true
+            break
+        }
+        if !matched_out && s.output_devices[i].is_default_output {
+            next_out = i
+        }
+    }
+    s.selected_output_idx = next_out
+}
+
+/// Returns the channel count of the currently selected input device (at least 1 when unknown).
+pub fn UiState.selected_input_channel_count(s: UiState) -> u32 {
+    if s.selected_input_idx < s.input_devices.len() {
+        s.input_devices[s.selected_input_idx].input_channels
+    } else {
+        0
+    }
+}
+
+/// Returns the `StreamConfig` corresponding to the user's current UI selections.
+pub fn UiState.current_config(s: UiState) -> bloodykit.audio_io.StreamConfig {
+    let in_id: u32 = if s.selected_input_idx < s.input_devices.len() {
+        s.input_devices[s.selected_input_idx].id
+    } else {
+        0
+    }
+    let out_id: u32 = if s.selected_output_idx < s.output_devices.len() {
+        s.output_devices[s.selected_output_idx].id
+    } else {
+        0
+    }
+    bloodykit.audio_io.StreamConfig {
+        input_device_id: in_id,
+        input_channel: s.selected_input_channel,
+        output_device_id: out_id,
+        buffer_frames: s.buffer_frames,
+        target_sample_rate: bloodykit.audio_io.ENGINE_SAMPLE_RATE,
+    }
+}
+
+/// Records telemetry returned from the audio thread via `TelemetryRing`.
+pub fn UiState.record_telemetry(mut s: UiState, tel: bloodykit.audio_io.HitTelemetry) {
+    s.last_hit_piece = .Some(tel.piece)
+    s.last_hit_velocity = tel.velocity
+    s.total_hits += 1
+}
+
+/// Pure state transition function returning a `UiAction` for the host/audio layer.
+pub fn update_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> UiAction {
+    match move msg {
+        .HitPad { piece } => {
+            s.last_hit_piece = .Some(piece)
+            s.last_hit_velocity = DEFAULT_PAD_VELOCITY
+            s.total_hits += 1
+            .TriggerHit { piece, velocity: DEFAULT_PAD_VELOCITY }
+        }
+        .PrevInputDevice => {
+            let n = s.input_devices.len()
+            if n > 0 {
+                s.selected_input_idx = if s.selected_input_idx == 0 { n - 1 } else { s.selected_input_idx - 1 }
+                s.selected_input_channel = 0
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .NextInputDevice => {
+            let n = s.input_devices.len()
+            if n > 0 {
+                s.selected_input_idx = (s.selected_input_idx + 1) % n
+                s.selected_input_channel = 0
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .PrevInputChannel => {
+            let ch_count = s.selected_input_channel_count()
+            if ch_count > 1 {
+                s.selected_input_channel = if s.selected_input_channel == 0 {
+                    ch_count - 1
+                } else {
+                    s.selected_input_channel - 1
+                }
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .NextInputChannel => {
+            let ch_count = s.selected_input_channel_count()
+            if ch_count > 1 {
+                s.selected_input_channel = (s.selected_input_channel + 1) % ch_count
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .PrevOutputDevice => {
+            let n = s.output_devices.len()
+            if n > 0 {
+                s.selected_output_idx = if s.selected_output_idx == 0 { n - 1 } else { s.selected_output_idx - 1 }
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .NextOutputDevice => {
+            let n = s.output_devices.len()
+            if n > 0 {
+                s.selected_output_idx = (s.selected_output_idx + 1) % n
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .ToggleBufferFrames => {
+            s.buffer_frames = if s.buffer_frames <= bloodykit.audio_io.MIN_BUFFER_FRAMES {
+                bloodykit.audio_io.MAX_BUFFER_FRAMES
+            } else {
+                bloodykit.audio_io.MIN_BUFFER_FRAMES
+            }
+            .Reconfigure { config: s.current_config() }
+        }
+        .RefreshDevices => .RefreshDevices
+        .PollStatus => {
+            s.poll_scheduled = true
+            cmds.after(std.time.millis(50), .PollStatus)
+            .PollStatus
+        }
+    }
+}
+
+/// Stable hierarchical `ui.Id` for a drum audition pad (used by headless UI tests).
+priv fn pad_button_id(piece: bloodykit.kit.DrumPiece) -> ui.Id {
+    let row_key = match piece {
+        .Kick | .SnareCenter | .SnareRimshot | .SnareGhost | .SnareSidestick => "pad_row_0"
+        .HhClosed | .HhHalfOpen | .HhOpen | .HhPedal => "pad_row_1"
+        .TomHigh | .TomMid | .TomFloor | .RideBow | .RideBell => "pad_row_2"
+        .Crash1 | .Crash2 | .China | .Splash => "pad_row_3"
+    }
+    ui.key("root").child("pads").child(row_key).child("pad_${piece.canonical_name()}")
+}
+
+/// Stable hierarchical `ui.Id` for device/channel selector buttons (used by headless UI tests).
+priv fn selector_button_id(section: str, key: str) -> ui.Id {
+    ui.key("root").child("io_panel").child(section).child(key)
+}
+
+priv fn draw_pad_row(
+    s: UiState,
+    mut v: ui.View<UiMsg>,
+    row_key: str,
+    pieces: [bloodykit.kit.DrumPiece],
+    pad_style: ui.StyleId,
+    active_pad_style: ui.StyleId,
+) {
+    v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        for p in pieces {
+            let is_last = if s.last_hit_piece is .Some(lp) { lp == p } else { false }
+            let st = if is_last { active_pad_style } else { pad_style }
+            v.button_box(
+                "pad_${p.canonical_name()}",
+                p.display_name(),
+                .Fill,
+                .Fixed { pt: 54.0 },
+                st,
+                .HitPad { piece: p },
+            )
+        }
+    }
+}
+
+/// Renders the minimal Phase 1 pad-audition & CoreAudio device/channel selector window.
+pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
+    let bg_root = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(18, 20, 26, 1.0)),
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 16.0 },
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(28, 31, 40, 1.0)),
+        border: .Some(ui.Color.srgb(52, 58, 74, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0 },
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(240, 242, 248, 1.0)),
+        font: ui.Font { size_pt: 18.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let section_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(156, 166, 190, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+    let value_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(225, 230, 242, 1.0)),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(142, 150, 172, 1.0)),
+        font: ui.Font { size_pt: 11.5 },
+    })
+    let sig_on_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(92, 224, 140, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+    let sig_off_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(156, 166, 190, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(248, 128, 128, 1.0)),
+        font: ui.Font { size_pt: 12.0 },
+    })
+    let ctrl_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(44, 49, 64, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(58, 65, 84, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(74, 84, 108, 1.0)),
+        color: .Some(ui.Color.srgb(235, 238, 246, 1.0)),
+        border: .Some(ui.Color.srgb(72, 80, 102, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let pad_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(38, 43, 56, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(52, 60, 80, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(196, 76, 60, 1.0)),
+        color: .Some(ui.Color.srgb(236, 240, 248, 1.0)),
+        border: .Some(ui.Color.srgb(68, 76, 98, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+    let active_pad_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(168, 56, 46, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(188, 68, 56, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(218, 86, 70, 1.0)),
+        color: .Some(ui.Color.srgb(255, 250, 248, 1.0)),
+        border: .Some(ui.Color.srgb(240, 128, 112, 1.0)),
+        border_w: 1.5,
+        radius: 8.0,
+        font: ui.Font { size_pt: 12.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+
+    let in_name = if s.selected_input_idx < s.input_devices.len() {
+        s.input_devices[s.selected_input_idx].name.clone()
+    } else {
+        "System Default (No Input)"
+    }
+    let out_name = if s.selected_output_idx < s.output_devices.len() {
+        s.output_devices[s.selected_output_idx].name.clone()
+    } else {
+        "System Default"
+    }
+    let ch_count = s.selected_input_channel_count()
+    let ch_label = if ch_count > 0 {
+        "Ch ${s.selected_input_channel + 1} / $ch_count"
+    } else {
+        "Ch --"
+    }
+
+    let sig_label = if !s.status.input_active {
+        "Input: Inactive"
+    } else if s.status.input_signal_present {
+        "Input: Signal Active (peak ${audio.fmt_fixed(s.status.input_peak, 3)})"
+    } else {
+        "Input: Quiet (peak ${audio.fmt_fixed(s.status.input_peak, 3)})"
+    }
+    let sig_style = if s.status.input_signal_present { sig_on_st } else { sig_off_st }
+
+    let last_hit_text = if s.last_hit_piece is .Some(p) {
+        "Last Hit: ${p.display_name()} (total ${s.total_hits})"
+    } else {
+        "Last Hit: None"
+    }
+
+    v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        // Header & status strip
+        v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("title_col", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.label_styled("BloodyKit — Phase 1 Audition", title_st)
+                v.label_styled("Kit: ${s.kit_name}", muted_st)
+            }
+            v.row("status_pills", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.label_styled("Rate: ${s.status.sample_rate} Hz", value_st)
+                v.button_styled("buf_toggle", "Buf: ${s.buffer_frames} f", ctrl_btn_st, .ToggleBufferFrames)
+                v.label_styled(sig_label, sig_style)
+            }
+        }
+
+        // Device & channel selector panel
+        v.col("io_panel", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.row("io_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.label_styled("AUDIO I/O (DRUMS-ONLY OUTPUT)", section_st)
+                v.button_styled("refresh_devs", "Refresh Devices", ctrl_btn_st, .RefreshDevices)
+            }
+
+            v.row("in_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.label_styled("Input Device:", muted_st)
+                v.button_styled("in_dev_prev", "<", ctrl_btn_st, .PrevInputDevice)
+                v.label_styled(in_name, value_st)
+                v.button_styled("in_dev_next", ">", ctrl_btn_st, .NextInputDevice)
+                v.label_styled("Channel:", muted_st)
+                v.button_styled("in_ch_prev", "<", ctrl_btn_st, .PrevInputChannel)
+                v.label_styled(ch_label, value_st)
+                v.button_styled("in_ch_next", ">", ctrl_btn_st, .NextInputChannel)
+            }
+
+            v.row("out_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.label_styled("Output Device:", muted_st)
+                v.button_styled("out_dev_prev", "<", ctrl_btn_st, .PrevOutputDevice)
+                v.label_styled(out_name, value_st)
+                v.button_styled("out_dev_next", ">", ctrl_btn_st, .NextOutputDevice)
+                v.label_styled(last_hit_text, muted_st)
+            }
+
+            if !s.last_error.is_empty() {
+                v.label_styled("Audio note: ${s.last_error}", err_st)
+            }
+        }
+
+        // 18-Piece Audition Pad Grid
+        v.col("pads", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            v.label_styled("18-PIECE DRUM AUDITION PADS", section_st)
+
+            let row0: [bloodykit.kit.DrumPiece; 5] = [
+                .Kick, .SnareCenter, .SnareRimshot, .SnareGhost, .SnareSidestick,
+            ]
+            let row1: [bloodykit.kit.DrumPiece; 4] = [
+                .HhClosed, .HhHalfOpen, .HhOpen, .HhPedal,
+            ]
+            let row2: [bloodykit.kit.DrumPiece; 5] = [
+                .TomHigh, .TomMid, .TomFloor, .RideBow, .RideBell,
+            ]
+            let row3: [bloodykit.kit.DrumPiece; 4] = [
+                .Crash1, .Crash2, .China, .Splash,
+            ]
+
+            draw_pad_row(s, mut v, "pad_row_0", row0, pad_st, active_pad_st)
+            draw_pad_row(s, mut v, "pad_row_1", row1, pad_st, active_pad_st)
+            draw_pad_row(s, mut v, "pad_row_2", row2, pad_st, active_pad_st)
+            draw_pad_row(s, mut v, "pad_row_3", row3, pad_st, active_pad_st)
+        }
+    }
+}

@@ -1,0 +1,219 @@
+namespace bloodykit.kit
+
+/// Helper generating a simple stereo sine WAV at `sample_rate` with `frames` frames.
+priv fn make_test_wav_bytes(sample_rate: u32, frames: u64, freq_hz: f32, amp: f32) -> Vec<u8> fails { audio.Error } {
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    let sr_f = sample_rate.to_f32()
+    for i in 0..frames {
+        let t = i.to_f32() / sr_f
+        let v = (std.f32.TAU * freq_hz * t).sin() * amp
+        samples.push(v)
+        samples.push(v)
+    }
+    let buf = audio.Buffer { sample_rate, samples }
+    audio.encode_wav_i16(buf)?
+}
+
+/// Helper generating a 16-bit signed LE PCM FLAC at `sample_rate` (1 or 2 channels).
+priv fn make_test_flac_bytes(sample_rate: u32, channels: u8, frames: u64, freq_hz: f32, amp: f32) -> Vec<u8> fails { flac.Error } {
+    let pcm: Vec<u8> = Vec.with_capacity(frames * channels.to_u64() * 2)
+    let sr_f = sample_rate.to_f32()
+    for i in 0..frames {
+        let t = i.to_f32() / sr_f
+        let v = (std.f32.TAU * freq_hz * t).sin() * amp
+        let s16 = (v * 32767.0f32).to_i16()
+        let u = s16.to_u16()
+        let lo = (u & 0xffu16).to_u8()
+        let hi = ((u >> 8) & 0xffu16).to_u8()
+        for _ in 0u8..channels {
+            pcm.push(lo)
+            pcm.push(hi)
+        }
+    }
+    let fmt = flac.Format { sample_rate, channels, bits_per_sample: 16u8 }
+    flac.encode(fmt, pcm)?
+}
+
+/// Helper generating a constant-amplitude 48 kHz WAV for exact round-robin / layer verification.
+priv fn make_const_wav_bytes(frames: u64, amp: f32) -> Vec<u8> fails { audio.Error } {
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    for _ in 0..frames {
+        samples.push(amp)
+        samples.push(amp)
+    }
+    audio.encode_wav_f32(audio.Buffer { sample_rate: TARGET_SAMPLE_RATE, samples })?
+}
+
+test "parse_kit_manifest parses valid v1 schema and sorts velocity layers" {
+    let json = """
+    {
+      "schema_version": 1,
+      "name": "Studio Test Kit",
+      "author": "BloodyKit",
+      "description": "Unit test kit",
+      "pieces": {
+        "kick": {
+          "gain_db": 0.0,
+          "pan": 0.0,
+          "layers": [
+            { "min_velocity": 0.6, "max_velocity": 1.0, "samples": ["kick_hard_1.wav", "kick_hard_2.wav"] },
+            { "min_velocity": 0.0, "max_velocity": 0.6, "samples": ["kick_soft_1.flac"] }
+          ]
+        },
+        "hh_closed": {
+          "choke_group": "hihat",
+          "chokes": ["hihat"],
+          "layers": [
+            { "min_velocity": 0.0, "max_velocity": 1.0, "samples": ["hh_c.wav"] }
+          ]
+        }
+      }
+    }
+    """
+    let m = parse_kit_manifest(json)?
+    assert m.schema_version == 1
+    assert m.name == "Studio Test Kit"
+    assert m.pieces.len() == 2
+
+    // Kick layers must be sorted ascending by min_velocity
+    let kick_m = m.pieces[0]
+    assert kick_m.piece == .Kick
+    assert kick_m.layers.len() == 2
+    assert kick_m.layers[0].min_velocity == 0.0f32
+    assert kick_m.layers[1].min_velocity == 0.6f32
+    assert kick_m.layers[1].samples.len() == 2
+}
+
+test "parse_kit_manifest rejects invalid version, unknown pieces, bad layers, and path traversal" {
+    let bad_ver = try parse_kit_manifest(r#"{"schema_version": 2, "pieces": {}}"#)
+    assert bad_ver is .Err(.UnsupportedSchemaVersion { version: 2 })
+
+    let bad_piece = try parse_kit_manifest(r#"{"schema_version": 1, "pieces": {"cowbell": {"layers": [{"samples": ["a.wav"]}]}}}"#)
+    assert bad_piece is .Err(.UnknownPiece { .. })
+
+    let bad_path = try parse_kit_manifest(r#"{"schema_version": 1, "pieces": {"kick": {"layers": [{"samples": ["../escape.wav"]}]}}}"#)
+    assert bad_path is .Err(.InvalidSamplePath { .. })
+
+    let bad_vel = try parse_kit_manifest(r#"{"schema_version": 1, "pieces": {"kick": {"layers": [{"min_velocity": 0.8, "max_velocity": 0.2, "samples": ["a.wav"]}]}}}"#)
+    assert bad_vel is .Err(.InvalidLayer { .. })
+}
+
+test "PieceKit.select_layer_index handles soft, boundary, loud, clamped, and gap velocities" {
+    let s = StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples: [0.5f32, 0.5f32] }
+    let pk = PieceKit {
+        piece: .SnareCenter,
+        gain: 1.0,
+        pan: 0.0,
+        choke_group: 0,
+        chokes_mask: 0,
+        layers: [
+            VelocityLayer { min_velocity: 0.0, max_velocity: 0.35, samples: [s.clone()] },
+            VelocityLayer { min_velocity: 0.55, max_velocity: 0.80, samples: [s.clone()] },
+            VelocityLayer { min_velocity: 0.80, max_velocity: 1.0, samples: [s] },
+        ],
+    }
+
+    assert pk.select_layer_index(0.1) == 0
+    assert pk.select_layer_index(-0.5) == 0
+    assert pk.select_layer_index(0.6) == 1
+    // Boundary overlap at 0.80 picks highest matching layer (layer 2)
+    assert pk.select_layer_index(0.80) == 2
+    assert pk.select_layer_index(1.5) == 2
+    // Gap between 0.35 and 0.55 picks nearest boundary
+    assert pk.select_layer_index(0.40) == 0
+    assert pk.select_layer_index(0.50) == 1
+}
+
+test "load_kit_dir decodes WAV and FLAC, resamples non-48kHz to 48kHz, and cycles round-robin" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("mykit/samples")?
+
+        // 44.1 kHz WAV (4410 frames = 0.1s -> ~4800 frames at 48 kHz)
+        let wav_44k = make_test_wav_bytes(44100, 4410, 220.0, 0.8)?
+        std.sys.Fs.write("mykit/samples/kick_44k.wav", wav_44k)?
+
+        // 96 kHz mono FLAC (9600 frames = 0.1s -> ~4800 frames at 48 kHz)
+        let flac_96k = make_test_flac_bytes(96000, 1, 9600, 440.0, 0.7)?
+        std.sys.Fs.write("mykit/samples/kick_96k.flac", flac_96k)?
+
+        // 44.1 kHz stereo FLAC for snare soft layer
+        let flac_44k = make_test_flac_bytes(44100, 2, 2205, 330.0, 0.6)?
+        std.sys.Fs.write("mykit/samples/snare_soft.flac", flac_44k)?
+
+        // 3 distinct constant-amplitude 48 kHz WAVs for exact round-robin cycling test
+        let rr0 = make_const_wav_bytes(128, 0.25)?
+        let rr1 = make_const_wav_bytes(128, 0.50)?
+        let rr2 = make_const_wav_bytes(128, 0.75)?
+        std.sys.Fs.write("mykit/samples/snare_rr0.wav", rr0)?
+        std.sys.Fs.write("mykit/samples/snare_rr1.wav", rr1)?
+        std.sys.Fs.write("mykit/samples/snare_rr2.wav", rr2)?
+
+        let manifest = """
+        {
+          "schema_version": 1,
+          "name": "Mixed WAV FLAC Kit",
+          "author": "Test",
+          "pieces": {
+            "kick": {
+              "gain_db": 0.0,
+              "pan": 0.0,
+              "layers": [
+                { "min_velocity": 0.0, "max_velocity": 0.5, "samples": ["samples/kick_44k.wav"] },
+                { "min_velocity": 0.5, "max_velocity": 1.0, "samples": ["samples/kick_96k.flac"] }
+              ]
+            },
+            "snare_center": {
+              "gain_db": 0.0,
+              "pan": 0.0,
+              "layers": [
+                { "min_velocity": 0.0, "max_velocity": 0.4, "samples": ["samples/snare_soft.flac"] },
+                { "min_velocity": 0.4, "max_velocity": 1.0, "samples": ["samples/snare_rr0.wav", "samples/snare_rr1.wav", "samples/snare_rr2.wav"] }
+              ]
+            }
+          }
+        }
+        """
+        std.sys.write_text("mykit/kit.json", manifest)?
+
+        let kit = load_kit_dir("mykit")?
+        assert kit.name == "Mixed WAV FLAC Kit"
+        assert kit.pieces.len() == PIECE_COUNT
+
+        // Verify 44.1 kHz WAV resampled to 48 kHz (~4800 frames)
+        let kick_soft = kit.piece_view(.Kick).layers[0].samples[0]
+        assert kick_soft.sample_rate == TARGET_SAMPLE_RATE
+        assert kick_soft.frames() >= 4798 && kick_soft.frames() <= 4802
+        assert kick_soft.all_finite()
+        assert kick_soft.peak_abs() > 0.7f32
+
+        // Verify 96 kHz FLAC resampled to 48 kHz (~4800 frames)
+        let kick_hard = kit.piece_view(.Kick).layers[1].samples[0]
+        assert kick_hard.sample_rate == TARGET_SAMPLE_RATE
+        assert kick_hard.frames() >= 4798 && kick_hard.frames() <= 4802
+        assert kick_hard.all_finite()
+        assert kick_hard.peak_abs() > 0.6f32
+
+        // Verify 44.1 kHz stereo FLAC resampled to 48 kHz (~2400 frames)
+        let snare_soft = kit.piece_view(.SnareCenter).layers[0].samples[0]
+        assert snare_soft.sample_rate == TARGET_SAMPLE_RATE
+        assert snare_soft.frames() >= 2398 && snare_soft.frames() <= 2402
+        assert snare_soft.all_finite()
+        assert snare_soft.peak_abs() > 0.5f32
+
+        // Verify omitted pieces fell back to built-in synth
+        let crash = kit.piece_view(.Crash1).layers[0].samples[0]
+        assert crash.sample_rate == TARGET_SAMPLE_RATE
+        assert crash.frames() >= 2000 && crash.peak_abs() >= 0.15f32
+
+        // Verify round-robin cycling on snare_center hard layer: 0.25 -> 0.50 -> 0.75 -> 0.25
+        let sampler = Sampler.new(move kit)
+        let out: Vec<f32> = Vec.filled(256, 0.0f32)
+        let expected_amps: [f32; 4] = [0.25, 0.50, 0.75, 0.25]
+        for hit_i in 0u64..4 {
+            assert sampler.trigger(.SnareCenter, 1.0f32)
+            sampler.render_block(mut out, 128)
+            assert (out[0] - expected_amps[hit_i]).abs() < 0.01f32
+            assert (out[1] - expected_amps[hit_i]).abs() < 0.01f32
+        }
+    }
+}
