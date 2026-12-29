@@ -1,0 +1,151 @@
+namespace bloodykit.dsp
+
+/// Perceptual dBFS energy mapping bounds (`-48 dBFS .. -4 dBFS` -> `[0.0, 1.0]`).
+priv const ENERGY_FLOOR_DB: f32 = -48.0
+priv const ENERGY_CEIL_DB: f32 = -4.0
+
+/// Swing ratio classification thresholds with hysteresis (`Straight` ~0.50 vs `Shuffle` ~0.62–0.68).
+priv const SWING_WINDOW_MIN: f32 = 0.34
+priv const SWING_WINDOW_MAX: f32 = 0.80
+priv const SWING_ENTER_SHUFFLE: f32 = 0.57
+priv const SWING_EXIT_SHUFFLE: f32 = 0.54
+priv const SWING_EMA_ALPHA: f32 = 0.28
+
+/// Minimum hop RMS required to update spectral brightness (avoids noise/silence skew).
+priv const BRIGHTNESS_ACTIVE_RMS: f32 = 0.008
+
+/// Extracts real-time musical features from STFT frames and beat-locked onsets:
+/// - Swing ratio (`~0.50` straight vs `~0.62–0.68` shuffle) and `FeelKind` classification
+/// - Normalized energy contour (`[0.0, 1.0]`, asymmetric smoothed RMS + onset boost)
+/// - Normalized spectral brightness (`[0.0, 1.0]`, smoothed log spectral centroid)
+/// - Crisp onset flash (`[0.0, 1.0]`) for UI HUD feedback
+/// Zero heap allocations on every method.
+@derive(Copy)
+pub struct FeatureExtractor {
+    pub swing_ratio: f32 = 0.50
+    pub feel: bloodykit.music.FeelKind = .Straight
+    pub energy: f32 = 0.0
+    pub brightness: f32 = 0.0
+    pub onset_flash: f32 = 0.0
+    priv offbeat_count: u32 = 0
+    priv has_brightness: bool = false
+}
+
+pub fn FeatureExtractor.new() -> FeatureExtractor {
+    FeatureExtractor {}
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FeatureExtractor.reset(mut f: FeatureExtractor) {
+    f.swing_ratio = 0.50
+    f.feel = .Straight
+    f.energy = 0.0
+    f.brightness = 0.0
+    f.onset_flash = 0.0
+    f.offbeat_count = 0
+    f.has_brightness = false
+}
+
+/// Maps linear RMS amplitude to a perceptual normalized energy level in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn rms_to_energy(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.003 {
+        return 0.0
+    }
+    let db = 20.0 * std.f32.log10(rms)
+    audio.clamp_f32((db - ENERGY_FLOOR_DB) / (ENERGY_CEIL_DB - ENERGY_FLOOR_DB), 0.0, 1.0)
+}
+
+/// Updates smoothed energy, spectral brightness, and onset flash decay on each 128-sample hop.
+@budget(max_heap_allocs: 0)
+pub fn FeatureExtractor.update_frame(mut f: FeatureExtractor, frame: FrameAnalysis) {
+    let level_rms = if frame.hop_rms > frame.frame_rms { frame.hop_rms } else { frame.frame_rms }
+    let inst_energy = rms_to_energy(level_rms)
+
+    // Fast attack, smooth musical release for live energy contour.
+    let alpha_e = if inst_energy > f.energy { 0.24f32 } else { 0.025f32 }
+    f.energy = audio.clamp_f32(f.energy + alpha_e * (inst_energy - f.energy), 0.0, 1.0)
+    if f.energy < 0.002 && inst_energy == 0.0 {
+        f.energy = 0.0
+    }
+
+    // Update spectral brightness only on active audio frames so silence does not pull tone to 0.
+    if level_rms >= BRIGHTNESS_ACTIVE_RMS && frame.brightness.is_finite() {
+        let b = audio.clamp_f32(frame.brightness, 0.0, 1.0)
+        if !f.has_brightness {
+            f.brightness = b
+            f.has_brightness = true
+        } else {
+            f.brightness = audio.clamp_f32(f.brightness + 0.18 * (b - f.brightness), 0.0, 1.0)
+        }
+    }
+
+    // Smooth onset flash decay (~45 ms half-life at 128-sample hop = 2.67 ms).
+    if f.onset_flash > 0.0 {
+        f.onset_flash *= 0.93
+        if f.onset_flash < 0.005 {
+            f.onset_flash = 0.0
+        }
+    }
+}
+
+/// Updates swing ratio, `FeelKind`, onset flash, and transient energy boost when an onset fires.
+@budget(max_heap_allocs: 0)
+pub fn FeatureExtractor.on_onset(
+    mut f: FeatureExtractor,
+    ev: OnsetEvent,
+    tempo_info: TempoOnsetInfo,
+) {
+    // Crisp onset flash for HUD indicator.
+    let flash = audio.clamp_f32(0.45 + 0.55 * ev.strength, 0.45, 1.0)
+    if flash > f.onset_flash {
+        f.onset_flash = flash
+    }
+
+    // Boost energy slightly on accented transients.
+    let boost = audio.clamp_f32(ev.energy * 0.85 + ev.strength * 0.25, 0.0, 1.0)
+    if boost > f.energy {
+        f.energy = audio.clamp_f32(f.energy + 0.35 * (boost - f.energy), 0.0, 1.0)
+    }
+
+    // Refine brightness immediately on plucked transients.
+    if ev.brightness.is_finite() && ev.energy > 0.03 {
+        let b = audio.clamp_f32(ev.brightness, 0.0, 1.0)
+        if !f.has_brightness {
+            f.brightness = b
+            f.has_brightness = true
+        } else {
+            f.brightness = audio.clamp_f32(f.brightness + 0.22 * (b - f.brightness), 0.0, 1.0)
+        }
+    }
+
+    // Update swing ratio from off-beat onsets falling in `[0.34, 0.80]` of the beat cycle.
+    if tempo_info.has_tempo && !tempo_info.on_beat {
+        let ph = tempo_info.phase_at_onset
+        if ph >= SWING_WINDOW_MIN && ph <= SWING_WINDOW_MAX {
+            if f.offbeat_count == 0 {
+                f.swing_ratio = audio.clamp_f32(0.50 + 0.65 * (ph - 0.50), 0.42, 0.76)
+            } else {
+                f.swing_ratio = audio.clamp_f32(
+                    f.swing_ratio + SWING_EMA_ALPHA * (ph - f.swing_ratio),
+                    0.42,
+                    0.76,
+                )
+            }
+            f.offbeat_count += 1
+            if f.feel == .Straight && f.offbeat_count >= 2 && f.swing_ratio >= SWING_ENTER_SHUFFLE {
+                f.feel = .Shuffle
+            } else if f.feel == .Shuffle && f.swing_ratio <= SWING_EXIT_SHUFFLE {
+                f.feel = .Straight
+            }
+        }
+    }
+}
+
+/// Resets swing/feel tracking when tempo lock is lost and idle resets.
+@budget(max_heap_allocs: 0)
+pub fn FeatureExtractor.on_idle(mut f: FeatureExtractor) {
+    f.swing_ratio = 0.50
+    f.feel = .Straight
+    f.offbeat_count = 0
+}

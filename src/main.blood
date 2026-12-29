@@ -17,13 +17,15 @@ priv fn load_startup_kit(args: [str]) -> (bloodykit.kit.DrumKit, str, str) needs
     (bloodykit.kit.DrumKit.builtin_synth(), "", "")
 }
 
-/// Applies a requested `StreamConfig` to `AudioBackend`, resets the live input level meter so
-/// stale peaks/clips from the previous device never linger, updates the dynamic playback target
-/// buffer size, and rolls back to `s.active_config` if reconfiguration fails.
+/// Applies a requested `StreamConfig` to `AudioBackend`, resets the live input level meter and
+/// DSP worker state so stale peaks/clips or capture frames from the previous device never linger,
+/// updates the dynamic playback target buffer size, and rolls back to `s.active_config` if
+/// reconfiguration fails.
 priv fn apply_stream_config(
     mut s: bloodykit.ui.UiState,
     config: bloodykit.audio_io.StreamConfig,
     target_buffer_frames: Atomic<u64>,
+    dsp_control: bloodykit.dsp.DspControl,
 ) needs { bloodykit.audio_io.AudioBackend } {
     let prev_cfg = s.active_config
     s.meter.reset()
@@ -35,6 +37,7 @@ priv fn apply_stream_config(
             bloodykit.audio_io.target_playback_buffer_frames(s.status),
             .Release,
         )
+        dsp_control.request_reset()
         s.last_error = ""
     } catch {
         e => {
@@ -107,7 +110,10 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
     state.kit_dir = startup_dir
     state.kit_is_custom = !state.kit_dir.is_empty()
     state.kit_load_error = startup_note
-    let capture_drain: Vec<f32> = Vec.filled(2048, 0.0f32)
+
+    // Lock-free DSP snapshot mailbox (UI + future Phase 4 Arranger) and UI -> DSP control channel.
+    let dsp_mailbox = bloodykit.dsp.DspSnapshotMailbox.new()
+    let dsp_control = bloodykit.dsp.DspControl.new(state.time_sig)
 
     let initial_cfg = state.current_config()
     try {
@@ -144,6 +150,16 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
             }
         }
 
+        let dsp_task = fork {
+            bloodykit.dsp.run_dsp_worker(
+                capture,
+                capture_drops,
+                dsp_mailbox,
+                dsp_control,
+                stop_flag,
+            )
+        }
+
         let kit_loader_task = fork {
             bloodykit.ui.run_kit_loader_worker(kit_load_req, kit_load_res)
         }
@@ -173,14 +189,17 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                         let _ = events.try_push(ev)
                     }
                     .Reconfigure { config } => {
-                        apply_stream_config(mut s, config, target_buffer_frames)
+                        apply_stream_config(mut s, config, target_buffer_frames, dsp_control)
+                    }
+                    .SetTimeSignature { meter } => {
+                        dsp_control.set_time_signature(meter)
                     }
                     .RefreshDevices => {
                         let fresh = bloodykit.audio_io.AudioBackend.list_devices()
                         let changed = s.sync_devices(fresh)
                         if changed {
                             let next_cfg = s.current_config()
-                            apply_stream_config(mut s, next_cfg, target_buffer_frames)
+                            apply_stream_config(mut s, next_cfg, target_buffer_frames, dsp_control)
                         }
                     }
                     .BrowseKitFolder => {
@@ -194,9 +213,11 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
                     }
                     .FrameTick | .PollStatus => {
                         s.status = bloodykit.audio_io.AudioBackend.status()
-                        // Drain captured mono audio frames from the SPSC ring so capture never stalls
-                        // before Phase 3 DSP consumes them directly.
-                        while capture.pop_slice(mut capture_drain) > 0 {}
+                        // Pull latest lock-free DSP snapshot from the dedicated DSP worker
+                        // (which has sole consumer ownership of the capture SPSC ring).
+                        if dsp_mailbox.try_read() is .Some(snap) {
+                            s.apply_dsp_snapshot(move snap)
+                        }
                         while telemetry.try_pop() is .Some(tel) {
                             s.record_telemetry(tel)
                         }
@@ -219,12 +240,13 @@ priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move sta
             exit_code = 2
         }
 
-        // Clean shutdown of both background workers.
+        // Clean shutdown of all background workers.
         let _ = kit_load_req.try_send(.Shutdown)
         kit_load_req.close()
         kit_load_res.close()
         stop_flag.store(true, .Release)
         std.tasks.Task.join_ok(move audio_task)
+        std.tasks.Task.join_ok(move dsp_task)
         std.tasks.Task.join_ok(move kit_loader_task)
     }
 

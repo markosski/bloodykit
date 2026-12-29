@@ -1,0 +1,125 @@
+namespace bloodykit.dsp
+
+/// Unified pure-Blood real-time DSP analyzer combining:
+/// - Spectral-flux onset detector (`OnsetDetector`)
+/// - IOI-histogram BPM estimator + Downbeat PLL (`TempoTracker`)
+/// - Swing/energy/brightness feature extractor (`FeatureExtractor`)
+///
+/// Hard real-time guarantee: `process_block`, `notify_capture_drops`, `set_time_signature`,
+/// `reset`, and `snapshot` execute with **zero heap allocations** (`@budget(max_heap_allocs: 0)`).
+pub struct DspAnalyzer {
+    pub onset: OnsetDetector
+    pub tempo: TempoTracker
+    pub features: FeatureExtractor
+    pub last_onset: Option<OnsetEvent> = .None
+    pub last_onset_sample: u64 = 0
+    pub capture_drops: u64 = 0
+    pub sample_clock: u64 = 0
+    pub total_onsets: u64 = 0
+}
+
+pub fn DspAnalyzer.new(time_sig: bloodykit.music.TimeSignature) -> DspAnalyzer {
+    DspAnalyzer {
+        onset: OnsetDetector.new(),
+        tempo: TempoTracker.new(time_sig),
+        features: FeatureExtractor.new(),
+    }
+}
+
+/// Resets all streaming DSP state while keeping pre-allocated buffers intact (zero heap allocs).
+@budget(max_heap_allocs: 0)
+pub fn DspAnalyzer.reset(mut a: DspAnalyzer, time_sig: bloodykit.music.TimeSignature) {
+    a.onset.reset()
+    a.tempo.reset(time_sig)
+    a.features.reset()
+    a.last_onset = .None
+    a.last_onset_sample = 0
+    a.capture_drops = 0
+    a.sample_clock = 0
+    a.total_onsets = 0
+}
+
+/// Updates the active time signature (`4/4`, `3/4`, `6/8`) without breaking beat lock.
+@budget(max_heap_allocs: 0)
+pub fn DspAnalyzer.set_time_signature(mut a: DspAnalyzer, time_sig: bloodykit.music.TimeSignature) {
+    a.tempo.set_time_signature(time_sig)
+}
+
+/// Handles `dropped_samples` lost in `SpscF32Ring` gracefully:
+/// advances sample clock and free-running PLL phase across the gap, flushes STFT frame
+/// boundaries so the discontinuity does not emit a bogus onset, and records `capture_drops`.
+@budget(max_heap_allocs: 0)
+pub fn DspAnalyzer.notify_capture_drops(mut a: DspAnalyzer, dropped_samples: u64) {
+    if dropped_samples == 0 {
+        return
+    }
+    a.capture_drops += dropped_samples
+    a.sample_clock += dropped_samples
+    a.onset.notify_dropout(dropped_samples)
+    a.tempo.advance_samples(dropped_samples, a.sample_clock)
+}
+
+/// Processes a block of 48 kHz mono captured audio samples with **zero heap allocations**.
+/// Returns the number of musical onsets detected within this block.
+@budget(max_heap_allocs: 0)
+pub fn DspAnalyzer.process_block(mut a: DspAnalyzer, samples: [f32]) -> u32 {
+    let detected: u32 = 0
+    let pending_samples: u64 = 0
+
+    for i in 0u64..samples.len() {
+        a.sample_clock += 1
+        pending_samples += 1
+        if a.onset.push_sample(samples[i]) is .Some(frame) {
+            let had_bpm = a.tempo.bpm is .Some(_)
+            a.tempo.advance_samples(pending_samples, a.sample_clock)
+            pending_samples = 0
+
+            if had_bpm && a.tempo.bpm is .None {
+                a.features.on_idle()
+            }
+
+            a.features.update_frame(frame)
+
+            if frame.onset is .Some(ev) {
+                let tinfo = a.tempo.on_onset(ev, a.sample_clock)
+                a.features.on_onset(ev, tinfo)
+                a.last_onset = .Some(ev)
+                a.last_onset_sample = ev.sample_time
+                a.total_onsets += 1
+                detected += 1
+            }
+        }
+    }
+
+    if pending_samples > 0 {
+        let had_bpm = a.tempo.bpm is .Some(_)
+        a.tempo.advance_samples(pending_samples, a.sample_clock)
+        if had_bpm && a.tempo.bpm is .None {
+            a.features.on_idle()
+        }
+    }
+
+    detected
+}
+
+/// Builds a copy-only `DspSnapshot` representing the current real-time DSP state.
+@budget(max_heap_allocs: 0)
+pub fn DspAnalyzer.snapshot(a: DspAnalyzer) -> DspSnapshot {
+    DspSnapshot {
+        bpm: a.tempo.bpm,
+        locked: a.tempo.locked,
+        lock_confidence: a.tempo.lock_confidence,
+        beat_phase: audio.clamp_f32(a.tempo.beat_phase.to_f32(), 0.0, 0.999999),
+        beat_index: a.tempo.beat_index,
+        bar_index: a.tempo.bar_index,
+        time_sig: a.tempo.time_sig,
+        feel: a.features.feel,
+        swing_ratio: a.features.swing_ratio,
+        energy: a.features.energy,
+        brightness: a.features.brightness,
+        onset_flash: a.features.onset_flash,
+        last_onset_sample: a.last_onset_sample,
+        capture_drops: a.capture_drops,
+        sample_clock: a.sample_clock,
+    }
+}

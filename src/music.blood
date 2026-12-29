@@ -1,0 +1,145 @@
+namespace bloodykit.music
+
+/// Live Play Along transport state shared across UI, DSP, and Arranger.
+@derive(Copy, Eq, Show)
+pub enum PlayAlongState {
+    Idle
+    Listening
+    PlayingAlong
+    AutoStop
+}
+
+pub fn PlayAlongState.label(st: PlayAlongState) -> str {
+    match st {
+        .Idle => "Idle"
+        .Listening => "Listening"
+        .PlayingAlong => "Playing Along"
+        .AutoStop => "Auto-Stop"
+    }
+}
+
+/// Supported v1 time signatures from ADR 0001 (`4/4`, `3/4`, `6/8`).
+@derive(Copy, Eq, Show)
+pub enum TimeSignature {
+    FourFour
+    ThreeFour
+    SixEight
+}
+
+pub const ALL_TIME_SIGNATURES: [TimeSignature; 3] = [.FourFour, .ThreeFour, .SixEight]
+
+pub fn TimeSignature.label(ts: TimeSignature) -> str {
+    match ts {
+        .FourFour => "4/4"
+        .ThreeFour => "3/4"
+        .SixEight => "6/8"
+    }
+}
+
+pub fn TimeSignature.key_slug(ts: TimeSignature) -> str {
+    match ts {
+        .FourFour => "4_4"
+        .ThreeFour => "3_4"
+        .SixEight => "6_8"
+    }
+}
+
+/// Number of primary beat pulses per bar (`4` for 4/4, `3` for 3/4, `6` for 6/8).
+@budget(max_heap_allocs: 0)
+pub fn TimeSignature.beats_per_bar(ts: TimeSignature) -> u32 {
+    match ts {
+        .FourFour => 4
+        .ThreeFour => 3
+        .SixEight => 6
+    }
+}
+
+/// Encodes a `TimeSignature` into a stable compact integer for lock-free atomics.
+@budget(max_heap_allocs: 0)
+pub fn TimeSignature.to_code(ts: TimeSignature) -> u32 {
+    match ts {
+        .FourFour => 0
+        .ThreeFour => 1
+        .SixEight => 2
+    }
+}
+
+/// Decodes a compact atomic integer back into a `TimeSignature` (defaults to `4/4`).
+@budget(max_heap_allocs: 0)
+pub fn TimeSignature.from_code(code: u32) -> TimeSignature {
+    match code {
+        1 => .ThreeFour
+        2 => .SixEight
+        _ => .FourFour
+    }
+}
+
+/// Manual groove style override pills (`Auto` delegates to Phase 4 DSP style classifier).
+@derive(Copy, Eq, Show)
+pub enum StyleOverride {
+    Auto
+    Rock
+    Metal
+    Blues
+    Funk
+    Jazz
+    Pop
+}
+
+pub const ALL_STYLE_OVERRIDES: [StyleOverride; 7] = [
+    .Auto, .Rock, .Metal, .Blues, .Funk, .Jazz, .Pop,
+]
+
+pub fn StyleOverride.label(st: StyleOverride) -> str {
+    match st {
+        .Auto => "Auto"
+        .Rock => "Rock"
+        .Metal => "Metal"
+        .Blues => "Blues"
+        .Funk => "Funk"
+        .Jazz => "Jazz"
+        .Pop => "Pop"
+    }
+}
+
+pub fn StyleOverride.key_slug(st: StyleOverride) -> str {
+    match st {
+        .Auto => "auto"
+        .Rock => "rock"
+        .Metal => "metal"
+        .Blues => "blues"
+        .Funk => "funk"
+        .Jazz => "jazz"
+        .Pop => "pop"
+    }
+}
+
+/// Rhythmic subdivision feel detected by the real-time DSP analyzer.
+@derive(Copy, Eq, Show)
+pub enum FeelKind {
+    Straight
+    Shuffle
+}
+
+pub fn FeelKind.label(feel: FeelKind) -> str {
+    match feel {
+        .Straight => "Straight"
+        .Shuffle => "Shuffle"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FeelKind.to_code(feel: FeelKind) -> u32 {
+    match feel {
+        .Straight => 0
+        .Shuffle => 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FeelKind.from_code(code: u32) -> FeelKind {
+    match code {
+        1 => .Shuffle
+        _ => .Straight
+    }
+}

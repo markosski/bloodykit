@@ -1,0 +1,450 @@
+namespace bloodykit.dsp
+
+/// Number of past spectral-flux frames kept for adaptive median + mean thresholding (~85 ms).
+priv const FLUX_HIST_LEN: u64 = 32
+
+/// Per-bin magnitude floor suppressing low-level room/interface noise on 512-pt Hann FFT.
+priv const BIN_MAG_FLOOR: f32 = 0.18
+
+/// Log-compression factor for spectral magnitude `ln(1 + gamma * eff_mag)`.
+priv const LOG_COMPRESS_GAMMA: f32 = 0.60
+
+/// Minimum frame or hop RMS required to emit an onset (~ -40 dBFS).
+priv const NOISE_GATE_RMS: f32 = 0.010
+
+/// Adaptive onset threshold tuning constants.
+priv const FLUX_FLOOR: f32 = 3.5
+priv const THRESH_MEDIAN_MULT: f32 = 1.85
+priv const THRESH_MEAN_MULT: f32 = 0.35
+
+/// Spectral centroid log-frequency mapping bounds (Hz) -> normalized brightness `[0.0, 1.0]`.
+priv const CENTROID_MIN_HZ: f32 = 150.0
+priv const CENTROID_MAX_HZ: f32 = 12000.0
+priv const CENTROID_LOG_SPAN: f32 = 6.321928 // log2(12000 / 150)
+
+/// Result produced for a single 128-sample STFT analysis hop.
+@derive(Copy)
+pub struct FrameAnalysis {
+    pub hop_rms: f32 = 0.0
+    pub frame_rms: f32 = 0.0
+    pub flux: f32 = 0.0
+    pub brightness: f32 = 0.0
+    pub onset: Option<OnsetEvent> = .None
+}
+
+/// Real-time spectral-flux onset detector operating on 48 kHz mono audio with
+/// 512-sample Hann windows, 128-sample hops, SIMD `f32x4` windowing & spectrum
+/// accumulation, adaptive median+mean thresholding, 55 ms refractory period, and
+/// time-domain attack refinement for sub-hop timestamp accuracy.
+pub struct OnsetDetector {
+    priv ring: Vec<f32>
+    priv hann: Vec<f32>
+    priv fft_re: Vec<f32>
+    priv fft_im: Vec<f32>
+    priv prev_log_mag: Vec<f32>
+    priv flux_hist: [f32; 32] = [0.0; 32]
+    priv flux_hist_pos: u64 = 0
+    priv flux_hist_len: u64 = 0
+    priv write_pos: u64 = 0
+    priv hop_filled: u64 = 0
+    priv frames_seen: u64 = 0
+    pub sample_clock: u64 = 0
+    // 3-frame peak-picking pipeline (delays detection by 1 hop = 2.67 ms while stamping exact attack sample)
+    priv flux_prev2: f32 = 0.0
+    priv flux_prev1: f32 = 0.0
+    priv thresh_prev1: f32 = 0.0
+    priv rms_prev1: f32 = 0.0
+    priv brightness_prev1: f32 = 0.0
+    priv peak_sample_prev1: u64 = 0
+    priv prev1_armed: bool = false
+    pub last_onset_sample: u64 = 0
+    pub has_onset: bool = false
+    pub last_hop_rms: f32 = 0.0
+    pub last_frame_rms: f32 = 0.0
+    pub last_brightness: f32 = 0.0
+    pub last_flux: f32 = 0.0
+}
+
+/// Allocates all working buffers once up front so per-block analysis performs zero heap allocations.
+pub fn OnsetDetector.new() -> OnsetDetector {
+    OnsetDetector {
+        ring: Vec.filled(FFT_SIZE, 0.0f32),
+        hann: audio.hann_window(FFT_SIZE),
+        fft_re: Vec.filled(FFT_SIZE, 0.0f32),
+        fft_im: Vec.filled(FFT_SIZE, 0.0f32),
+        prev_log_mag: Vec.filled(FFT_HALF_BINS, 0.0f32),
+    }
+}
+
+/// Resets streaming analysis state (preserving pre-allocated buffers) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn OnsetDetector.reset(mut d: OnsetDetector) {
+    for i in 0u64..FFT_SIZE {
+        d.ring[i] = 0.0
+        d.fft_re[i] = 0.0
+        d.fft_im[i] = 0.0
+    }
+    for i in 0u64..FFT_HALF_BINS {
+        d.prev_log_mag[i] = 0.0
+    }
+    for i in 0u64..FLUX_HIST_LEN {
+        d.flux_hist[i] = 0.0
+    }
+    d.flux_hist_pos = 0
+    d.flux_hist_len = 0
+    d.write_pos = 0
+    d.hop_filled = 0
+    d.frames_seen = 0
+    d.sample_clock = 0
+    d.flux_prev2 = 0.0
+    d.flux_prev1 = 0.0
+    d.thresh_prev1 = 0.0
+    d.rms_prev1 = 0.0
+    d.brightness_prev1 = 0.0
+    d.peak_sample_prev1 = 0
+    d.prev1_armed = false
+    d.last_onset_sample = 0
+    d.has_onset = false
+    d.last_hop_rms = 0.0
+    d.last_frame_rms = 0.0
+    d.last_brightness = 0.0
+    d.last_flux = 0.0
+}
+
+/// Handles a capture-ring dropout cleanly by advancing `sample_clock` and flushing the
+/// STFT frame boundary so the stitch discontinuity does not trigger a false onset.
+@budget(max_heap_allocs: 0)
+pub fn OnsetDetector.notify_dropout(mut d: OnsetDetector, dropped_samples: u64) {
+    d.sample_clock += dropped_samples
+    for i in 0u64..FFT_SIZE {
+        d.ring[i] = 0.0
+    }
+    for i in 0u64..FFT_HALF_BINS {
+        d.prev_log_mag[i] = 0.0
+    }
+    d.write_pos = 0
+    d.hop_filled = 0
+    d.flux_prev2 = 0.0
+    d.flux_prev1 = 0.0
+    d.prev1_armed = false
+}
+
+/// Computes `(median, mean)` of `d.flux_hist[0..len]` using a zero-alloc stack insertion sort.
+@budget(max_heap_allocs: 0)
+priv fn flux_median_and_mean(hist: [f32; 32], len: u64) -> (f32, f32) {
+    if len == 0 {
+        return (0.0, 0.0)
+    }
+    let tmp: [f32; 32] = [0.0; 32]
+    let sum: f32 = 0.0
+    let n = if len > FLUX_HIST_LEN { FLUX_HIST_LEN } else { len }
+    for i in 0u64..n {
+        let v = hist[i]
+        sum += v
+        // Insertion sort into tmp[0..=i]
+        let j = i
+        while j > 0 && tmp[j - 1] > v {
+            tmp[j] = tmp[j - 1]
+            j -= 1
+        }
+        tmp[j] = v
+    }
+    let med = if (n & 1u64) == 1 {
+        tmp[n / 2]
+    } else {
+        0.5 * (tmp[n / 2 - 1] + tmp[n / 2])
+    }
+    (med, sum / n.to_f32())
+}
+
+/// Maps spectral centroid frequency (Hz) logarithmically onto `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn centroid_hz_to_brightness(hz: f32) -> f32 {
+    if !hz.is_finite() || hz <= CENTROID_MIN_HZ {
+        return 0.0
+    }
+    if hz >= CENTROID_MAX_HZ {
+        return 1.0
+    }
+    let norm = std.f32.log2(hz / CENTROID_MIN_HZ) / CENTROID_LOG_SPAN
+    audio.clamp_f32(norm, 0.0, 1.0)
+}
+
+/// Refines the sample timestamp of an onset detected in the 512-sample chronological buffer
+/// `chrono[0..512]` (ending at `frame_end`) by locating the sharpest positive energy jump
+/// across 16-sample mini-windows in the recent 384 samples `[128..512]`.
+@budget(max_heap_allocs: 0)
+priv fn refine_attack_sample(chrono: [f32], frame_end: u64) -> u64 {
+    let mini_rms: [f32; 24] = [0.0; 24]
+    let max_rms: f32 = 0.0
+    for m in 0u64..24 {
+        let base = 128 + m * 16
+        let acc = std.simd.f32x4.splat(0.0)
+        let k: u64 = 0
+        while k < 16 {
+            let v = std.simd.f32x4.load_slice(chrono, base + k)
+            acc = acc + v * v
+            k += 4
+        }
+        let r = std.f32.sqrt(std.simd.f32x4.reduce_add(acc) / 16.0)
+        mini_rms[m] = r
+        if r > max_rms {
+            max_rms = r
+        }
+    }
+
+    if max_rms < 0.005 {
+        return if frame_end >= 192 { frame_end - 192 } else { 0 }
+    }
+
+    // Find the mini-window with the strongest positive jump in RMS (prefers earliest near-peak jump).
+    let best_m: u64 = 0
+    let best_jump: f32 = 0.0
+    for m in 0u64..24 {
+        let prev_e = if m == 0 {
+            0.0f32
+        } else if m == 1 {
+            mini_rms[0]
+        } else {
+            let a = mini_rms[m - 1]
+            let b = mini_rms[m - 2]
+            if a < b { a } else { b }
+        }
+        let jump = mini_rms[m] - prev_e
+        if jump > best_jump {
+            best_jump = jump
+            best_m = m
+        }
+    }
+
+    if best_jump < max_rms * 0.18 {
+        return if frame_end >= 192 { frame_end - 192 } else { 0 }
+    }
+
+    // Refine inside mini-window `best_m` (and optionally the last 8 samples of `best_m - 1`)
+    // to the first sample crossing 25% of the mini-window's peak magnitude.
+    let seg_start = 128 + best_m * 16
+    let seg_peak: f32 = 0.0
+    for j in 0u64..16 {
+        let a = chrono[seg_start + j].abs()
+        if a > seg_peak {
+            seg_peak = a
+        }
+    }
+    let thresh = seg_peak * 0.25
+    let hit_idx = seg_start
+    for j in 0u64..16 {
+        if chrono[seg_start + j].abs() >= thresh {
+            hit_idx = seg_start + j
+            break
+        }
+    }
+
+    let offset_from_end = FFT_SIZE - hit_idx
+    if frame_end >= offset_from_end {
+        frame_end - offset_from_end
+    } else {
+        0
+    }
+}
+
+/// Runs one 512-sample STFT analysis hop ending at `d.sample_clock` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+priv fn OnsetDetector.analyze_hop(mut d: OnsetDetector) -> FrameAnalysis {
+    let wp = d.write_pos
+    let tail_len = FFT_SIZE - wp
+
+    // 1. Copy ring buffer chronologically into fft_re[0..512] (unwindowed first for time-domain refinement & RMS).
+    for i in 0u64..tail_len {
+        d.fft_re[i] = d.ring[wp + i]
+    }
+    for i in 0u64..wp {
+        d.fft_re[tail_len + i] = d.ring[i]
+    }
+
+    // Compute unwindowed frame RMS and newest-hop RMS with SIMD f32x4.
+    let frame_sq_v = std.simd.f32x4.splat(0.0)
+    let hop_sq_v = std.simd.f32x4.splat(0.0)
+    let hop_start = FFT_SIZE - HOP_SIZE
+    let i: u64 = 0
+    while i < FFT_SIZE {
+        let x = std.simd.f32x4.load_slice(d.fft_re, i)
+        let sq = x * x
+        frame_sq_v = frame_sq_v + sq
+        if i >= hop_start {
+            hop_sq_v = hop_sq_v + sq
+        }
+        i += 4
+    }
+    let frame_rms = std.f32.sqrt(std.simd.f32x4.reduce_add(frame_sq_v) / FFT_SIZE.to_f32())
+    let hop_rms = std.f32.sqrt(std.simd.f32x4.reduce_add(hop_sq_v) / HOP_SIZE.to_f32())
+
+    // Save candidate refined attack sample before windowing overwrites fft_re.
+    let refined_sample = if frame_rms >= NOISE_GATE_RMS || hop_rms >= NOISE_GATE_RMS {
+        refine_attack_sample(d.fft_re.view_of(), d.sample_clock)
+    } else if d.sample_clock >= 192 {
+        d.sample_clock - 192
+    } else {
+        0
+    }
+
+    // 2. Apply precomputed Hann window and zero imaginary buffer via SIMD f32x4.
+    let zeros = std.simd.f32x4.splat(0.0)
+    let wi: u64 = 0
+    while wi < FFT_SIZE {
+        let x = std.simd.f32x4.load_slice(d.fft_re, wi)
+        let w = std.simd.f32x4.load_slice(d.hann, wi)
+        std.simd.f32x4.store_slice(x * w, mut d.fft_re, wi)
+        std.simd.f32x4.store_slice(zeros, mut d.fft_im, wi)
+        wi += 4
+    }
+
+    // 3. In-place SIMD-accelerated radix-2 FFT (zero heap allocations).
+    audio.fft_radix2_inplace(mut d.fft_re, mut d.fft_im, FFT_SIZE)
+
+    // 4. Magnitude spectrum, spectral centroid, and log-compressed half-wave rectified spectral flux.
+    let flux: f32 = 0.0
+    let mag_sum_v = std.simd.f32x4.splat(0.0)
+    let wfreq_sum_v = std.simd.f32x4.splat(0.0)
+    let bin_idx_v = std.simd.f32x4.from_array([1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    let four_v = std.simd.f32x4.splat(4.0)
+
+    let b: u64 = 0
+    while b < FFT_HALF_BINS {
+        let k = b + 1
+        let vr = std.simd.f32x4.load_slice(d.fft_re, k)
+        let vi = std.simd.f32x4.load_slice(d.fft_im, k)
+        let vmag = std.simd.f32x4.sqrt(vr * vr + vi * vi)
+
+        mag_sum_v = mag_sum_v + vmag
+        wfreq_sum_v = wfreq_sum_v + vmag * bin_idx_v
+        bin_idx_v = bin_idx_v + four_v
+
+        let mags = std.simd.f32x4.to_array(vmag)
+        for lane in 0u64..4 {
+            let m = mags[lane]
+            let eff = if m > BIN_MAG_FLOOR { m - BIN_MAG_FLOOR } else { 0.0 }
+            let lm = if eff > 0.0 { std.f32.ln(1.0 + LOG_COMPRESS_GAMMA * eff) } else { 0.0 }
+            let prev = d.prev_log_mag[b + lane]
+            let diff = lm - prev
+            if diff > 0.0 {
+                flux += diff
+            }
+            d.prev_log_mag[b + lane] = lm
+        }
+        b += 4
+    }
+
+    let mag_sum = std.simd.f32x4.reduce_add(mag_sum_v)
+    let wfreq_sum = std.simd.f32x4.reduce_add(wfreq_sum_v)
+    let brightness = if mag_sum > 0.01 {
+        let centroid_bin = wfreq_sum / mag_sum
+        let centroid_hz = centroid_bin * (DSP_SAMPLE_RATE_F32 / FFT_SIZE.to_f32())
+        centroid_hz_to_brightness(centroid_hz)
+    } else {
+        0.0
+    }
+
+    // 5. Adaptive median + mean threshold computed from prior flux history BEFORE pushing current flux.
+    let (med_flux, mean_flux) = flux_median_and_mean(d.flux_hist, d.flux_hist_len)
+    let adapt_thresh = med_flux * THRESH_MEDIAN_MULT + mean_flux * THRESH_MEAN_MULT + FLUX_FLOOR
+    let gated_flux = if frame_rms >= NOISE_GATE_RMS || hop_rms >= NOISE_GATE_RMS { flux } else { 0.0 }
+
+    // 6. 3-frame peak picking on the previous frame (prev1) so local maxima are picked cleanly.
+    let emitted: Option<OnsetEvent> = .None
+    if d.prev1_armed
+        && d.flux_prev1 > d.flux_prev2
+        && d.flux_prev1 >= gated_flux
+        && d.flux_prev1 > d.thresh_prev1
+        && d.rms_prev1 >= NOISE_GATE_RMS
+    {
+        let onset_time = d.peak_sample_prev1
+        let past_refractory = if !d.has_onset {
+            true
+        } else if onset_time >= d.last_onset_sample {
+            (onset_time - d.last_onset_sample) >= REFRACTORY_SAMPLES
+        } else {
+            false
+        }
+        if past_refractory {
+            let ratio = d.flux_prev1 / (d.thresh_prev1 + 1.0)
+            let strength = audio.clamp_f32((ratio - 0.5) / 5.5, 0.15, 1.0)
+            let energy = audio.clamp_f32(d.rms_prev1 * 1.6, 0.0, 1.0)
+            d.last_onset_sample = onset_time
+            d.has_onset = true
+            emitted = .Some(OnsetEvent {
+                sample_time: onset_time,
+                strength,
+                energy,
+                brightness: d.brightness_prev1,
+            })
+        }
+    }
+
+    // Update rolling flux history and shift 3-frame peak pipeline.
+    d.flux_hist[d.flux_hist_pos] = gated_flux
+    d.flux_hist_pos = (d.flux_hist_pos + 1) % FLUX_HIST_LEN
+    if d.flux_hist_len < FLUX_HIST_LEN {
+        d.flux_hist_len += 1
+    }
+
+    d.flux_prev2 = d.flux_prev1
+    d.flux_prev1 = gated_flux
+    d.thresh_prev1 = adapt_thresh
+    d.rms_prev1 = if hop_rms > frame_rms { hop_rms } else { frame_rms }
+    d.brightness_prev1 = brightness
+    d.peak_sample_prev1 = refined_sample
+    d.prev1_armed = true
+    d.frames_seen += 1
+
+    d.last_hop_rms = hop_rms
+    d.last_frame_rms = frame_rms
+    d.last_brightness = brightness
+    d.last_flux = gated_flux
+
+    FrameAnalysis {
+        hop_rms,
+        frame_rms,
+        flux: gated_flux,
+        brightness,
+        onset: emitted,
+    }
+}
+
+/// Pushes a single sample into the circular STFT buffer and returns `.Some(FrameAnalysis)`
+/// whenever a 128-sample hop boundary completes. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn OnsetDetector.push_sample(mut d: OnsetDetector, sample: f32) -> Option<FrameAnalysis> {
+    let clean = if sample.is_finite() { sample } else { 0.0 }
+    d.ring[d.write_pos] = clean
+    d.write_pos = (d.write_pos + 1) & (FFT_SIZE - 1)
+    d.sample_clock += 1
+    d.hop_filled += 1
+    if d.hop_filled >= HOP_SIZE {
+        d.hop_filled = 0
+        return .Some(d.analyze_hop())
+    }
+    .None
+}
+
+/// Processes a contiguous block of mono samples, writing up to `out_onsets.len()` detected
+/// `OnsetEvent`s into `out_onsets` and returning the number of onsets written. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn OnsetDetector.process_block(
+    mut d: OnsetDetector,
+    samples: [f32],
+    mut out_onsets: [OnsetEvent],
+) -> u64 {
+    let emitted: u64 = 0
+    for i in 0u64..samples.len() {
+        if d.push_sample(samples[i]) is .Some(frame) {
+            if frame.onset is .Some(ev) {
+                if emitted < out_onsets.len() {
+                    out_onsets[emitted] = ev
+                    emitted += 1
+                }
+            }
+        }
+    }
+    emitted
+}

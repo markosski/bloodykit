@@ -450,7 +450,7 @@ test "headless transport bar, time signature, and style override pills transitio
         assert state.bpm is .None
 
         // Select time signatures: 3/4, 6/8, 4/4
-        for ts in ALL_TIME_SIGNATURES {
+        for ts in bloodykit.music.ALL_TIME_SIGNATURES {
             scene.input_with(
                 mut state,
                 ui.Input.Activate { id: meter_pill_id(ts) },
@@ -464,7 +464,7 @@ test "headless transport bar, time signature, and style override pills transitio
         }
 
         // Select every manual style override pill
-        for st_opt in ALL_STYLE_OVERRIDES {
+        for st_opt in bloodykit.music.ALL_STYLE_OVERRIDES {
             scene.input_with(
                 mut state,
                 ui.Input.Activate { id: style_pill_id(st_opt) },
@@ -660,5 +660,115 @@ test "S1 and S4: async kit loader worker, non-blocking loading state, concise du
             kit_load_req.close()
             std.tasks.Task.join_ok(move loader_worker)
         }
+    }
+}
+
+test "Phase 3 headless UI HUD renders DspSnapshot lock states, BPM, beat/downbeat pulses, feel, features, and drops" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let state = UiState.from_devices(
+            sample_mock_devices(),
+            bloodykit.audio_io.StreamStatus {
+                running: true,
+                input_active: true,
+                output_active: true,
+                sample_rate: 48000,
+                buffer_frames: 128,
+            },
+            "BloodyKit Synth (Built-in)",
+        )
+        let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // 1. Initial Idle state: "-- BPM", LockState.Idle, zero drops
+        assert format_bpm_readout(state.bpm) == "-- BPM"
+        assert state.dsp.lock_state() == .Idle
+        assert format_lock_badge(state.dsp) == "Idle"
+        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+        assert scene.rect_of(dsp_bar_id()) is .Some(_)
+        assert scene.rect_of(dsp_beat_strip_id()) is .Some(_)
+
+        // 2. Listening state (active guitar energy, not yet locked)
+        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
+            bpm: .None,
+            locked: false,
+            lock_confidence: 0.12,
+            energy: 0.42,
+            brightness: 0.25,
+            onset_flash: 0.85,
+            last_onset_sample: 4800,
+            sample_clock: 9600,
+        })
+        assert state.dsp.lock_state() == .Listening
+        assert format_lock_badge(state.dsp) == "Listening"
+        assert format_bpm_readout(state.bpm) == "-- BPM"
+        assert format_brightness_badge(state.dsp.brightness) == "Tone: Warm 25%"
+        scene.invalidate()
+        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+
+        // 3. Locking state (initial BPM estimate acquired, confidence rising)
+        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
+            bpm: .Some(120.4f32),
+            locked: false,
+            lock_confidence: 0.46,
+            beat_phase: 0.10,
+            beat_index: 0,
+            bar_index: 0,
+            time_sig: .FourFour,
+            feel: .Straight,
+            swing_ratio: 0.50,
+            energy: 0.58,
+            brightness: 0.50,
+            onset_flash: 0.60,
+            sample_clock: 48000,
+        })
+        assert state.dsp.lock_state() == .Locking
+        assert format_lock_badge(state.dsp) == "Locking 46%"
+        assert format_bpm_readout(state.bpm) == "120.4 BPM"
+        assert format_feel_badge(state.dsp) == "Straight 50%"
+        assert format_brightness_badge(state.dsp.brightness) == "Tone: Mid 50%"
+        scene.invalidate()
+        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+
+        // 4. Locked state across 4/4, 3/4, and 6/8 with Shuffle feel, bright tone, downbeat pulse, and capture drops
+        let cmds = ui.Cmds.new<UiMsg>()
+        let meter_action = update_state(mut state, .SetTimeSignature { meter: .SixEight }, mut cmds)
+        assert meter_action == .SetTimeSignature { meter: .SixEight }
+        assert state.time_sig == .SixEight
+
+        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
+            bpm: .Some(132.8f32),
+            locked: true,
+            lock_confidence: 0.94,
+            beat_phase: 0.04,
+            beat_index: 0,
+            bar_index: 3,
+            time_sig: .SixEight,
+            feel: .Shuffle,
+            swing_ratio: 0.66,
+            energy: 0.86,
+            brightness: 0.82,
+            onset_flash: 0.92,
+            last_onset_sample: 240000,
+            capture_drops: 128,
+            sample_clock: 240128,
+        })
+        assert state.dsp.lock_state() == .Locked
+        assert format_lock_badge(state.dsp) == "Locked 94%"
+        assert format_bpm_readout(state.bpm) == "132.8 BPM"
+        assert format_feel_badge(state.dsp) == "Shuffle 66%"
+        assert format_brightness_badge(state.dsp.brightness) == "Tone: Bright 82%"
+
+        // Render Locked 6/8 (downbeat beat 1 + secondary beat 4) and 3/4 cleanly through headless Window
+        scene.invalidate()
+        let k6 = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
+        assert !(k6 is .Idle)
+
+        let _ = update_state(mut state, .SetTimeSignature { meter: .ThreeFour }, mut cmds)
+        state.dsp.beat_index = 2
+        scene.invalidate()
+        let k3 = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
+        assert !(k3 is .Idle)
     }
 }

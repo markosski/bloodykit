@@ -1,0 +1,232 @@
+namespace bloodykit.dsp
+
+/// Number of `u64` atomic payload words needed to encode a full `DspSnapshot`.
+priv const SNAPSHOT_WORDS: u64 = 8
+
+/// Maximum 128-sample capture blocks processed per DSP worker tick before yielding.
+priv const MAX_DSP_BLOCKS_PER_TICK: u64 = 32
+
+/// Maximum bounded seqlock retries before returning `.None` on `try_read`.
+priv const SEQLOCK_MAX_RETRIES: u64 = 16
+
+@budget(max_heap_allocs: 0)
+priv fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unpack_lo_u32(word: u64) -> u32 {
+    (word & 0xffff_ffffu64).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unpack_hi_u32(word: u64) -> u32 {
+    ((word >> 32) & 0xffff_ffffu64).to_u32()
+}
+
+/// Lock-free, zero-allocation SPMC seqlock mailbox for publishing `DspSnapshot` from the
+/// dedicated DSP worker thread to any number of concurrent readers (UI thread + Phase 4 Arranger).
+pub struct DspSnapshotMailbox {
+    priv seq: std.sync.CachePadded<Atomic<u64>>
+    priv words: Vec<Atomic<u64>>
+}
+
+pub fn DspSnapshotMailbox.new() -> DspSnapshotMailbox {
+    let words: Vec<Atomic<u64>> = Vec.with_capacity(SNAPSHOT_WORDS)
+    for _ in 0u64..SNAPSHOT_WORDS {
+        words.push(Atomic.new(0u64))
+    }
+    let mb = DspSnapshotMailbox {
+        seq: std.sync.CachePadded.new(Atomic.new(0u64)),
+        words,
+    }
+    mb.publish(DspSnapshot {})
+    mb
+}
+
+/// Publishes a new `DspSnapshot` without blocking or allocating (single-writer DSP worker).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn DspSnapshotMailbox.publish(mb: DspSnapshotMailbox, snap: DspSnapshot) {
+    let (has_bpm, bpm_bits) = match snap.bpm {
+        .Some(b) => (true, b.to_bits())
+        .None => (false, 0u32)
+    }
+    let flags: u32 = (if snap.locked { 1u32 } else { 0u32 })
+        | ((snap.time_sig.to_code() & 0x3u32) << 1)
+        | ((snap.feel.to_code() & 0x1u32) << 3)
+        | (if has_bpm { 1u32 << 4 } else { 0u32 })
+
+    let s = mb.seq.value.load(.Relaxed)
+    mb.seq.value.store(s + 1, .SeqCst)
+
+    mb.words[0].store(pack_u32_pair(bpm_bits, flags), .Relaxed)
+    mb.words[1].store(pack_u32_pair(snap.lock_confidence.to_bits(), snap.beat_phase.to_bits()), .Relaxed)
+    mb.words[2].store(pack_u32_pair(snap.beat_index, snap.bar_index), .Relaxed)
+    mb.words[3].store(pack_u32_pair(snap.swing_ratio.to_bits(), snap.energy.to_bits()), .Relaxed)
+    mb.words[4].store(pack_u32_pair(snap.brightness.to_bits(), snap.onset_flash.to_bits()), .Relaxed)
+    mb.words[5].store(snap.last_onset_sample, .Relaxed)
+    mb.words[6].store(snap.capture_drops, .Relaxed)
+    mb.words[7].store(snap.sample_clock, .Relaxed)
+
+    mb.seq.value.store(s + 2, .SeqCst)
+}
+
+/// Attempts a non-blocking consistent read of the latest published `DspSnapshot`.
+/// Safe for concurrent reads from both the UI thread and Phase 4 Arranger.
+@budget(max_heap_allocs: 0)
+pub fn DspSnapshotMailbox.try_read(mb: DspSnapshotMailbox) -> Option<DspSnapshot> {
+    for _ in 0u64..SEQLOCK_MAX_RETRIES {
+        let s1 = mb.seq.value.load(.SeqCst)
+        if (s1 & 1u64) != 0 {
+            continue
+        }
+        let w0 = mb.words[0].load(.Relaxed)
+        let w1 = mb.words[1].load(.Relaxed)
+        let w2 = mb.words[2].load(.Relaxed)
+        let w3 = mb.words[3].load(.Relaxed)
+        let w4 = mb.words[4].load(.Relaxed)
+        let w5 = mb.words[5].load(.Relaxed)
+        let w6 = mb.words[6].load(.Relaxed)
+        let w7 = mb.words[7].load(.Relaxed)
+        let s2 = mb.seq.value.load(.SeqCst)
+        if s1 == s2 {
+            let bpm_bits = unpack_lo_u32(w0)
+            let flags = unpack_hi_u32(w0)
+            let locked = (flags & 1u32) != 0
+            let time_sig = bloodykit.music.TimeSignature.from_code((flags >> 1) & 0x3u32)
+            let feel = bloodykit.music.FeelKind.from_code((flags >> 3) & 0x1u32)
+            let has_bpm = ((flags >> 4) & 0x1u32) != 0
+            let bpm: Option<f32> = if has_bpm {
+                .Some(std.f32.from_bits(bpm_bits))
+            } else {
+                .None
+            }
+            return .Some(DspSnapshot {
+                bpm,
+                locked,
+                lock_confidence: std.f32.from_bits(unpack_lo_u32(w1)),
+                beat_phase: std.f32.from_bits(unpack_hi_u32(w1)),
+                beat_index: unpack_lo_u32(w2),
+                bar_index: unpack_hi_u32(w2),
+                time_sig,
+                feel,
+                swing_ratio: std.f32.from_bits(unpack_lo_u32(w3)),
+                energy: std.f32.from_bits(unpack_hi_u32(w3)),
+                brightness: std.f32.from_bits(unpack_lo_u32(w4)),
+                onset_flash: std.f32.from_bits(unpack_hi_u32(w4)),
+                last_onset_sample: w5,
+                capture_drops: w6,
+                sample_clock: w7,
+            })
+        }
+    }
+    .None
+}
+
+/// Lock-free UI -> DSP worker control channel for propagating `TimeSignature` changes
+/// and clean resets (e.g., on audio input device reconfiguration).
+pub struct DspControl {
+    priv time_sig_code: Atomic<u32>
+    priv reset_epoch: Atomic<u64>
+}
+
+pub fn DspControl.new(initial_time_sig: bloodykit.music.TimeSignature) -> DspControl {
+    DspControl {
+        time_sig_code: Atomic.new(initial_time_sig.to_code()),
+        reset_epoch: Atomic.new(0u64),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DspControl.set_time_signature(ctrl: DspControl, ts: bloodykit.music.TimeSignature) {
+    ctrl.time_sig_code.store(ts.to_code(), .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DspControl.time_signature(ctrl: DspControl) -> bloodykit.music.TimeSignature {
+    bloodykit.music.TimeSignature.from_code(ctrl.time_sig_code.load(.Acquire))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DspControl.request_reset(ctrl: DspControl) {
+    let _ = ctrl.reset_epoch.fetch_add(1, .AcqRel)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DspControl.epoch(ctrl: DspControl) -> u64 {
+    ctrl.reset_epoch.load(.Acquire)
+}
+
+/// Dedicated DSP worker task with **sole consumer ownership** of `capture_ring`.
+/// Drains captured 48 kHz mono audio in 128-sample blocks, monitors `capture_drops`,
+/// applies UI `TimeSignature` updates and reset requests, runs `DspAnalyzer.process_block`
+/// with zero heap allocations, and publishes `DspSnapshot` lock-free to `mailbox`.
+pub fn run_dsp_worker(
+    capture_ring: bloodykit.audio_io.SpscF32Ring,
+    capture_drops: Atomic<u64>,
+    mailbox: DspSnapshotMailbox,
+    control: DspControl,
+    stop_flag: Atomic<bool>,
+) needs { std.sys.Clock } {
+    let initial_ts = control.time_signature()
+    let analyzer = DspAnalyzer.new(initial_ts)
+    let block_buf: Vec<f32> = Vec.filled(HOP_SIZE, 0.0f32)
+    let last_drops: u64 = capture_drops.load(.Acquire)
+    let last_epoch: u64 = control.epoch()
+
+    mailbox.publish(analyzer.snapshot())
+
+    while !stop_flag.load(.Acquire) {
+        let dirty = false
+
+        // 1. Propagate UI time signature changes cleanly without breaking beat lock.
+        let cur_ts = control.time_signature()
+        if cur_ts != analyzer.tempo.time_sig {
+            analyzer.set_time_signature(cur_ts)
+            dirty = true
+        }
+
+        // 2. Handle device-reconfigure reset requests by draining stale capture samples.
+        let cur_epoch = control.epoch()
+        if cur_epoch != last_epoch {
+            last_epoch = cur_epoch
+            while capture_ring.pop_slice(mut block_buf) > 0 {}
+            last_drops = capture_drops.load(.Acquire)
+            analyzer.reset(cur_ts)
+            dirty = true
+        }
+
+        // 3. Detect capture-ring overruns and preserve PLL phase continuity across gaps.
+        let cur_drops = capture_drops.load(.Acquire)
+        if cur_drops > last_drops {
+            let delta = cur_drops - last_drops
+            last_drops = cur_drops
+            analyzer.notify_capture_drops(delta)
+            dirty = true
+        }
+
+        // 4. Consume up to MAX_DSP_BLOCKS_PER_TICK 128-sample blocks from SpscF32Ring.
+        let blocks_processed: u64 = 0
+        for _ in 0u64..MAX_DSP_BLOCKS_PER_TICK {
+            if stop_flag.load(.Acquire) {
+                break
+            }
+            let n = capture_ring.pop_slice(mut block_buf)
+            if n == 0 {
+                break
+            }
+            let _ = analyzer.process_block(block_buf.view_of()[0..n])
+            blocks_processed += 1
+            dirty = true
+        }
+
+        if dirty {
+            mailbox.publish(analyzer.snapshot())
+        }
+
+        if !stop_flag.load(.Acquire) && blocks_processed < MAX_DSP_BLOCKS_PER_TICK {
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+}

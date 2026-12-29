@@ -3,99 +3,15 @@ namespace bloodykit.ui
 /// Default velocity used when clicking a pad button in the audition UI.
 pub const DEFAULT_PAD_VELOCITY: f32 = 0.88
 
-/// Live Play Along transport state (UI state scaffold ready for Phase 3/4 DSP & arranger).
-@derive(Copy, Eq, Show)
-pub enum PlayAlongState {
-    Idle
-    Listening
-    PlayingAlong
-    AutoStop
-}
-
-pub fn PlayAlongState.label(st: PlayAlongState) -> str {
-    match st {
-        .Idle => "Idle"
-        .Listening => "Listening"
-        .PlayingAlong => "Playing Along"
-        .AutoStop => "Auto-Stop"
-    }
-}
-
-/// Supported v1 time signatures from ADR 0001.
-@derive(Copy, Eq, Show)
-pub enum TimeSignature {
-    FourFour
-    ThreeFour
-    SixEight
-}
-
-pub const ALL_TIME_SIGNATURES: [TimeSignature; 3] = [.FourFour, .ThreeFour, .SixEight]
-
-pub fn TimeSignature.label(ts: TimeSignature) -> str {
-    match ts {
-        .FourFour => "4/4"
-        .ThreeFour => "3/4"
-        .SixEight => "6/8"
-    }
-}
-
-pub fn TimeSignature.key_slug(ts: TimeSignature) -> str {
-    match ts {
-        .FourFour => "4_4"
-        .ThreeFour => "3_4"
-        .SixEight => "6_8"
-    }
-}
-
-/// Manual groove style override pills (`Auto` delegates to Phase 4 DSP style classifier).
-@derive(Copy, Eq, Show)
-pub enum StyleOverride {
-    Auto
-    Rock
-    Metal
-    Blues
-    Funk
-    Jazz
-    Pop
-}
-
-pub const ALL_STYLE_OVERRIDES: [StyleOverride; 7] = [
-    .Auto, .Rock, .Metal, .Blues, .Funk, .Jazz, .Pop,
-]
-
-pub fn StyleOverride.label(st: StyleOverride) -> str {
-    match st {
-        .Auto => "Auto"
-        .Rock => "Rock"
-        .Metal => "Metal"
-        .Blues => "Blues"
-        .Funk => "Funk"
-        .Jazz => "Jazz"
-        .Pop => "Pop"
-    }
-}
-
-pub fn StyleOverride.key_slug(st: StyleOverride) -> str {
-    match st {
-        .Auto => "auto"
-        .Rock => "rock"
-        .Metal => "metal"
-        .Blues => "blues"
-        .Funk => "funk"
-        .Jazz => "jazz"
-        .Pop => "pop"
-    }
-}
-
-/// Messages emitted by the Phase 2 animated drumkit & HUD window.
+/// Messages emitted by the BloodyKit animated drumkit & real-time DSP HUD window.
 @derive(Eq, Show)
 pub enum UiMsg {
     HitPad { piece: bloodykit.kit.DrumPiece }
     CanvasHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
     HoverPiece { piece: Option<bloodykit.kit.DrumPiece> }
     TogglePlayAlong
-    SetTimeSignature { meter: TimeSignature }
-    SetStyleOverride { style: StyleOverride }
+    SetTimeSignature { meter: bloodykit.music.TimeSignature }
+    SetStyleOverride { style: bloodykit.music.StyleOverride }
     BrowseKitFolder
     LoadKitDir { path: str }
     ResetBuiltinKit
@@ -113,12 +29,13 @@ pub enum UiMsg {
     PollStatus
 }
 
-/// Side-effect request returned by `update_state` for the host/audio bridge to execute.
+/// Side-effect request returned by `update_state` for the host/audio/DSP bridge to execute.
 @derive(Eq, Show)
 pub enum UiAction {
     None
     TriggerHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
     Reconfigure { config: bloodykit.audio_io.StreamConfig }
+    SetTimeSignature { meter: bloodykit.music.TimeSignature }
     RefreshDevices
     BrowseKitFolder
     LoadKitDir { path: str }
@@ -151,10 +68,12 @@ pub struct UiState {
     pub hovered_piece: Option<bloodykit.kit.DrumPiece> = .None
     pub anim: KitAnimationState = KitAnimationState {}
     pub meter: InputMeterState = InputMeterState {}
-    pub play_along: PlayAlongState = .Idle
+    pub play_along: bloodykit.music.PlayAlongState = .Idle
     pub bpm: Option<f32> = .None
-    pub time_sig: TimeSignature = .FourFour
-    pub style_override: StyleOverride = .Auto
+    pub time_sig: bloodykit.music.TimeSignature = .FourFour
+    pub style_override: bloodykit.music.StyleOverride = .Auto
+    // Phase 3 real-time DSP snapshot published lock-free by the dedicated DSP worker
+    pub dsp: bloodykit.dsp.DspSnapshot = bloodykit.dsp.DspSnapshot {}
 }
 
 /// Builds initial `UiState` from enumerated devices, defaulting to the OS default input/output devices.
@@ -311,11 +230,60 @@ pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
 }
 
 /// Updates the Play Along transport state (hook for Phase 3/4 DSP & arranger integration).
-pub fn UiState.set_play_along_state(mut s: UiState, next: PlayAlongState) {
+pub fn UiState.set_play_along_state(mut s: UiState, next: bloodykit.music.PlayAlongState) {
     s.play_along = next
     if next == .Idle {
         s.bpm = .None
     }
+}
+
+/// Applies the latest lock-free `DspSnapshot` from the dedicated DSP worker into `UiState`.
+/// Keeps `s.time_sig` UI-authoritative while updating live BPM, lock status, beat pulse,
+/// feel/swing, energy, brightness, onset flash, and capture-drop telemetry.
+pub fn UiState.apply_dsp_snapshot(mut s: UiState, move snap: bloodykit.dsp.DspSnapshot) {
+    s.bpm = snap.bpm
+    s.dsp = move snap
+}
+
+/// Formats the live BPM readout shown in the HUD (`"120.4 BPM"` when tracking/locked, `"-- BPM"` when idle).
+pub fn format_bpm_readout(bpm: Option<f32>) -> str {
+    if bpm is .Some(b) && b.is_finite() && b > 0.0 {
+        "${audio.fmt_fixed(b, 1)} BPM"
+    } else {
+        "-- BPM"
+    }
+}
+
+/// Formats the DSP lock status badge text including confidence % when tracking or locked.
+pub fn format_lock_badge(snap: bloodykit.dsp.DspSnapshot) -> str {
+    let st = snap.lock_state()
+    let pct = (audio.clamp_f32(snap.lock_confidence, 0.0, 1.0) * 100.0).round().to_u32()
+    match st {
+        .Idle => "Idle"
+        .Listening => "Listening"
+        .Locking => "Locking $pct%"
+        .Locked => "Locked $pct%"
+    }
+}
+
+/// Formats the detected feel & swing ratio indicator (`"Straight 50%"` vs `"Shuffle 66%"`).
+pub fn format_feel_badge(snap: bloodykit.dsp.DspSnapshot) -> str {
+    let pct = (audio.clamp_f32(snap.swing_ratio, 0.0, 1.0) * 100.0).round().to_u32()
+    "${snap.feel.label()} $pct%"
+}
+
+/// Formats normalized brightness `[0.0, 1.0]` into a human-readable tone cue (`Warm` / `Mid` / `Bright`).
+pub fn format_brightness_badge(brightness: f32) -> str {
+    let b = audio.clamp_f32(brightness, 0.0, 1.0)
+    let pct = (b * 100.0).round().to_u32()
+    let tone = if b < 0.35 {
+        "Warm"
+    } else if b > 0.65 {
+        "Bright"
+    } else {
+        "Mid"
+    }
+    "Tone: $tone $pct%"
 }
 
 /// Pure state transition function returning a `UiAction` for the host/audio layer.
@@ -352,7 +320,7 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) 
         }
         .SetTimeSignature { meter } => {
             s.time_sig = meter
-            .None
+            .SetTimeSignature { meter }
         }
         .SetStyleOverride { style } => {
             s.style_override = style
@@ -470,13 +438,23 @@ pub fn play_along_button_id() -> ui.Id {
 }
 
 /// Stable `ui.Id` for a style override pill button.
-pub fn style_pill_id(style: StyleOverride) -> ui.Id {
+pub fn style_pill_id(style: bloodykit.music.StyleOverride) -> ui.Id {
     ui.key("root").child("hud_bar").child("style_pills").child("style_${style.key_slug()}")
 }
 
 /// Stable `ui.Id` for a time signature selector button.
-pub fn meter_pill_id(meter: TimeSignature) -> ui.Id {
+pub fn meter_pill_id(meter: bloodykit.music.TimeSignature) -> ui.Id {
     ui.key("root").child("header").child("transport_group").child("meter_${meter.key_slug()}")
+}
+
+/// Stable `ui.Id` for the Phase 3 DSP lock & beat HUD bar.
+pub fn dsp_bar_id() -> ui.Id {
+    ui.key("root").child("dsp_bar")
+}
+
+/// Stable `ui.Id` for the beat & downbeat pulse strip inside `dsp_bar`.
+pub fn dsp_beat_strip_id() -> ui.Id {
+    ui.key("root").child("dsp_bar").child("beat_group")
 }
 
 /// Stable `ui.Id` for kit loader buttons (`"load_kit_btn"`, `"reset_kit_btn"`).
@@ -523,14 +501,14 @@ priv fn draw_pad_row(
 pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
     let bg_root = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(15, 17, 23, 1.0)),
-        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 },
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 },
     })
     let panel_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(24, 27, 36, 1.0)),
         border: .Some(ui.Color.srgb(48, 54, 70, 1.0)),
         border_w: 1.0,
         radius: 8.0,
-        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
     })
     let stage_panel_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(19, 22, 30, 1.0)),
@@ -674,11 +652,142 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
         "Ch --"
     }
 
-    let bpm_text = if s.bpm is .Some(b) {
-        "${audio.fmt_fixed(b, 1)} BPM"
-    } else {
-        "-- BPM"
+    let bpm_text = format_bpm_readout(s.bpm)
+
+    // Phase 3 real-time DSP HUD styling & readouts
+    let dsp_lock_st_kind = s.dsp.lock_state()
+    let dsp_lock_col = match dsp_lock_st_kind {
+        .Idle => ui.Color.srgb(144, 154, 178, 1.0)
+        .Listening => ui.Color.srgb(244, 186, 78, 1.0)
+        .Locking => ui.Color.srgb(252, 214, 96, 1.0)
+        .Locked => ui.Color.srgb(88, 232, 146, 1.0)
     }
+    let dsp_lock_badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(28, 33, 44, 1.0)),
+        border: .Some(dsp_lock_col.with_alpha(0.75)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets { left: 8.0, top: 1.5, right: 8.0, bottom: 1.5 },
+        color: .Some(dsp_lock_col),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+
+    let beat_inactive_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(30, 34, 46, 1.0)),
+        border: .Some(ui.Color.srgb(56, 64, 84, 1.0)),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+        color: .Some(ui.Color.srgb(132, 142, 166, 1.0)),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let downbeat_idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(42, 32, 38, 1.0)),
+        border: .Some(ui.Color.srgb(174, 88, 72, 0.85)),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+        color: .Some(ui.Color.srgb(236, 174, 148, 1.0)),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let downbeat_active_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(228, 76, 58, 1.0)),
+        border: .Some(ui.Color.srgb(255, 224, 142, 1.0)),
+        border_w: 1.4,
+        radius: 9.0,
+        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+        color: .Some(ui.Color.srgb(255, 252, 244, 1.0)),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let beat_active_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(52, 178, 118, 1.0)),
+        border: .Some(ui.Color.srgb(142, 244, 186, 1.0)),
+        border_w: 1.2,
+        radius: 9.0,
+        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+        color: .Some(ui.Color.srgb(248, 255, 250, 1.0)),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+
+    let onset_lit = s.dsp.onset_flash > 0.15
+    let onset_badge_st = if onset_lit {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(246, 184, 62, 1.0)),
+            border: .Some(ui.Color.srgb(255, 238, 172, 1.0)),
+            border_w: 1.0,
+            radius: 9.0,
+            pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+            color: .Some(ui.Color.srgb(24, 20, 14, 1.0)),
+            font: ui.Font { size_pt: 9.5, face: ui.FACE_BOLD, explicit_face: true },
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(30, 34, 46, 1.0)),
+            border: .Some(ui.Color.srgb(56, 64, 84, 1.0)),
+            border_w: 1.0,
+            radius: 9.0,
+            pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
+            color: .Some(ui.Color.srgb(122, 132, 156, 1.0)),
+            font: ui.Font { size_pt: 9.5, face: ui.FACE_MEDIUM, explicit_face: true },
+        })
+    }
+
+    let feel_col = match s.dsp.feel {
+        .Straight => ui.Color.srgb(144, 198, 252, 1.0)
+        .Shuffle => ui.Color.srgb(228, 158, 252, 1.0)
+    }
+    let feel_badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(30, 35, 48, 1.0)),
+        border: .Some(feel_col.with_alpha(0.55)),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 7.0, top: 1.0, right: 7.0, bottom: 1.0 },
+        color: .Some(feel_col),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+
+    let energy_pct = (audio.clamp_f32(s.dsp.energy, 0.0, 1.0) * 100.0).round().to_u32()
+    let energy_col = if s.dsp.energy > 0.72 {
+        ui.Color.srgb(252, 146, 98, 1.0)
+    } else if s.dsp.energy > 0.35 {
+        ui.Color.srgb(128, 224, 148, 1.0)
+    } else {
+        ui.Color.srgb(156, 168, 192, 1.0)
+    }
+    let energy_st = v.style(ui.Style {
+        color: .Some(energy_col),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+
+    let bright_col = if s.dsp.brightness > 0.65 {
+        ui.Color.srgb(142, 224, 255, 1.0)
+    } else if s.dsp.brightness < 0.35 {
+        ui.Color.srgb(246, 190, 126, 1.0)
+    } else {
+        ui.Color.srgb(198, 210, 232, 1.0)
+    }
+    let bright_st = v.style(ui.Style {
+        color: .Some(bright_col),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+
+    let drop_badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(74, 28, 28, 1.0)),
+        border: .Some(ui.Color.srgb(246, 112, 104, 0.85)),
+        border_w: 1.0,
+        radius: 9.0,
+        pad: ui.Insets { left: 7.0, top: 1.0, right: 7.0, bottom: 1.0 },
+        color: .Some(ui.Color.srgb(255, 166, 158, 1.0)),
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+
+    let dsp_lock_text = format_lock_badge(s.dsp)
+    let dsp_feel_text = format_feel_badge(s.dsp)
+    let dsp_bright_text = format_brightness_badge(s.dsp.brightness)
+    let beats_in_bar = s.time_sig.beats_per_bar()
+    let has_beat_clock = s.dsp.bpm is .Some(_) || s.dsp.locked
+    let cur_beat = if beats_in_bar > 0 { s.dsp.beat_index % beats_in_bar } else { 0u32 }
+    let bar_num = s.dsp.bar_index + 1
 
     let buf_label = if s.status.running && s.status.buffer_frames > 0 {
         if s.status.buffer_frames != s.buffer_frames {
@@ -715,7 +824,7 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
     let meter_snap = s.meter
     let hh_lift_snap = hihat_lift_px(s.anim)
 
-    v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+    v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         // 1. Top Transport, BPM/Meter HUD & Live Input Meter Bar
         v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
             v.row("transport_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -723,7 +832,7 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
                 v.button_styled("play_along_btn", play_btn_label, play_btn_st, .TogglePlayAlong)
                 v.label_styled(s.play_along.label(), badge_st)
                 v.label_styled(bpm_text, bpm_st)
-                for ts in ALL_TIME_SIGNATURES {
+                for ts in bloodykit.music.ALL_TIME_SIGNATURES {
                     let mst = if s.time_sig == ts { pill_active_st } else { pill_idle_st }
                     v.button_styled("meter_${ts.key_slug()}", ts.label(), mst, .SetTimeSignature { meter: ts })
                 }
@@ -739,11 +848,45 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
             }
         }
 
+        // 1B. Phase 3 Real-Time DSP Lock, Beat/Downbeat Pulse, Feel & Musical Feature HUD
+        v.row("dsp_bar", ui.Box { style: panel_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("beat_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                v.label_styled(dsp_lock_text, dsp_lock_badge_st)
+                for b in 0u32..beats_in_bar {
+                    let is_downbeat = b == 0
+                    let is_active = has_beat_clock && cur_beat == b
+                    let bst = if is_active && is_downbeat {
+                        downbeat_active_st
+                    } else if is_active {
+                        beat_active_st
+                    } else if is_downbeat {
+                        downbeat_idle_st
+                    } else {
+                        beat_inactive_st
+                    }
+                    v.label_styled("${b + 1}", bst)
+                }
+                v.label_styled("ONSET", onset_badge_st)
+                if has_beat_clock {
+                    v.label_styled("Bar $bar_num", muted_st)
+                }
+            }
+
+            v.row("feature_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.label_styled(dsp_feel_text, feel_badge_st)
+                v.label_styled("Energy $energy_pct%", energy_st)
+                v.label_styled(dsp_bright_text, bright_st)
+                if s.dsp.capture_drops > 0 {
+                    v.label_styled("Drops: ${s.dsp.capture_drops}", drop_badge_st)
+                }
+            }
+        }
+
         // 2. Style Override Pills & Kit Folder Loader Bar
         v.row("hud_bar", ui.Box { style: panel_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
             v.row("style_pills", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 v.label_styled("Style:", muted_st)
-                for st_opt in ALL_STYLE_OVERRIDES {
+                for st_opt in bloodykit.music.ALL_STYLE_OVERRIDES {
                     let pst = if s.style_override == st_opt { pill_active_st } else { pill_idle_st }
                     v.button_styled("style_${st_opt.key_slug()}", st_opt.label(), pst, .SetStyleOverride { style: st_opt })
                 }
