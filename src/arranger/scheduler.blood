@@ -928,6 +928,7 @@ pub fn LiveArranger.step(
 ///   fails, or rearms via Half-time / Double-time octave correction.
 pub struct RiffLoopScheduler {
     pub active_phrase: Option<ComposedPhrase> = .None
+    priv active_sorted_hits: Vec<PhraseHit> = []
     pub active_origin: u64 = 0
     pub active_phrase_gen: u64 = 0
     pub active_phrase_wrap: u64 = 0
@@ -1002,6 +1003,7 @@ pub fn RiffLoopScheduler.on_stop(
     arranger_events: bloodykit.audio_io.HitEventRing,
 ) {
     s.active_phrase = .None
+    s.active_sorted_hits.clear()
     s.active_origin = 0
     s.active_phrase_wrap = 0
     s.active_hit_cursor = 0
@@ -1027,7 +1029,8 @@ pub fn RiffLoopScheduler.on_dsp_snapshot(
     if s.pending_stage == .None {
         return
     }
-    if snap.arm_revision > s.pending_arm_revision {
+    let rev_advanced = snap.arm_revision > s.pending_arm_revision
+    if rev_advanced {
         s.pending_arm_revision = snap.arm_revision
         if s.pending_stage == .Composing || s.pending_stage == .WaitingForBoundary {
             s.pending_phrase = .None
@@ -1036,24 +1039,36 @@ pub fn RiffLoopScheduler.on_dsp_snapshot(
     } else if snap.arm_revision < s.pending_arm_revision {
         return
     }
+    let already_post_capture = !rev_advanced
+        && (s.pending_stage == .Composing || s.pending_stage == .WaitingForBoundary)
     s.pending_bpm = snap.bpm
     match snap.stage {
         .Idle => ()
-        .Acquiring => s.pending_stage = .Acquiring
+        .Acquiring => {
+            if !already_post_capture {
+                s.pending_stage = .Acquiring
+            }
+        }
         .Armed => {
-            s.pending_phrase = .None
-            s.pending_cut_sample = .None
-            s.pending_stage = .Armed
+            if !already_post_capture {
+                s.pending_phrase = .None
+                s.pending_cut_sample = .None
+                s.pending_stage = .Armed
+            }
         }
         .RecordingBar1 => {
-            s.pending_phrase = .None
-            s.pending_cut_sample = .None
-            s.pending_stage = .RecordingBar1
+            if !already_post_capture {
+                s.pending_phrase = .None
+                s.pending_cut_sample = .None
+                s.pending_stage = .RecordingBar1
+            }
         }
         .RecordingBar2 => {
-            s.pending_phrase = .None
-            s.pending_cut_sample = .None
-            s.pending_stage = .RecordingBar2
+            if !already_post_capture {
+                s.pending_phrase = .None
+                s.pending_cut_sample = .None
+                s.pending_stage = .RecordingBar2
+            }
         }
         .Captured => {
             if s.pending_stage != .WaitingForBoundary {
@@ -1088,10 +1103,10 @@ pub fn RiffLoopScheduler.on_octave_rearm(
     true
 }
 
-/// Marks a completed 2-bar take as accepted for background composition if its `(request_id, arm_revision)`
-/// matches the current pending attempt. Returns `false` for stale takes.
-pub fn RiffLoopScheduler.accept_take_for_compose(
-    mut s: RiffLoopScheduler,
+/// Checks whether a completed 2-bar take with `(request_id, arm_revision)` is eligible
+/// for background composition without mutating scheduler state yet.
+pub fn RiffLoopScheduler.can_accept_take(
+    s: RiffLoopScheduler,
     request_id: u64,
     arm_revision: u64,
 ) -> bool {
@@ -1102,6 +1117,19 @@ pub fn RiffLoopScheduler.accept_take_for_compose(
         return false
     }
     if s.pending_stage is .Failed(_) {
+        return false
+    }
+    true
+}
+
+/// Marks a completed 2-bar take as accepted for background composition if its `(request_id, arm_revision)`
+/// matches the current pending attempt. Returns `false` for stale takes.
+pub fn RiffLoopScheduler.accept_take_for_compose(
+    mut s: RiffLoopScheduler,
+    request_id: u64,
+    arm_revision: u64,
+) -> bool {
+    if !s.can_accept_take(request_id, arm_revision) {
         return false
     }
     s.pending_arm_revision = arm_revision
@@ -1133,16 +1161,51 @@ pub fn RiffLoopScheduler.on_composed_phrase(
     true
 }
 
+/// Builds a time-ordered copy of `phrase.hits` sorted by effective humanized render sample
+/// (`phrase.hit_sample_offset(h)`), tie-breaking by `(bar_index, beat_pos, piece.index())`.
+priv fn sort_phrase_hits_by_sample(phrase: ComposedPhrase) -> Vec<PhraseHit> {
+    let n = phrase.hits.len()
+    let sorted: Vec<PhraseHit> = Vec.with_capacity(n)
+    for h in phrase.hits {
+        sorted.push(h)
+    }
+    if n <= 1 {
+        return sorted
+    }
+    for i in 1u64..n {
+        let key = sorted[i]
+        let key_off = phrase.hit_sample_offset(key)
+        let j = i
+        while j > 0 {
+            let prev = sorted[j - 1]
+            let prev_off = phrase.hit_sample_offset(prev)
+            let prev_after = prev_off > key_off
+                || (prev_off == key_off && (prev.bar_index > key.bar_index
+                    || (prev.bar_index == key.bar_index && prev.beat_pos > key.beat_pos)
+                    || (prev.bar_index == key.bar_index && prev.beat_pos == key.beat_pos && prev.piece.index() > key.piece.index())))
+            if !prev_after {
+                break
+            }
+            sorted[j] = prev
+            j -= 1
+        }
+        sorted[j] = key
+    }
+    sorted
+}
+
 priv fn RiffLoopScheduler.install_active_phrase(
     mut s: RiffLoopScheduler,
     move phrase: ComposedPhrase,
     origin: u64,
 ) {
+    let sorted = sort_phrase_hits_by_sample(phrase)
     s.active_phrase_gen += 1
     s.active_origin = origin
     s.active_phrase_wrap = 0
     s.active_hit_cursor = 0
     s.active_bar_index = 0
+    s.active_sorted_hits = move sorted
     s.active_phrase = .Some(move phrase)
     s.pending_stage = .None
     s.pending_cut_sample = .None
@@ -1156,7 +1219,8 @@ priv fn RiffLoopScheduler.dispatch_active_until(
     arranger_events: bloodykit.audio_io.HitEventRing,
 ) -> u64 {
     let .Some(phrase) = s.active_phrase else { return 0 }
-    if phrase.hits.is_empty() {
+    let hit_count = s.active_sorted_hits.len()
+    if hit_count == 0 {
         return 0
     }
     let stop_at = match limit_exclusive {
@@ -1169,14 +1233,14 @@ priv fn RiffLoopScheduler.dispatch_active_until(
     let max_steps: u64 = 256
 
     for _ in 0u64..max_steps {
-        let h = phrase.hits[s.active_hit_cursor]
+        let h = s.active_sorted_hits[s.active_hit_cursor]
         let target = phrase_hit_render_sample(s.active_origin, phrase, s.active_phrase_wrap, h)
         if target >= stop_at {
             break
         }
         if target < render_head && render_head - target > tolerance {
             s.active_hit_cursor += 1
-            if s.active_hit_cursor >= phrase.hits.len() {
+            if s.active_hit_cursor >= hit_count {
                 s.active_hit_cursor = 0
                 s.active_phrase_wrap += 1
             }
@@ -1196,16 +1260,16 @@ priv fn RiffLoopScheduler.dispatch_active_until(
         emitted += 1
         s.dispatched_hits += 1
         s.active_hit_cursor += 1
-        if s.active_hit_cursor >= phrase.hits.len() {
+        if s.active_hit_cursor >= hit_count {
             s.active_hit_cursor = 0
             s.active_phrase_wrap += 1
         }
     }
 
     if render_head >= s.active_origin {
-        let bar_s = phrase.bar_samples()
-        if bar_s > 0 {
-            let elapsed_bars = (render_head - s.active_origin) / bar_s
+        let bar_len_f = phrase.meter.beats_per_bar().to_f64() * phrase.pulse_period_samples()
+        if bar_len_f > 0.0 {
+            let elapsed_bars = ((render_head - s.active_origin).to_f64() / bar_len_f).floor().to_u64()
             s.active_bar_index = (elapsed_bars % phrase.bar_count).to_u32()
         }
     }

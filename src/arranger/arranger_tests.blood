@@ -1927,3 +1927,134 @@ test "run_riff_arranger_worker and run_phrase_composer_worker compose off-thread
         }
     }
 }
+
+test "RiffLoopScheduler dispatches opposite-sign humanized simultaneous hits in exact sample order without clamping or drops" {
+    // 1. Explicit simultaneous hits at beat 1.0 with opposite-sign humanized offsets (+400 and -400).
+    let hits: Vec<PhraseHit> = [
+        PhraseHit { bar_index: 0, beat_pos: 0.0, timing_offset_samples: 0, piece: .Kick, velocity: 0.9, accent: true },
+        PhraseHit { bar_index: 0, beat_pos: 1.0, timing_offset_samples: 400, piece: .Kick, velocity: 0.85 },
+        PhraseHit { bar_index: 0, beat_pos: 1.0, timing_offset_samples: -400, piece: .HhClosed, velocity: 0.75 },
+    ]
+    let phrase = ComposedPhrase {
+        request_id: 1,
+        meter: .FourFour,
+        bpm: 120.0,
+        beat_period_samples: 24000.0,
+        fixed_grid_origin: 0,
+        bar_count: 4,
+        style: .Rock,
+        feel: .Straight,
+        swing_ratio: 0.50,
+        base_intensity: .Medium,
+        hits,
+    }
+    assert phrase.validate()
+
+    let ui_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let ring = bloodykit.audio_io.HitEventRing.new(64)
+    let telemetry = bloodykit.audio_io.TelemetryRing.new(64)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+
+    let sched = RiffLoopScheduler.new()
+    assert sched.on_listen(1, .FourFour, .FourBars, .Rock)
+    assert sched.accept_take_for_compose(1, 1)
+    assert sched.on_composed_phrase(1, 1, move phrase)
+
+    // Default 320-sample submission window (smaller than the 800-sample spread between -400 and +400!).
+    let origin: u64 = 192000
+    sampler.sample_clock = origin
+    while sampler.sample_clock < origin + 26000 {
+        let _ = sched.dispatch(sampler.sample_clock, 320, ring)
+        let _ = bloodykit.audio_io.render_block_with_rings(
+            mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128,
+        )
+    }
+
+    let .Some(t0) = telemetry.try_pop() else { assert false; return }
+    let .Some(t1) = telemetry.try_pop() else { assert false; return }
+    let .Some(t2) = telemetry.try_pop() else { assert false; return }
+    assert t0.piece == .Kick && t0.sample_time == origin
+    // Early HhClosed (-400) MUST fire at exact origin + 23600 (before late Kick at origin + 24400)!
+    assert t1.piece == .HhClosed && t1.sample_time == origin + 23600
+    assert t2.piece == .Kick && t2.sample_time == origin + 24400
+    assert telemetry.try_pop() is .None
+
+    // 2. Real `compose_phrase_from_take` output rendered across a full 4-bar phrase with 320-sample window.
+    let take = make_dummy_take(.FourFour, 120.0)
+    take.fixed_grid_origin = 0
+    let real_phrase = compose_phrase_from_take(take, .FourBars, .Rock)
+    let expected_hits = real_phrase.hits.len()
+    let sched2 = RiffLoopScheduler.new()
+    let ring2 = bloodykit.audio_io.HitEventRing.new(256)
+    let tel2 = bloodykit.audio_io.TelemetryRing.new(256)
+    let pending2 = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let sampler2 = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    assert sched2.on_listen(1, .FourFour, .FourBars, .Rock)
+    assert sched2.accept_take_for_compose(1, 1)
+    assert sched2.on_composed_phrase(1, 1, move real_phrase)
+
+    sampler2.sample_clock = 192000
+    let rendered_count: u64 = 0
+    let last_time: u64 = 0
+    while sampler2.sample_clock < 192000 + 4 * 96000 {
+        let _ = sched2.dispatch(sampler2.sample_clock, 320, ring2)
+        let _ = bloodykit.audio_io.render_block_with_rings(
+            mut sampler2, ui_ring, ring2, mut pending2, tel2, mut mix, 128,
+        )
+        while tel2.try_pop() is .Some(ev) {
+            if ev.sample_time < 192000 + 4 * 96000 {
+                assert ev.sample_time >= last_time
+                last_time = ev.sample_time
+                rendered_count += 1
+            }
+        }
+    }
+    assert rendered_count == expected_hits
+}
+
+test "RiffLoopScheduler does not regress Composing or WaitingForBoundary on stale same-revision DSP snapshots" {
+    let sched = RiffLoopScheduler.new()
+    assert sched.on_listen(1, .FourFour, .FourBars, .Rock)
+    assert sched.accept_take_for_compose(1, 2)
+    assert sched.pending_stage == .Composing
+
+    // Stale `.RecordingBar2`, `.RecordingBar1`, `.Armed`, `.Acquiring` with SAME (req=1, rev=2) must NOT regress Composing!
+    let stale_stages: [bloodykit.dsp.RiffStage; 4] = [.RecordingBar2, .RecordingBar1, .Armed, .Acquiring]
+    for st in stale_stages {
+        sched.on_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+            request_id: 1,
+            arm_revision: 2,
+            stage: st,
+            meter: .FourFour,
+            bpm: .Some(120.0),
+        })
+        assert sched.pending_stage == .Composing
+    }
+
+    // Complete composition -> enters WaitingForBoundary with `pending_phrase` populated.
+    let p = make_simple_phrase(1, .FourFour, 120.0, 4, 0, .Kick, .SnareCenter)
+    assert sched.on_composed_phrase(1, 2, move p)
+    assert sched.pending_stage == .WaitingForBoundary && sched.pending_phrase.is_some()
+
+    // Stale `.RecordingBar2` with SAME (req=1, rev=2) must NOT regress WaitingForBoundary or wipe `pending_phrase`!
+    sched.on_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+        request_id: 1,
+        arm_revision: 2,
+        stage: .RecordingBar2,
+        meter: .FourFour,
+        bpm: .Some(120.0),
+    })
+    assert sched.pending_stage == .WaitingForBoundary && sched.pending_phrase.is_some()
+
+    // A strictly HIGHER `arm_revision` (rev=3, octave correction) MUST invalidate `pending_phrase` and return to `.Armed`.
+    sched.on_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+        request_id: 1,
+        arm_revision: 3,
+        stage: .Armed,
+        meter: .FourFour,
+        bpm: .Some(60.0),
+    })
+    assert sched.pending_stage == .Armed && sched.pending_phrase is .None
+}

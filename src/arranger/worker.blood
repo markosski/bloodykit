@@ -319,12 +319,22 @@ pub fn run_phrase_composer_worker(
     while !stop_flag.load(.Acquire) {
         if jobs_in.try_recv() is .Ok(job) {
             let phrase = compose_phrase_from_take(job.take, job.length, job.style_override)
-            let result = ComposeResult {
+            let pending: Option<ComposeResult> = .Some(ComposeResult {
                 request_id: job.request_id,
                 arm_revision: job.arm_revision,
                 phrase,
+            })
+            while !stop_flag.load(.Acquire) {
+                let .Some(item) = pending.take() else { break }
+                match results_out.try_send(move item) {
+                    .Ok(_) => break
+                    .Err(.Full { item: retried }) => {
+                        pending = .Some(move retried)
+                        std.time.sleep(std.time.millis(1))
+                    }
+                    .Err(.Closed { .. }) => break
+                }
             }
-            let _ = results_out.try_send(move result)
         } else {
             std.time.sleep(std.time.millis(1))
         }
@@ -366,6 +376,7 @@ pub fn RiffArrangerControl.request_listen(
     let cfg = (meter.to_code().to_u64() & 0x3u64)
         | (len_code << 2)
         | ((style_override.to_code().to_u64() & 0xfu64) << 4)
+    ctrl.style_override_code.store(style_override.to_code(), .Release)
     ctrl.listen_config_word.store(cfg, .Release)
     ctrl.listen_req_id.store(request_id, .Release)
 }
@@ -536,19 +547,25 @@ pub fn run_riff_arranger_worker(
             scheduler.on_dsp_snapshot(dsp_snap)
         }
 
-        // 3. Forward any completed 2-bar RiffTake to the background composer worker.
+        // 3. Forward any completed 2-bar RiffTake to the background composer worker,
+        //    using the latest style override and only entering `.Composing` once queued.
         while takes_in.try_recv() is .Ok(take) {
             let req_id = take.request_id
             let arm_rev = take.arm_revision
-            if scheduler.accept_take_for_compose(req_id, arm_rev) {
+            if scheduler.can_accept_take(req_id, arm_rev) {
+                let latest_style = bloodykit.music.StyleOverride.from_code(
+                    control.style_override_code.load(.Acquire),
+                )
                 let job = ComposeJob {
                     request_id: req_id,
                     arm_revision: arm_rev,
                     take,
                     length: scheduler.pending_length,
-                    style_override: scheduler.pending_style_override,
+                    style_override: latest_style,
                 }
-                let _ = compose_jobs.try_send(move job)
+                if compose_jobs.try_send(move job) is .Ok(_) {
+                    let _ = scheduler.accept_take_for_compose(req_id, arm_rev)
+                }
             }
         }
 

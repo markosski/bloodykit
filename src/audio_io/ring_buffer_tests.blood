@@ -1128,4 +1128,29 @@ test "HitEventRing.try_commit_phrase_cut retires outgoing hits at/after cut whil
     // Frontier is now 384: attempting to cut phrase 2 at 256 (< 384) must fail; cut at 384 succeeds.
     assert ring.try_commit_phrase_cut(2, 256) is .None
     assert ring.try_commit_phrase_cut(2, 384).is_some()
+
+    // Consecutive replacements (gen 2 -> gen 3) and Stop -> Play -> Replace
+    assert ring.try_push(DrumHitEvent { piece: .RideBow, velocity: 0.8, sample_offset: 400, generation: gen, bar_revision: 2 })
+    assert ring.try_push(DrumHitEvent { piece: .Crash1, velocity: 0.9, sample_offset: 384, generation: gen, bar_revision: 3 })
+    assert render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+    let .Some(h3) = telemetry.try_pop() else { assert false; return }
+    assert h3.piece == .Crash1 && h3.sample_time == 384
+    assert telemetry.try_pop() is .None
+
+    // Stop invalidates gen 3; new Play (gen 4) and Replace (gen 4 -> gen 5) work cleanly.
+    ring.invalidate()
+    let gen_after_stop = ring.generation()
+    assert ring.try_push(DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 520, generation: gen, bar_revision: 3 })
+    assert ring.try_push(DrumHitEvent { piece: .SnareCenter, velocity: 0.8, sample_offset: 520, generation: gen_after_stop, bar_revision: 4 })
+    assert ring.try_push(DrumHitEvent { piece: .TomMid, velocity: 0.8, sample_offset: 640, generation: gen_after_stop, bar_revision: 4 })
+    assert ring.try_push(DrumHitEvent { piece: .Crash2, velocity: 0.9, sample_offset: 640, generation: gen_after_stop, bar_revision: 5 })
+    assert ring.try_commit_phrase_cut(4, 640).is_some()
+
+    assert render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+    assert render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128) == 1
+    let .Some(h4) = telemetry.try_pop() else { assert false; return }
+    let .Some(h5) = telemetry.try_pop() else { assert false; return }
+    assert h4.piece == .SnareCenter && h4.sample_time == 520
+    assert h5.piece == .Crash2 && h5.sample_time == 640
+    assert telemetry.try_pop() is .None
 }

@@ -525,10 +525,13 @@ pub fn run_riff_dsp_worker(
                 dirty = true
             }
             if res.take_ready {
+                // Publish `.Captured` snapshot before sending the take so downstream arranger
+                // sees monotonic stage progression on the very next poll.
+                mailbox.publish(session.snapshot())
                 if session.take_completed() is .Some(take) {
                     let _ = takes_out.try_send(move take)
                 }
-                dirty = true
+                dirty = false
             }
             if res.failed is .Some(_) {
                 dirty = true
@@ -550,6 +553,7 @@ pub fn run_riff_dsp_worker(
                 riff_link.publish_command(res.command)
             }
             if res.take_ready {
+                mailbox.publish(session.snapshot())
                 if session.take_completed() is .Some(take) {
                     let _ = takes_out.try_send(move take)
                 }

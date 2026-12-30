@@ -146,7 +146,7 @@ pub fn SpscF32Ring.pop_slice(r: SpscF32Ring, mut dst: [f32]) -> u64 {
 // Cancellation history uses monotonic revision watermarks. Reusing a bucket
 // cancels older revisions in that bucket, including ones from a stalled renderer.
 priv const BAR_REVISION_BUCKETS: u64 = 256
-priv const PHRASE_CUT_BUCKETS: u64 = 16
+priv const PHRASE_CUT_BUCKETS: u64 = 256
 priv const METER_EPOCH_BITS: u64 = 24
 priv const METER_EPOCH_MASK: u64 = (1u64 << METER_EPOCH_BITS) - 1
 pub const ARRANGER_TIMING_SLOTS: u64 = 256
@@ -349,12 +349,24 @@ pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent, epoch: u64) ->
     if ev.bar_revision <= (cancel >> METER_EPOCH_BITS) && render_epoch_visible(cancel & METER_EPOCH_MASK, epoch) {
         return false
     }
-    let cut_word = r.phrase_cut_epochs[ev.bar_revision % PHRASE_CUT_BUCKETS].load(.SeqCst)
+    let bucket = ev.bar_revision % PHRASE_CUT_BUCKETS
+    let cut_word = r.phrase_cut_epochs[bucket].load(.SeqCst)
     let cut_gen = cut_word >> METER_EPOCH_BITS
-    if cut_gen != 0 && ev.bar_revision == cut_gen && render_epoch_visible(cut_word & METER_EPOCH_MASK, epoch) {
-        let cut_sample = r.phrase_cut_samples[ev.bar_revision % PHRASE_CUT_BUCKETS].load(.SeqCst)
-        if ev.sample_offset >= cut_sample {
+    if cut_gen != 0 && render_epoch_visible(cut_word & METER_EPOCH_MASK, epoch) {
+        if ev.bar_revision < cut_gen {
             return false
+        }
+        if ev.bar_revision == cut_gen {
+            let cut_sample = r.phrase_cut_samples[bucket].load(.SeqCst)
+            let cut_word2 = r.phrase_cut_epochs[bucket].load(.SeqCst)
+            if cut_word2 != cut_word {
+                let gen2 = cut_word2 >> METER_EPOCH_BITS
+                if gen2 > ev.bar_revision && render_epoch_visible(cut_word2 & METER_EPOCH_MASK, epoch) {
+                    return false
+                }
+            } else if ev.sample_offset >= cut_sample {
+                return false
+            }
         }
     }
     true
