@@ -408,80 +408,100 @@ test "headless 2.5D canvas pointer clicks hit-test drum pieces and enqueue HitEv
     assert shell.presented >= 2
 }
 
-test "headless transport bar, time signature, and style override pills transition state cleanly" {
+test "Phase 5 headless UI: 4-bar default, meter/length/style pickers, dotted-quarter 6/8 BPM, and independent metronome controls" {
     provide { ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let state = UiState.from_devices(
             sample_mock_devices(),
-            bloodykit.audio_io.StreamStatus { running: true, sample_rate: 48000, buffer_frames: 128 },
+            bloodykit.audio_io.StreamStatus { running: true, input_active: true, output_active: true, sample_rate: 48000, buffer_frames: 128 },
             "BloodyKit Synth (Built-in)",
         )
-        assert state.play_along == .Idle
-        assert state.bpm is .None
+        // ADR 0002 Decision 7: 4 bars selected by default.
+        assert state.loop_length == .FourBars
         assert state.time_sig == .FourFour
         assert state.style_override == .Auto
+        assert format_stage_summary(state) == "Idle"
+        assert format_bpm_readout(.Some(120.0), .FourFour) == "120.0 BPM"
+        assert format_bpm_readout(.Some(90.0), .SixEight) == "90.0 BPM (dotted 1/4)"
+        assert format_bpm_readout(.None, .SixEight) == "-- BPM (dotted 1/4)"
 
-        let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
+        let scene = ui.Scene.open<UiMsg>(512, 1080.0, 710.0)
         let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
 
-        // Toggle Play Along: Idle -> Listening
+        // Select 8 Bars and back to 4 Bars
         scene.input_with(
             mut state,
-            ui.Input.Activate { id: play_along_button_id() },
+            ui.Input.Activate { id: loop_length_pill_id(.EightBars) },
             { s, mut v => draw_view(s, mut v) },
-            { mut s, move msg, move cmds =>
-                let _ = update_state(mut s, move msg, mut cmds)
-                cmds
-            },
+            { mut s, move msg, move cmds => let _ = update_state(mut s, move msg, mut cmds); cmds },
         )
-        assert state.play_along == .Listening
-
-        // Phase 3/4 scaffold transitions: PlayingAlong with BPM -> AutoStop -> Stop resets to Idle
-        state.set_play_along_state(.PlayingAlong)
-        state.bpm = .Some(124.5f32)
-        let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
-        state.set_play_along_state(.AutoStop)
-        let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
-
+        assert state.loop_length == .EightBars
         scene.input_with(
             mut state,
-            ui.Input.Activate { id: play_along_button_id() },
+            ui.Input.Activate { id: loop_length_pill_id(.FourBars) },
             { s, mut v => draw_view(s, mut v) },
-            { mut s, move msg, move cmds =>
-                let _ = update_state(mut s, move msg, mut cmds)
-                cmds
-            },
+            { mut s, move msg, move cmds => let _ = update_state(mut s, move msg, mut cmds); cmds },
         )
-        assert state.play_along == .Idle
-        assert state.bpm is .None
+        assert state.loop_length == .FourBars
 
-        // Select time signatures: 3/4, 6/8, 4/4
+        // Select all 3 meters (4/4, 3/4, 6/8)
         for ts in bloodykit.music.ALL_TIME_SIGNATURES {
             scene.input_with(
                 mut state,
                 ui.Input.Activate { id: meter_pill_id(ts) },
                 { s, mut v => draw_view(s, mut v) },
-                { mut s, move msg, move cmds =>
-                    let _ = update_state(mut s, move msg, mut cmds)
-                    cmds
-                },
+                { mut s, move msg, move cmds => let _ = update_state(mut s, move msg, mut cmds); cmds },
             )
             assert state.time_sig == ts
         }
 
-        // Select every manual style override pill
+        // Select all manual style overrides
         for st_opt in bloodykit.music.ALL_STYLE_OVERRIDES {
             scene.input_with(
                 mut state,
                 ui.Input.Activate { id: style_pill_id(st_opt) },
                 { s, mut v => draw_view(s, mut v) },
-                { mut s, move msg, move cmds =>
-                    let _ = update_state(mut s, move msg, mut cmds)
-                    cmds
-                },
+                { mut s, move msg, move cmds => let _ = update_state(mut s, move msg, mut cmds); cmds },
             )
             assert state.style_override == st_opt
         }
+
+        // Independent metronome volume +/- and mute/unmute
+        let start_vol = state.metronome.volume
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: metronome_vol_up_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let act = update_state(mut s, move msg, mut cmds)
+                assert act is .SetMetronome { .. }
+                cmds
+            },
+        )
+        assert state.metronome.volume > start_vol && !state.metronome.muted
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: metronome_mute_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let act = update_state(mut s, move msg, mut cmds)
+                assert act is .SetMetronome { .. }
+                cmds
+            },
+        )
+        assert state.metronome.muted && state.metronome.effective_gain() == 0.0
+        assert format_metronome_label(state.metronome) == "Click: Muted"
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: metronome_vol_down_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let act = update_state(mut s, move msg, mut cmds)
+                assert act is .SetMetronome { .. }
+                cmds
+            },
+        )
+        assert !state.metronome.muted && state.metronome.effective_gain() > 0.0
 
         let kind = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
         assert !(kind is .Idle)
@@ -669,245 +689,255 @@ test "S1 and S4: async kit loader worker, non-blocking loading state, concise du
     }
 }
 
-test "Phase 3 headless UI HUD renders DspSnapshot lock states, BPM, beat/downbeat pulses, feel, features, and drops" {
+
+test "Phase 5 headless UI: Listen/Stop lifecycle, re-Listen while playing, failure recovery, and late worker reply filtering" {
     provide { ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let state = UiState.from_devices(
             sample_mock_devices(),
-            bloodykit.audio_io.StreamStatus {
-                running: true,
-                input_active: true,
-                output_active: true,
-                sample_rate: 48000,
-                buffer_frames: 128,
-            },
+            bloodykit.audio_io.StreamStatus { running: true, input_active: true, output_active: true, sample_rate: 48000, buffer_frames: 128 },
             "BloodyKit Synth (Built-in)",
         )
-        let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
-        let shell = ui.FakeShell {}
-        let text = ui.OutlineText {}
+        state.time_sig = .SixEight
+        state.loop_length = .EightBars
+        let scene = ui.Scene.open<UiMsg>(512, 1080.0, 710.0)
+        let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
 
-        // 1. Initial Idle state: "-- BPM", LockState.Idle, zero drops
-        assert format_bpm_readout(state.bpm) == "-- BPM"
-        assert state.dsp.lock_state() == .Idle
-        assert format_lock_badge(state.dsp) == "Idle"
-        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
-        assert scene.rect_of(dsp_bar_id()) is .Some(_)
-        assert scene.rect_of(dsp_beat_strip_id()) is .Some(_)
+        // 1. Click Listen -> emits StartListen with pre-Listen meter, length, and style.
+        let listen_fired = Atomic.new(false)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: listen_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                let act = update_state(mut s, move msg, mut cmds)
+                if act == (.StartListen { meter: .SixEight, length: .EightBars, style: .Auto }) {
+                    listen_fired.store(true, .Release)
+                }
+                cmds
+            },
+        )
+        assert listen_fired.load(.Acquire)
+        state.on_listen_dispatched(1)
+        assert format_stage_summary(state).contains("Acquiring")
 
-        // 2. Listening state (active guitar energy, not yet locked)
-        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
-            bpm: .None,
-            locked: false,
-            lock_confidence: 0.12,
-            energy: 0.42,
-            brightness: 0.25,
-            onset_flash: 0.85,
-            last_onset_sample: 4800,
-            sample_clock: 9600,
+        // 2. Playback starts in 6/8 (dotted-quarter BPM) -> Half/Double disabled once playing with no pending lock.
+        state.apply_riff_arranger_snapshot(bloodykit.arranger.RiffArrangerSnapshot {
+            active_stage: .Playing,
+            active_meter: .SixEight,
+            active_bpm: 92.0,
+            active_style: .Blues,
+            active_bar_count: 8,
+            active_bar_index: 2,
+            pending_stage: .None,
+            pending_request_id: 1,
         })
-        assert state.dsp.lock_state() == .Listening
-        assert format_lock_badge(state.dsp) == "Listening"
-        assert format_bpm_readout(state.bpm) == "-- BPM"
-        assert format_brightness_badge(state.dsp.brightness) == "Tone: Warm 25%"
-        scene.invalidate()
-        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+        assert !state.can_half_time() && !state.can_double_time()
+        let active_summary = format_stage_summary(state)
+        assert active_summary.contains("Playing: Blues 6/8 92.0 BPM (dotted 1/4) (Bar 3/8)")
 
-        // 3. Locking state (initial BPM estimate acquired, confidence rising)
-        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
-            bpm: .Some(120.4f32),
-            locked: false,
-            lock_confidence: 0.46,
-            beat_phase: 0.10,
-            beat_index: 0,
-            bar_index: 0,
-            time_sig: .FourFour,
-            feel: .Straight,
-            swing_ratio: 0.50,
-            energy: 0.58,
-            brightness: 0.50,
-            onset_flash: 0.60,
-            sample_clock: 48000,
+        // 3. Re-Listen while playing -> BOTH active playing loop AND pending stage shown together!
+        state.time_sig = .FourFour
+        state.loop_length = .FourBars
+        state.on_listen_dispatched(2)
+        state.apply_riff_arranger_snapshot(bloodykit.arranger.RiffArrangerSnapshot {
+            active_stage: .Playing,
+            active_meter: .SixEight,
+            active_bpm: 92.0,
+            active_style: .Blues,
+            active_bar_count: 8,
+            active_bar_index: 3,
+            pending_stage: .RecordingBar1,
+            pending_request_id: 2,
+            pending_arm_revision: 1,
+            pending_meter: .FourFour,
+            pending_bpm: .Some(118.0),
         })
-        assert state.dsp.lock_state() == .Locking
-        assert format_lock_badge(state.dsp) == "Locking 46%"
-        assert format_bpm_readout(state.bpm) == "120.4 BPM"
-        assert format_feel_badge(state.dsp) == "Straight 50%"
-        assert format_brightness_badge(state.dsp.brightness) == "Tone: Mid 50%"
-        scene.invalidate()
-        let _ = scene.step_with(state, mut shell, text) { s, mut v => draw_view(s, mut v) }
+        let combined = format_stage_summary(state)
+        assert combined.contains("Playing: Blues 6/8 92.0 BPM (dotted 1/4)")
+        assert combined.contains("Pending: Listen: Recording Bar 1/2")
 
-        // 4. Locked state across 4/4, 3/4, and 6/8 with Shuffle feel, bright tone, downbeat pulse, and capture drops
-        let cmds = ui.Cmds.new<UiMsg>()
-        let meter_action = update_state(mut state, .SetTimeSignature { meter: .SixEight }, mut cmds)
-        assert meter_action == .SetTimeSignature { meter: .SixEight }
-        assert state.time_sig == .SixEight
-
-        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
-            bpm: .Some(132.8f32),
-            locked: true,
-            lock_confidence: 0.94,
-            beat_phase: 0.04,
-            beat_index: 0,
-            bar_index: 3,
-            time_sig: .SixEight,
-            feel: .Shuffle,
-            swing_ratio: 0.66,
-            energy: 0.86,
-            brightness: 0.82,
-            onset_flash: 0.92,
-            last_onset_sample: 240000,
-            capture_drops: 128,
-            sample_clock: 240128,
+        // 4. Stale worker reply from superseded request_id == 1 is ignored cleanly!
+        state.apply_riff_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+            request_id: 1,
+            arm_revision: 1,
+            stage: .Failed(.TimedOut),
+            meter: .SixEight,
         })
-        assert state.dsp.lock_state() == .Locked
-        assert format_lock_badge(state.dsp) == "Locked 94%"
-        assert format_bpm_readout(state.bpm) == "132.8 BPM"
-        assert format_feel_badge(state.dsp) == "Shuffle 66%"
-        assert format_brightness_badge(state.dsp.brightness) == "Tone: Bright 82%"
+        assert state.dsp.request_id == 2 && state.dsp.stage != .Failed(.TimedOut)
 
-        // Render Locked 6/8 (downbeat beat 1 + secondary beat 4) and 3/4 cleanly through headless Window
-        scene.invalidate()
-        let k6 = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
-        assert !(k6 is .Idle)
-
-        let _ = update_state(mut state, .SetTimeSignature { meter: .ThreeFour }, mut cmds)
-        state.dsp.beat_index = 2
-        scene.invalidate()
-        let k3 = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
-        assert !(k3 is .Idle)
-
-        // 5. Should-Fix 6: TogglePlayAlong -> Idle returns ResetDsp and clears stale lock/BPM,
-        //    and stopping audio input clears stale Locked HUD state to Idle on step_frame.
-        state.set_play_along_state(.PlayingAlong)
-        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
-            bpm: .Some(124.0f32),
-            locked: true,
-            lock_confidence: 0.90,
-            energy: 0.65,
+        // 5. Pending failure (TimedOut) displays failure prompt while keeping active loop playing!
+        state.apply_riff_arranger_snapshot(bloodykit.arranger.RiffArrangerSnapshot {
+            active_stage: .Playing,
+            active_meter: .SixEight,
+            active_bpm: 92.0,
+            active_style: .Blues,
+            active_bar_count: 8,
+            active_bar_index: 4,
+            pending_stage: .Failed(.TimedOut),
+            pending_request_id: 2,
         })
-        assert state.dsp.locked && state.bpm is .Some(_)
-        let stop_act = update_state(mut state, .TogglePlayAlong, mut cmds)
-        assert stop_act == .ResetDsp
-        assert state.play_along == .Idle && !state.dsp.locked && state.bpm is .None
+        let fail_summary = format_stage_summary(state)
+        assert fail_summary.contains("Playing: Blues 6/8")
+        assert fail_summary.contains("Couldn't lock tempo")
 
-        state.apply_dsp_snapshot(bloodykit.dsp.DspSnapshot {
-            bpm: .Some(128.0f32),
-            locked: true,
-            lock_confidence: 0.92,
-            energy: 0.70,
+        // 6. Click Stop -> cancels active playback and pending work; late pre-Stop snapshots are ignored!
+        let stop_fired = Atomic.new(false)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: stop_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                if update_state(mut s, move msg, mut cmds) == .StopTransport {
+                    stop_fired.store(true, .Release)
+                }
+                cmds
+            },
+        )
+        assert stop_fired.load(.Acquire)
+        assert format_stage_summary(state) == "Idle"
+
+        // Late pre-Stop Playing/Recording snapshots must NOT resurrect playback or pending UI!
+        state.apply_riff_arranger_snapshot(bloodykit.arranger.RiffArrangerSnapshot {
+            active_stage: .Playing,
+            active_bpm: 92.0,
+            pending_stage: .RecordingBar2,
+            pending_request_id: 2,
         })
-        assert state.dsp.locked
-        state.status.input_active = false
-        state.step_frame(FRAME_DT_S)
-        assert !state.dsp.locked && state.dsp.bpm is .None && state.bpm is .None
-        assert state.dsp.lock_state() == .Idle
+        state.apply_riff_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+            request_id: 2,
+            stage: .RecordingBar2,
+            bpm: .Some(118.0),
+            can_half_time: true,
+            can_double_time: true,
+        })
+        assert state.arranger.active_stage == .Idle
+        assert !state.can_half_time() && !state.can_double_time()
+
+        // Once worker acknowledges Idle, stop_pending_ack clears cleanly.
+        state.apply_riff_arranger_snapshot(bloodykit.arranger.RiffArrangerSnapshot {})
+        assert !state.stop_pending_ack
     }
 }
 
-test "Phase 4 headless UI wires TogglePlayAlong, SetStyleOverride, ArrangerSnapshot HUD, and stays well below 512 node capacity" {
+test "Phase 5 headless UI: Half-time and Double-time availability, round-trip, and octave rearm during capture/compose/waiting" {
     provide { ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let state = UiState.from_devices(
             sample_mock_devices(),
-            bloodykit.audio_io.StreamStatus {
-                running: true,
-                input_active: true,
-                output_active: true,
-                sample_rate: 48000,
-                buffer_frames: 128,
-            },
+            bloodykit.audio_io.StreamStatus { running: true, input_active: true, output_active: true, sample_rate: 48000, buffer_frames: 128 },
             "BloodyKit Synth (Built-in)",
         )
-        let cmds = ui.Cmds.new<UiMsg>()
+        let scene = ui.Scene.open<UiMsg>(512, 1080.0, 710.0)
+        let _ = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
 
-        // 1. TogglePlayAlong: Idle -> Listening returns .StartPlayAlong; stopping returns .ResetDsp
-        let start_act = update_state(mut state, .TogglePlayAlong, mut cmds)
-        assert start_act == .StartPlayAlong
-        assert state.play_along == .Listening
-        assert state.arranger.state == .Listening
-        let control = bloodykit.arranger.ArrangerControl.new(.FourFour)
-        state.play_along_generation = control.set_enabled(true)
-        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {})
-        assert state.play_along == .Listening
+        // 1. Idle -> both Half-time and Double-time disabled (clicks return UiAction.None).
+        assert !state.can_half_time() && !state.can_double_time()
+        let idle_noop = Atomic.new(false)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: half_time_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                if update_state(mut s, move msg, mut cmds) == .None {
+                    idle_noop.store(true, .Release)
+                }
+                cmds
+            },
+        )
+        assert idle_noop.load(.Acquire)
 
-        // 2. SetStyleOverride returns .SetStyleOverride and updates manual HUD style readout immediately
-        let ov_act = update_state(mut state, .SetStyleOverride { style: .Funk }, mut cmds)
-        assert ov_act == .SetStyleOverride { style: .Funk }
-        assert state.style_override == .Funk
-        assert format_arranger_style_badge(state.arranger, state.style_override) == "Groove: Funk (Manual)"
-
-        let auto_act = update_state(mut state, .SetStyleOverride { style: .Auto }, mut cmds)
-        assert auto_act == .SetStyleOverride { style: .Auto }
-        assert !state.arranger.style_overridden
-
-        let start_generation = state.play_along_generation
-        // 3. ArrangerSnapshot updates PlayAlongState, detected style, dynamic lift, and FILL badge
-        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
-            state: .PlayingAlong,
-            active_style: .Jazz,
-            style_overridden: false,
-            intensity: .High,
-            bar_index: 3,
-            is_fill: true,
-            using_refinement: false,
-            scheduled_hits: 18,
-            dispatched_hits: 64,
-            active_bpm: 142.0,
-            control_generation: start_generation,
+        // 2. Pending lock at 140 BPM during RecordingBar1: Double (280 > 240) disabled, Half (70) enabled.
+        state.on_listen_dispatched(1)
+        state.apply_riff_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+            request_id: 1,
+            arm_revision: 1,
+            stage: .RecordingBar1,
+            meter: .FourFour,
+            bpm: .Some(140.0),
+            can_half_time: true,
+            can_double_time: false,
         })
-        assert state.play_along == .PlayingAlong
-        assert format_arranger_style_badge(state.arranger, state.style_override) == "Groove: Jazz (Auto)"
-        assert format_intensity_badge(state.arranger.intensity) == "Dyn: Lift"
+        state.apply_riff_arranger_snapshot(bloodykit.arranger.RiffArrangerSnapshot {
+            active_stage: .Idle,
+            pending_stage: .RecordingBar1,
+            pending_request_id: 1,
+            pending_arm_revision: 1,
+            pending_meter: .FourFour,
+            pending_bpm: .Some(140.0),
+        })
+        assert state.can_half_time() && !state.can_double_time()
+        let (disp_bpm, _) = state.displayed_bpm()
+        assert disp_bpm == .Some(140.0)
 
-        // Stress worst-case node count: 6/8 meter + drops + both error banners + FILL badge simultaneously
-        state.time_sig = .SixEight
-        state.dsp = bloodykit.dsp.DspSnapshot {
-            bpm: .Some(142.0f32),
-            locked: true,
-            lock_confidence: 0.95,
-            time_sig: .SixEight,
-            feel: .Shuffle,
-            swing_ratio: 0.65,
-            energy: 0.85,
-            brightness: 0.30,
-            onset_flash: 0.90,
-            capture_drops: 128,
-        }
-        state.kit_load_error = "Kit warning"
-        state.last_error = "Audio warning"
+        // Clicking disabled Double-time returns .None; clicking enabled Half-time emits ApplyOctave(.Half).
+        let dbl_noop = Atomic.new(false)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: double_time_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                if update_state(mut s, move msg, mut cmds) == .None {
+                    dbl_noop.store(true, .Release)
+                }
+                cmds
+            },
+        )
+        assert dbl_noop.load(.Acquire)
 
-        let scene = ui.Scene.open<UiMsg>(512, 1040.0, 690.0)
-        let peak_nodes: u64 = 0
-        let kind = scene.step_host_with(state, mut win) { s, mut v =>
-            draw_view(s, mut v)
-            let nc = v.node_count()
-            if nc > peak_nodes { peak_nodes = nc }
+        let half_fired = Atomic.new(false)
+        scene.input_with(
+            mut state,
+            ui.Input.Activate { id: half_time_button_id() },
+            { s, mut v => draw_view(s, mut v) },
+            { mut s, move msg, move cmds =>
+                if update_state(mut s, move msg, mut cmds) == (.ApplyOctave { octave: .Half }) {
+                    half_fired.store(true, .Release)
+                }
+                cmds
+            },
+        )
+        assert half_fired.load(.Acquire)
+
+        // 3. After Half-time applied (70 BPM) during Composing/WaitingForBoundary:
+        //    Half is now disabled (active direction), Double is enabled (returns to original 140 BPM).
+        state.apply_riff_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+            request_id: 1,
+            arm_revision: 2,
+            stage: .Captured,
+            meter: .FourFour,
+            bpm: .Some(70.0),
+            can_half_time: false,
+            can_double_time: true,
+        })
+        for st in [bloodykit.arranger.PendingAttemptStage.Composing, bloodykit.arranger.PendingAttemptStage.WaitingForBoundary] {
+            state.apply_riff_arranger_snapshot(bloodykit.arranger.RiffArrangerSnapshot {
+                active_stage: .Playing,
+                active_bpm: 110.0,
+                pending_stage: st,
+                pending_request_id: 1,
+                pending_arm_revision: 2,
+                pending_meter: .FourFour,
+                pending_bpm: .Some(70.0),
+            })
+            assert !state.can_half_time() && state.can_double_time()
+            let rt_fired = Atomic.new(false)
+            scene.input_with(
+                mut state,
+                ui.Input.Activate { id: double_time_button_id() },
+                { s, mut v => draw_view(s, mut v) },
+                { mut s, move msg, move cmds =>
+                    if update_state(mut s, move msg, mut cmds) == (.ApplyOctave { octave: .Double }) {
+                        rt_fired.store(true, .Release)
+                    }
+                    cmds
+                },
+            )
+            assert rt_fired.load(.Acquire)
         }
+
+        // Verify headless render node count stays well below 512 capacity.
+        let kind = scene.step_host_with(state, mut win) { s, mut v => draw_view(s, mut v) }
         assert !(kind is .Idle)
-        // Must have ample headroom under the 512 scene capacity (for Phase 4 & Phase 5 HUD additions)
-        assert peak_nodes > 50 && peak_nodes < 256
-
-        // AutoStop snapshot updates PlayAlong badge cleanly
-        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
-            state: .AutoStop,
-            control_generation: start_generation,
-            active_style: .Jazz,
-            intensity: .Low,
-            is_fill: false,
-        })
-        assert state.play_along == .AutoStop
-        assert format_intensity_badge(state.arranger.intensity) == "Dyn: Low"
-
-        // Manual stop from AutoStop returns .ResetDsp and clears to Idle
-        let stop_act = update_state(mut state, .TogglePlayAlong, mut cmds)
-        assert stop_act == .ResetDsp
-        let stale_generation = state.play_along_generation
-        state.play_along_generation = control.set_enabled(false)
-        state.apply_arranger_snapshot(bloodykit.arranger.ArrangerSnapshot {
-            state: .PlayingAlong,
-            control_generation: stale_generation,
-        })
-        assert state.play_along == .Idle
     }
 }

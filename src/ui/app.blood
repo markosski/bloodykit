@@ -3,15 +3,24 @@ namespace bloodykit.ui
 /// Default velocity used when clicking a pad button in the audition UI.
 pub const DEFAULT_PAD_VELOCITY: f32 = 0.88
 
-/// Messages emitted by the BloodyKit animated drumkit & real-time DSP HUD window.
+/// Volume step for independent metronome +/- controls (10%).
+priv const METRONOME_VOLUME_STEP: f32 = 0.10
+
+/// Messages emitted by the BloodyKit Riff-Lock desktop UI window.
 @derive(Eq, Show)
 pub enum UiMsg {
     HitPad { piece: bloodykit.kit.DrumPiece }
     CanvasHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
     HoverPiece { piece: Option<bloodykit.kit.DrumPiece> }
-    TogglePlayAlong
+    StartListen
+    StopTransport
     SetTimeSignature { meter: bloodykit.music.TimeSignature }
+    SetLoopLength { length: bloodykit.arranger.PhraseLength }
     SetStyleOverride { style: bloodykit.music.StyleOverride }
+    ApplyOctave { octave: bloodykit.dsp.RiffTempoOctave }
+    MetronomeVolumeDown
+    MetronomeVolumeUp
+    ToggleMetronomeMute
     BrowseKitFolder
     LoadKitDir { path: str }
     ResetBuiltinKit
@@ -35,10 +44,15 @@ pub enum UiAction {
     None
     TriggerHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
     Reconfigure { config: bloodykit.audio_io.StreamConfig }
-    StartPlayAlong
-    SetTimeSignature { meter: bloodykit.music.TimeSignature }
+    StartListen {
+        meter: bloodykit.music.TimeSignature
+        length: bloodykit.arranger.PhraseLength
+        style: bloodykit.music.StyleOverride
+    }
+    StopTransport
+    ApplyOctave { octave: bloodykit.dsp.RiffTempoOctave }
+    SetMetronome { settings: bloodykit.audio_io.MetronomeSettings }
     SetStyleOverride { style: bloodykit.music.StyleOverride }
-    ResetDsp
     RefreshDevices
     BrowseKitFolder
     LoadKitDir { path: str }
@@ -67,19 +81,22 @@ pub struct UiState {
     pub last_hit_velocity: f32 = 0.0
     pub total_hits: u64 = 0
     pub last_error: str = ""
-    // Phase 2 animated drumkit, input level meter, and transport/HUD state
+    // Animated drumkit & input meter
     pub hovered_piece: Option<bloodykit.kit.DrumPiece> = .None
     pub anim: KitAnimationState = KitAnimationState {}
     pub meter: InputMeterState = InputMeterState {}
-    pub play_along: bloodykit.music.PlayAlongState = .Idle
-    pub bpm: Option<f32> = .None
+    // ADR 0002 pre-Listen pickers (4 bars default per Decision 7)
     pub time_sig: bloodykit.music.TimeSignature = .FourFour
+    pub loop_length: bloodykit.arranger.PhraseLength = .FourBars
     pub style_override: bloodykit.music.StyleOverride = .Auto
-    // Phase 3 real-time DSP snapshot published lock-free by the dedicated DSP worker
-    pub dsp: bloodykit.dsp.DspSnapshot = bloodykit.dsp.DspSnapshot {}
-    // Phase 4 live groove arranger snapshot published lock-free by the dedicated Arranger worker
-    pub play_along_generation: u64 = 0
-    pub arranger: bloodykit.arranger.ArrangerSnapshot = bloodykit.arranger.ArrangerSnapshot {}
+    pub metronome: bloodykit.audio_io.MetronomeSettings = bloodykit.audio_io.MetronomeSettings {}
+    // Monotonic request / stop watermarks filtering late/stale worker replies
+    pub last_request_id: u64 = 0
+    pub stopped_request_id: u64 = 0
+    pub stop_pending_ack: bool = false
+    // Lock-free worker snapshots
+    pub dsp: bloodykit.dsp.RiffSessionSnapshot = bloodykit.dsp.RiffSessionSnapshot {}
+    pub arranger: bloodykit.arranger.RiffArrangerSnapshot = bloodykit.arranger.RiffArrangerSnapshot {}
 }
 
 /// Builds initial `UiState` from enumerated devices, defaulting to the OS default input/output devices.
@@ -134,8 +151,6 @@ pub fn UiState.from_devices(
 }
 
 /// Replaces device lists after a refresh while preserving currently selected device IDs when possible.
-/// Returns `true` if the selected input device, input channel, or output device changed (for example,
-/// when a previously active device was unplugged and audio should be reconfigured).
 pub fn UiState.sync_devices(mut s: UiState, devices: [bloodykit.audio_io.AudioDeviceInfo]) -> bool {
     let prev_cfg = s.current_config()
     let prev_in_id = prev_cfg.input_device_id
@@ -211,8 +226,7 @@ pub fn UiState.current_config(s: UiState) -> bloodykit.audio_io.StreamConfig {
     }
 }
 
-/// Records telemetry returned from the audio thread via `TelemetryRing`, exciting the
-/// corresponding `motion` spring animations and glow highlights.
+/// Records telemetry returned from the audio thread via `TelemetryRing`.
 pub fn UiState.record_telemetry(mut s: UiState, tel: bloodykit.audio_io.HitTelemetry) {
     s.last_hit_piece = .Some(tel.piece)
     s.last_hit_velocity = tel.velocity
@@ -220,18 +234,11 @@ pub fn UiState.record_telemetry(mut s: UiState, tel: bloodykit.audio_io.HitTelem
     s.anim.on_hit(tel)
 }
 
-/// Advances 60 Hz spring animations, updates (or resets when inactive) the live input meter,
-/// and clears stale DSP lock telemetry whenever capture is stopped or inactive.
+/// Advances 60 Hz spring animations and updates (or resets when inactive) the live input meter.
 pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
     let _ = s.anim.step(dt_s)
     if !s.status.running || !s.status.input_active {
         s.meter.reset()
-        s.dsp.bpm = .None
-        s.dsp.locked = false
-        s.dsp.lock_confidence = 0.0
-        s.dsp.energy = 0.0
-        s.dsp.onset_flash = 0.0
-        s.bpm = .None
     } else {
         s.meter.update(
             s.status.input_peak,
@@ -242,104 +249,181 @@ pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
     }
 }
 
-/// Updates the Play Along transport state (hook for Phase 3/4 DSP & arranger integration).
-pub fn UiState.set_play_along_state(mut s: UiState, next: bloodykit.music.PlayAlongState) {
-    s.play_along = next
-    s.arranger.state = next
-    if next == .Idle {
-        s.arranger.is_fill = false
-        s.dsp.bpm = .None
-        s.dsp.locked = false
-        s.dsp.lock_confidence = 0.0
-        s.bpm = .None
+/// Records the monotonic `request_id` assigned when Listen was dispatched so late worker
+/// replies from superseded attempts or prior Stops are ignored.
+pub fn UiState.on_listen_dispatched(mut s: UiState, req_id: u64) {
+    if req_id > s.last_request_id {
+        s.last_request_id = req_id
     }
+    s.stop_pending_ack = false
+    s.dsp = bloodykit.dsp.RiffSessionSnapshot {
+        request_id: s.last_request_id,
+        stage: .Acquiring,
+        meter: s.time_sig,
+    }
+    s.arranger.pending_request_id = s.last_request_id
+    s.arranger.pending_stage = .Acquiring
+    s.arranger.pending_meter = s.time_sig
+    s.arranger.pending_bpm = .None
 }
 
-/// Applies the latest lock-free `ArrangerSnapshot` from the dedicated Live Groove Arranger
-/// worker into `UiState`, syncing the Play Along badge, active genre style, section intensity,
-/// and fill indicator.
-pub fn UiState.apply_arranger_snapshot(mut s: UiState, snap: bloodykit.arranger.ArrangerSnapshot) {
-    if snap.control_generation >= s.play_along_generation {
-        s.arranger = snap
-        s.play_along = snap.state
+/// Applies the latest lock-free `RiffSessionSnapshot` from the DSP worker, ignoring stale
+/// snapshots from older Listen requests or pre-Stop worker ticks.
+pub fn UiState.apply_riff_dsp_snapshot(mut s: UiState, move snap: bloodykit.dsp.RiffSessionSnapshot) {
+    if s.stop_pending_ack {
+        if snap.stage == .Idle {
+            s.dsp = move snap
+        }
+        return
     }
-}
-
-/// Applies the latest lock-free `DspSnapshot` from the dedicated DSP worker into `UiState`.
-/// Keeps `s.time_sig` UI-authoritative, derives `s.bpm` cleanly from `s.dsp.bpm`, and drops
-/// stale lock state if audio capture is currently stopped or inactive.
-pub fn UiState.apply_dsp_snapshot(mut s: UiState, move snap: bloodykit.dsp.DspSnapshot) {
+    if s.last_request_id == 0 {
+        return
+    }
+    if snap.request_id < s.last_request_id {
+        return
+    }
+    if snap.request_id <= s.stopped_request_id && snap.stage != .Idle {
+        return
+    }
     s.dsp = move snap
-    if !s.status.running || !s.status.input_active {
-        s.dsp.bpm = .None
-        s.dsp.locked = false
-        s.dsp.lock_confidence = 0.0
-        s.dsp.energy = 0.0
-        s.dsp.onset_flash = 0.0
-    }
-    s.bpm = s.dsp.bpm
 }
 
-/// Formats the live BPM readout shown in the HUD (`"120.4 BPM"` when tracking/locked, `"-- BPM"` when idle).
-pub fn format_bpm_readout(bpm: Option<f32>) -> str {
+/// Applies the latest lock-free `RiffArrangerSnapshot` from the arranger worker, ignoring
+/// stale replies from older Listen requests or pre-Stop worker ticks.
+pub fn UiState.apply_riff_arranger_snapshot(
+    mut s: UiState,
+    move snap: bloodykit.arranger.RiffArrangerSnapshot,
+) {
+    if s.stop_pending_ack {
+        if snap.active_stage == .Idle && snap.pending_stage == .None {
+            s.stop_pending_ack = false
+            s.arranger = move snap
+        }
+        return
+    }
+    if snap.pending_request_id != 0 && snap.pending_request_id < s.last_request_id {
+        // Keep active playback telemetry up to date while preserving our newer pending request.
+        let keep_req = s.arranger.pending_request_id
+        let keep_stage = s.arranger.pending_stage
+        let keep_meter = s.arranger.pending_meter
+        let keep_bpm = s.arranger.pending_bpm
+        s.arranger = move snap
+        s.arranger.pending_request_id = keep_req
+        s.arranger.pending_stage = keep_stage
+        s.arranger.pending_meter = keep_meter
+        s.arranger.pending_bpm = keep_bpm
+        return
+    }
+    s.arranger = move snap
+}
+
+/// Returns `true` when there is an active pending tempo lock eligible for Half-time / Double-time
+/// correction (during Armed, Recording Bar 1/2, Composing, or Waiting for Boundary; disabled
+/// once the new loop starts playing or after Stop/Failure).
+pub fn UiState.has_pending_lock(s: UiState) -> bool {
+    if s.stop_pending_ack || s.last_request_id == 0 || s.last_request_id <= s.stopped_request_id {
+        return false
+    }
+    if s.dsp.request_id != s.last_request_id || s.dsp.bpm is .None {
+        return false
+    }
+    let pending_active = match s.arranger.pending_stage {
+        .Armed | .RecordingBar1 | .RecordingBar2 | .Composing | .WaitingForBoundary => true
+        .None => false
+        .Acquiring | .Failed(_) => false
+    }
+    if !pending_active {
+        return false
+    }
+    match s.dsp.stage {
+        .Armed | .RecordingBar1 | .RecordingBar2 | .Captured => true
+        _ => false
+    }
+}
+
+pub fn UiState.can_half_time(s: UiState) -> bool {
+    s.has_pending_lock() && s.dsp.can_half_time
+}
+
+pub fn UiState.can_double_time(s: UiState) -> bool {
+    s.has_pending_lock() && s.dsp.can_double_time
+}
+
+/// Returns the `(bpm, meter)` to display in the primary BPM HUD: pending locked BPM when a
+/// pending lock is active, otherwise the active playing loop's BPM.
+pub fn UiState.displayed_bpm(s: UiState) -> (Option<f32>, bloodykit.music.TimeSignature) {
+    if s.has_pending_lock() {
+        return (s.dsp.bpm, s.dsp.meter)
+    }
+    if s.arranger.active_stage == .Playing && s.arranger.active_bpm > 0.0 {
+        return (.Some(s.arranger.active_bpm), s.arranger.active_meter)
+    }
+    (.None, s.time_sig)
+}
+
+/// Formats BPM readout, explicitly labeling dotted-quarter BPM in `6/8` (ADR 0002 Decision 8).
+pub fn format_bpm_readout(bpm: Option<f32>, meter: bloodykit.music.TimeSignature) -> str {
+    let suffix = if meter == .SixEight { " BPM (dotted 1/4)" } else { " BPM" }
     if bpm is .Some(b) && b.is_finite() && b > 0.0 {
-        "${audio.fmt_fixed(b, 1)} BPM"
+        "${audio.fmt_fixed(b, 1)}$suffix"
     } else {
-        "-- BPM"
+        "--$suffix"
     }
 }
 
-/// Formats the DSP lock status badge text including confidence % when tracking or locked.
-pub fn format_lock_badge(snap: bloodykit.dsp.DspSnapshot) -> str {
-    let st = snap.lock_state()
-    let pct = (audio.clamp_f32(snap.lock_confidence, 0.0, 1.0) * 100.0).round().to_u32()
-    match st {
-        .Idle => "Idle"
-        .Listening => "Listening"
-        .Locking => "Locking $pct%"
-        .Locked => "Locked $pct%"
+/// Formats active playback loop status (empty when Idle).
+pub fn format_active_summary(s: UiState) -> str {
+    if s.arranger.active_stage != .Playing {
+        return ""
+    }
+    let bpm_str = format_bpm_readout(.Some(s.arranger.active_bpm), s.arranger.active_meter)
+    let bar_num = s.arranger.active_bar_index + 1
+    "Playing: ${s.arranger.active_style.label()} ${s.arranger.active_meter.label()} $bpm_str (Bar $bar_num/${s.arranger.active_bar_count})"
+}
+
+/// Formats pending Listen/Capture/Compose/Failure status (empty when no pending attempt).
+pub fn format_pending_summary(s: UiState) -> str {
+    if s.stop_pending_ack {
+        return ""
+    }
+    match s.arranger.pending_stage {
+        .None => ""
+        .Acquiring => "Listen: Acquiring (${s.arranger.pending_meter.label()})"
+        .Armed => "Listen: Click Armed (${s.arranger.pending_meter.label()})"
+        .RecordingBar1 => "Listen: Recording Bar 1/2"
+        .RecordingBar2 => "Listen: Recording Bar 2/2"
+        .Composing => "Compose: Building ${s.loop_length.label()}..."
+        .WaitingForBoundary => "Compose: Waiting for Bar Boundary"
+        .Failed(reason) => reason.label()
     }
 }
 
-/// Formats the detected feel & swing ratio indicator (`"Straight 50%"` vs `"Shuffle 66%"`).
-pub fn format_feel_badge(snap: bloodykit.dsp.DspSnapshot) -> str {
-    let pct = (audio.clamp_f32(snap.swing_ratio, 0.0, 1.0) * 100.0).round().to_u32()
-    "${snap.feel.label()} $pct%"
-}
-
-/// Formats normalized brightness `[0.0, 1.0]` into a human-readable tone cue (`Warm` / `Mid` / `Bright`).
-pub fn format_brightness_badge(brightness: f32) -> str {
-    let b = audio.clamp_f32(brightness, 0.0, 1.0)
-    let pct = (b * 100.0).round().to_u32()
-    let tone = if b < 0.35 {
-        "Warm"
-    } else if b > 0.65 {
-        "Bright"
+/// Formats the combined stage indicator, showing both active loop and pending stage together
+/// during re-Listen while playing (ADR 0002).
+pub fn format_stage_summary(s: UiState) -> str {
+    let active = format_active_summary(s)
+    let pending = format_pending_summary(s)
+    if !active.is_empty() && !pending.is_empty() {
+        "$active  |  Pending: $pending"
+    } else if !active.is_empty() {
+        active
+    } else if !pending.is_empty() {
+        pending
     } else {
-        "Mid"
-    }
-    "Tone: $tone $pct%"
-}
-
-/// Formats the active detected or manually overridden groove style readout for the HUD.
-pub fn format_arranger_style_badge(
-    arr: bloodykit.arranger.ArrangerSnapshot,
-    ov: bloodykit.music.StyleOverride,
-) -> str {
-    match bloodykit.arranger.GenreStyle.from_override(ov) {
-        .Some(forced) => "Groove: ${forced.label()} (Manual)"
-        .None => "Groove: ${arr.active_style.label()} (Auto)"
+        "Idle"
     }
 }
 
-/// Formats the live dynamic section intensity badge (`Dyn: Low` / `Dyn: Med` / `Dyn: Lift`).
-pub fn format_intensity_badge(lvl: bloodykit.arranger.SectionIntensity) -> str {
-    "Dyn: ${lvl.label()}"
+pub fn format_metronome_label(m: bloodykit.audio_io.MetronomeSettings) -> str {
+    if m.muted {
+        "Click: Muted"
+    } else {
+        let pct = (audio.clamp_f32(m.volume, 0.0, 1.0) * 100.0).round().to_u32()
+        "Click: $pct%"
+    }
 }
 
 /// Pure state transition function returning a `UiAction` for the host/audio layer.
-/// Note: `total_hits` is incremented exclusively via `record_telemetry` (canonical audio-thread
-/// truth) so pad and canvas clicks are never double-counted.
 pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) -> UiAction {
     match move msg {
         .HitPad { piece } => {
@@ -359,41 +443,56 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) 
             s.hovered_piece = piece
             .None
         }
-        .TogglePlayAlong => {
-            match s.play_along {
-                .Idle => {
-                    s.play_along = .Listening
-                    s.arranger.state = .Listening
-                    .StartPlayAlong
-                }
-                .Listening | .PlayingAlong | .AutoStop => {
-                    s.play_along = .Idle
-                    s.arranger.state = .Idle
-                    s.arranger.is_fill = false
-                    s.dsp.bpm = .None
-                    s.dsp.locked = false
-                    s.dsp.lock_confidence = 0.0
-                    s.bpm = .None
-                    .ResetDsp
-                }
+        .StartListen => {
+            s.stop_pending_ack = false
+            .StartListen {
+                meter: s.time_sig,
+                length: s.loop_length,
+                style: s.style_override,
             }
+        }
+        .StopTransport => {
+            s.stopped_request_id = s.last_request_id
+            s.stop_pending_ack = true
+            s.dsp = bloodykit.dsp.RiffSessionSnapshot {}
+            s.arranger = bloodykit.arranger.RiffArrangerSnapshot {}
+            .StopTransport
         }
         .SetTimeSignature { meter } => {
             s.time_sig = meter
-            .SetTimeSignature { meter }
+            .None
+        }
+        .SetLoopLength { length } => {
+            s.loop_length = length
+            .None
         }
         .SetStyleOverride { style } => {
             s.style_override = style
-            match bloodykit.arranger.GenreStyle.from_override(style) {
-                .Some(forced) => {
-                    s.arranger.active_style = forced
-                    s.arranger.style_overridden = true
-                }
-                .None => {
-                    s.arranger.style_overridden = false
-                }
-            }
             .SetStyleOverride { style }
+        }
+        .ApplyOctave { octave } => {
+            let allowed = match octave {
+                .Half => s.can_half_time()
+                .Double => s.can_double_time()
+            }
+            if !allowed {
+                return .None
+            }
+            .ApplyOctave { octave }
+        }
+        .MetronomeVolumeDown => {
+            s.metronome.volume = audio.clamp_f32(s.metronome.volume - METRONOME_VOLUME_STEP, 0.0, 1.0)
+            s.metronome.muted = false
+            .SetMetronome { settings: s.metronome }
+        }
+        .MetronomeVolumeUp => {
+            s.metronome.volume = audio.clamp_f32(s.metronome.volume + METRONOME_VOLUME_STEP, 0.0, 1.0)
+            s.metronome.muted = false
+            .SetMetronome { settings: s.metronome }
+        }
+        .ToggleMetronomeMute => {
+            s.metronome.muted = !s.metronome.muted
+            .SetMetronome { settings: s.metronome }
         }
         .BrowseKitFolder => .BrowseKitFolder
         .LoadKitDir { path } => .LoadKitDir { path }
@@ -480,7 +579,7 @@ pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) 
     }
 }
 
-/// Stable hierarchical `ui.Id` for a drum audition pad (preserved across Phase 1 & Phase 2).
+/// Stable hierarchical `ui.Id` for a drum audition pad.
 priv fn pad_button_id(piece: bloodykit.kit.DrumPiece) -> ui.Id {
     let row_key = match piece {
         .Kick | .SnareCenter | .SnareRimshot | .SnareGhost | .SnareSidestick => "pad_row_0"
@@ -491,7 +590,7 @@ priv fn pad_button_id(piece: bloodykit.kit.DrumPiece) -> ui.Id {
     ui.key("root").child("pads").child(row_key).child("pad_${piece.canonical_name()}")
 }
 
-/// Stable hierarchical `ui.Id` for device/channel selector buttons (preserved across Phase 1 & 2).
+/// Stable hierarchical `ui.Id` for device/channel selector buttons.
 priv fn selector_button_id(section: str, key: str) -> ui.Id {
     ui.key("root").child("io_panel").child(section).child(key)
 }
@@ -501,14 +600,14 @@ pub fn kit_stage_id() -> ui.Id {
     ui.key("root").child("kit_panel").child("kit_stage")
 }
 
-/// Stable `ui.Id` for the Play Along toggle button.
-pub fn play_along_button_id() -> ui.Id {
-    ui.key("root").child("header").child("transport_group").child("play_along_btn")
+/// Stable `ui.Id` for the Listen transport button.
+pub fn listen_button_id() -> ui.Id {
+    ui.key("root").child("header").child("transport_group").child("listen_btn")
 }
 
-/// Stable `ui.Id` for a style override pill button.
-pub fn style_pill_id(style: bloodykit.music.StyleOverride) -> ui.Id {
-    ui.key("root").child("hud_bar").child("style_pills").child("style_${style.key_slug()}")
+/// Stable `ui.Id` for the Stop transport button.
+pub fn stop_button_id() -> ui.Id {
+    ui.key("root").child("header").child("transport_group").child("stop_btn")
 }
 
 /// Stable `ui.Id` for a time signature selector button.
@@ -516,14 +615,39 @@ pub fn meter_pill_id(meter: bloodykit.music.TimeSignature) -> ui.Id {
     ui.key("root").child("header").child("transport_group").child("meter_${meter.key_slug()}")
 }
 
-/// Stable `ui.Id` for the Phase 3 DSP lock & beat HUD bar.
-pub fn dsp_bar_id() -> ui.Id {
-    ui.key("root").child("dsp_bar")
+/// Stable `ui.Id` for a loop length selector button (`4 Bars` / `8 Bars`).
+pub fn loop_length_pill_id(length: bloodykit.arranger.PhraseLength) -> ui.Id {
+    let slug = if length == .EightBars { "len_8" } else { "len_4" }
+    ui.key("root").child("header").child("transport_group").child(slug)
 }
 
-/// Stable `ui.Id` for the beat & downbeat pulse strip inside `dsp_bar`.
-pub fn dsp_beat_strip_id() -> ui.Id {
-    ui.key("root").child("dsp_bar").child("beat_group")
+/// Stable `ui.Id` for the Half-time octave button on a pending lock.
+pub fn half_time_button_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("octave_group").child("half_time_btn")
+}
+
+/// Stable `ui.Id` for the Double-time octave button on a pending lock.
+pub fn double_time_button_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("octave_group").child("double_time_btn")
+}
+
+/// Stable `ui.Id` for the metronome mute toggle button.
+pub fn metronome_mute_button_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("metronome_group").child("click_mute_btn")
+}
+
+/// Stable `ui.Id` for the metronome volume down/up buttons.
+pub fn metronome_vol_down_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("metronome_group").child("click_vol_down")
+}
+
+pub fn metronome_vol_up_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("metronome_group").child("click_vol_up")
+}
+
+/// Stable `ui.Id` for a style override pill button.
+pub fn style_pill_id(style: bloodykit.music.StyleOverride) -> ui.Id {
+    ui.key("root").child("hud_bar").child("style_pills").child("style_${style.key_slug()}")
 }
 
 /// Stable `ui.Id` for kit loader buttons (`"load_kit_btn"`, `"reset_kit_btn"`).
@@ -561,11 +685,12 @@ priv fn draw_pad_row(
     }
 }
 
-/// Renders the Phase 2 BloodyKit desktop UI:
-/// - Transport & BPM/Time-Signature HUD + Live Input Level Meter
-/// - Style Override Pills & Kit Folder Loader / Built-in Synth Reset
-/// - Interactive Procedural 2.5D Vector Drumkit Canvas (60fps `motion` springs + 18-piece hit-testing)
-/// - Compact 18-Piece Quick-Articulation Strip
+/// Renders the ADR 0002 Riff-Lock desktop UI:
+/// - Transport bar: separate Listen & Stop buttons, pre-Listen meter & 4/8-bar loop length pickers, live input meter
+/// - Stage & Metronome bar: active/pending stage indicator, locked BPM (dotted-quarter in 6/8),
+///   Half-time / Double-time buttons on pending locks, independent metronome volume & mute
+/// - Style Override pills & Kit Folder Loader / Built-in Synth reset
+/// - Interactive Procedural 2.5D Vector Drumkit Canvas + 18-Piece Quick-Articulation Strip
 /// - Full CoreAudio Input/Output Device & Channel Selector Panel
 pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
     let bg_root = v.style(ui.Style {
@@ -596,7 +721,7 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
     })
     let bpm_st = v.style(ui.Style {
         color: .Some(ui.Color.srgb(252, 212, 118, 1.0)),
-        font: ui.Font { size_pt: 13.5, face: ui.FACE_BOLD, explicit_face: true },
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_BOLD, explicit_face: true },
     })
     let muted_st = v.style(ui.Style {
         color: .Some(ui.Color.srgb(144, 152, 174, 1.0)),
@@ -613,6 +738,17 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
         pressed_bg: .Some(ui.Color.srgb(70, 80, 106, 1.0)),
         color: .Some(ui.Color.srgb(234, 238, 248, 1.0)),
         border: .Some(ui.Color.srgb(68, 76, 98, 1.0)),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let disabled_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(26, 30, 40, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(26, 30, 40, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(26, 30, 40, 1.0)),
+        color: .Some(ui.Color.srgb(94, 102, 122, 1.0)),
+        border: .Some(ui.Color.srgb(44, 50, 64, 1.0)),
         border_w: 1.0,
         radius: 5.0,
         pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
@@ -640,46 +776,45 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
         pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 },
         font: ui.Font { size_pt: 11.0, face: ui.FACE_BOLD, explicit_face: true },
     })
+    let listen_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(42, 138, 84, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(52, 162, 98, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(36, 116, 70, 1.0)),
+        color: .Some(ui.Color.srgb(248, 255, 250, 1.0)),
+        border: .Some(ui.Color.srgb(92, 212, 138, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let stop_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(196, 68, 56, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(218, 82, 68, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(168, 54, 44, 1.0)),
+        color: .Some(ui.Color.srgb(255, 250, 248, 1.0)),
+        border: .Some(ui.Color.srgb(248, 138, 122, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
 
-    let play_btn_st = if s.play_along == .Idle {
-        v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(42, 138, 84, 1.0)),
-            hover_bg: .Some(ui.Color.srgb(52, 162, 98, 1.0)),
-            pressed_bg: .Some(ui.Color.srgb(36, 116, 70, 1.0)),
-            color: .Some(ui.Color.srgb(248, 255, 250, 1.0)),
-            border: .Some(ui.Color.srgb(92, 212, 138, 1.0)),
-            border_w: 1.0,
-            radius: 6.0,
-            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
-            font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
-        })
+    let stage_col = if s.arranger.pending_stage is .Failed(_) {
+        ui.Color.srgb(248, 128, 128, 1.0)
+    } else if s.arranger.pending_stage != .None {
+        ui.Color.srgb(252, 212, 98, 1.0)
+    } else if s.arranger.active_stage == .Playing {
+        ui.Color.srgb(92, 232, 142, 1.0)
     } else {
-        v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(196, 68, 56, 1.0)),
-            hover_bg: .Some(ui.Color.srgb(218, 82, 68, 1.0)),
-            pressed_bg: .Some(ui.Color.srgb(168, 54, 44, 1.0)),
-            color: .Some(ui.Color.srgb(255, 250, 248, 1.0)),
-            border: .Some(ui.Color.srgb(248, 138, 122, 1.0)),
-            border_w: 1.0,
-            radius: 6.0,
-            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
-            font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
-        })
+        ui.Color.srgb(154, 164, 188, 1.0)
     }
-
-    let badge_col = match s.play_along {
-        .Idle => ui.Color.srgb(154, 164, 188, 1.0)
-        .Listening => ui.Color.srgb(248, 200, 82, 1.0)
-        .PlayingAlong => ui.Color.srgb(92, 232, 142, 1.0)
-        .AutoStop => ui.Color.srgb(126, 186, 248, 1.0)
-    }
-    let badge_st = v.style(ui.Style {
+    let stage_badge_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(30, 35, 46, 1.0)),
-        border: .Some(badge_col.with_alpha(0.65)),
+        border: .Some(stage_col.with_alpha(0.65)),
         border_w: 1.0,
         radius: 10.0,
         pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 },
-        color: .Some(badge_col),
+        color: .Some(stage_col),
         font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
     })
 
@@ -721,184 +856,14 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
         "Ch --"
     }
 
-    let active_bpm = if s.dsp.bpm is .Some(_) { s.dsp.bpm } else { s.bpm }
-    let bpm_text = format_bpm_readout(active_bpm)
-
-    // Phase 3 real-time DSP HUD styling & readouts
-    let dsp_lock_st_kind = s.dsp.lock_state()
-    let dsp_lock_col = match dsp_lock_st_kind {
-        .Idle => ui.Color.srgb(144, 154, 178, 1.0)
-        .Listening => ui.Color.srgb(244, 186, 78, 1.0)
-        .Locking => ui.Color.srgb(252, 214, 96, 1.0)
-        .Locked => ui.Color.srgb(88, 232, 146, 1.0)
-    }
-    let dsp_lock_badge_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(28, 33, 44, 1.0)),
-        border: .Some(dsp_lock_col.with_alpha(0.75)),
-        border_w: 1.0,
-        radius: 10.0,
-        pad: ui.Insets { left: 8.0, top: 1.5, right: 8.0, bottom: 1.5 },
-        color: .Some(dsp_lock_col),
-        font: ui.Font { size_pt: 10.5, face: ui.FACE_BOLD, explicit_face: true },
-    })
-
-    let beat_inactive_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(30, 34, 46, 1.0)),
-        border: .Some(ui.Color.srgb(56, 64, 84, 1.0)),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-        color: .Some(ui.Color.srgb(132, 142, 166, 1.0)),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_MEDIUM, explicit_face: true },
-    })
-    let downbeat_idle_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(42, 32, 38, 1.0)),
-        border: .Some(ui.Color.srgb(174, 88, 72, 0.85)),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-        color: .Some(ui.Color.srgb(236, 174, 148, 1.0)),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
-    })
-    let downbeat_active_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(228, 76, 58, 1.0)),
-        border: .Some(ui.Color.srgb(255, 224, 142, 1.0)),
-        border_w: 1.4,
-        radius: 9.0,
-        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-        color: .Some(ui.Color.srgb(255, 252, 244, 1.0)),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
-    })
-    let beat_active_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(52, 178, 118, 1.0)),
-        border: .Some(ui.Color.srgb(142, 244, 186, 1.0)),
-        border_w: 1.2,
-        radius: 9.0,
-        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-        color: .Some(ui.Color.srgb(248, 255, 250, 1.0)),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
-    })
-
-    let onset_lit = s.dsp.onset_flash > 0.15
-    let onset_badge_st = if onset_lit {
-        v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(246, 184, 62, 1.0)),
-            border: .Some(ui.Color.srgb(255, 238, 172, 1.0)),
-            border_w: 1.0,
-            radius: 9.0,
-            pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-            color: .Some(ui.Color.srgb(24, 20, 14, 1.0)),
-            font: ui.Font { size_pt: 9.5, face: ui.FACE_BOLD, explicit_face: true },
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(30, 34, 46, 1.0)),
-            border: .Some(ui.Color.srgb(56, 64, 84, 1.0)),
-            border_w: 1.0,
-            radius: 9.0,
-            pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-            color: .Some(ui.Color.srgb(122, 132, 156, 1.0)),
-            font: ui.Font { size_pt: 9.5, face: ui.FACE_MEDIUM, explicit_face: true },
-        })
-    }
-
-    let feel_col = match s.dsp.feel {
-        .Straight => ui.Color.srgb(144, 198, 252, 1.0)
-        .Shuffle => ui.Color.srgb(228, 158, 252, 1.0)
-    }
-    let feel_badge_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(30, 35, 48, 1.0)),
-        border: .Some(feel_col.with_alpha(0.55)),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 7.0, top: 1.0, right: 7.0, bottom: 1.0 },
-        color: .Some(feel_col),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
-    })
-
-    let energy_pct = (audio.clamp_f32(s.dsp.energy, 0.0, 1.0) * 100.0).round().to_u32()
-    let energy_col = if s.dsp.energy > 0.72 {
-        ui.Color.srgb(252, 146, 98, 1.0)
-    } else if s.dsp.energy > 0.35 {
-        ui.Color.srgb(128, 224, 148, 1.0)
-    } else {
-        ui.Color.srgb(156, 168, 192, 1.0)
-    }
-    let energy_st = v.style(ui.Style {
-        color: .Some(energy_col),
-        font: ui.Font { size_pt: 10.5, face: ui.FACE_MEDIUM, explicit_face: true },
-    })
-
-    let bright_col = if s.dsp.brightness > 0.65 {
-        ui.Color.srgb(142, 224, 255, 1.0)
-    } else if s.dsp.brightness < 0.35 {
-        ui.Color.srgb(246, 190, 126, 1.0)
-    } else {
-        ui.Color.srgb(198, 210, 232, 1.0)
-    }
-    let bright_st = v.style(ui.Style {
-        color: .Some(bright_col),
-        font: ui.Font { size_pt: 10.5, face: ui.FACE_MEDIUM, explicit_face: true },
-    })
-
-    let drop_badge_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(74, 28, 28, 1.0)),
-        border: .Some(ui.Color.srgb(246, 112, 104, 0.85)),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 7.0, top: 1.0, right: 7.0, bottom: 1.0 },
-        color: .Some(ui.Color.srgb(255, 166, 158, 1.0)),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true },
-    })
-
-    // Phase 4 live groove arranger HUD styling (active genre, dynamic lift, and fill indicator)
-    let style_badge_col = if s.style_override == .Auto {
-        ui.Color.srgb(138, 224, 198, 1.0)
-    } else {
-        ui.Color.srgb(252, 164, 118, 1.0)
-    }
-    let arranger_style_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(28, 35, 46, 1.0)),
-        border: .Some(style_badge_col.with_alpha(0.60)),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 7.0, top: 1.0, right: 7.0, bottom: 1.0 },
-        color: .Some(style_badge_col),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
-    })
-    let lift_col = match s.arranger.intensity {
-        .Low => ui.Color.srgb(154, 168, 194, 1.0)
-        .Medium => ui.Color.srgb(132, 218, 156, 1.0)
-        .High => ui.Color.srgb(252, 168, 88, 1.0)
-    }
-    let intensity_badge_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(28, 34, 46, 1.0)),
-        border: .Some(lift_col.with_alpha(0.60)),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-        color: .Some(lift_col),
-        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true },
-    })
-    let fill_badge_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(218, 112, 46, 1.0)),
-        border: .Some(ui.Color.srgb(255, 220, 146, 1.0)),
-        border_w: 1.0,
-        radius: 9.0,
-        pad: ui.Insets { left: 6.0, top: 1.0, right: 6.0, bottom: 1.0 },
-        color: .Some(ui.Color.srgb(255, 252, 244, 1.0)),
-        font: ui.Font { size_pt: 9.5, face: ui.FACE_BOLD, explicit_face: true },
-    })
-
-    let dsp_lock_text = format_lock_badge(s.dsp)
-    let dsp_feel_text = format_feel_badge(s.dsp)
-    let dsp_bright_text = format_brightness_badge(s.dsp.brightness)
-    let arranger_style_text = format_arranger_style_badge(s.arranger, s.style_override)
-    let intensity_text = format_intensity_badge(s.arranger.intensity)
-    let beats_in_bar = s.time_sig.beats_per_bar()
-    let has_beat_clock = s.dsp.bpm is .Some(_) || s.dsp.locked
-    let cur_beat = if beats_in_bar > 0 { s.dsp.beat_index % beats_in_bar } else { 0u32 }
-    let bar_num = s.dsp.bar_index + 1
+    let (disp_bpm, disp_meter) = s.displayed_bpm()
+    let bpm_text = format_bpm_readout(disp_bpm, disp_meter)
+    let stage_text = format_stage_summary(s)
+    let click_text = format_metronome_label(s.metronome)
+    let half_btn_st = if s.can_half_time() { ctrl_btn_st } else { disabled_btn_st }
+    let double_btn_st = if s.can_double_time() { ctrl_btn_st } else { disabled_btn_st }
+    let mute_btn_st = if s.metronome.muted { pill_active_st } else { ctrl_btn_st }
+    let mute_label = if s.metronome.muted { "Unmute" } else { "Mute" }
 
     let buf_label = if s.status.running && s.status.buffer_frames > 0 {
         if s.status.buffer_frames != s.buffer_frames {
@@ -909,8 +874,6 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
     } else {
         "Buf: ${s.buffer_frames}f"
     }
-
-    let play_btn_label = if s.play_along == .Idle { "Play Along" } else { "Stop" }
 
     let stage_caption = if s.hovered_piece is .Some(hp) {
         "Hover: ${hp.display_name()}"
@@ -936,17 +899,20 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
     let hh_lift_snap = hihat_lift_px(s.anim)
 
     v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-        // 1. Top Transport, BPM/Meter HUD & Live Input Meter Bar
+        // 1. Top Transport (Separate Listen & Stop), Pre-Listen Meter & Loop Length Pickers, Input Meter
         v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.row("transport_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("transport_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.label_styled("BloodyKit", title_st)
-                v.button_styled("play_along_btn", play_btn_label, play_btn_st, .TogglePlayAlong)
-                v.label_styled(s.play_along.label(), badge_st)
-                v.label_styled(bpm_text, bpm_st)
+                v.button_styled("listen_btn", "Listen", listen_btn_st, .StartListen)
+                v.button_styled("stop_btn", "Stop", stop_btn_st, .StopTransport)
                 for ts in bloodykit.music.ALL_TIME_SIGNATURES {
                     let mst = if s.time_sig == ts { pill_active_st } else { pill_idle_st }
                     v.button_styled("meter_${ts.key_slug()}", ts.label(), mst, .SetTimeSignature { meter: ts })
                 }
+                let l4_st = if s.loop_length == .FourBars { pill_active_st } else { pill_idle_st }
+                let l8_st = if s.loop_length == .EightBars { pill_active_st } else { pill_idle_st }
+                v.button_styled("len_4", "4 Bars", l4_st, .SetLoopLength { length: .FourBars })
+                v.button_styled("len_8", "8 Bars", l8_st, .SetLoopLength { length: .EightBars })
             }
 
             v.row("status_pills", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -959,46 +925,27 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
             }
         }
 
-        // 1B. Phase 3 Real-Time DSP Lock, Beat/Downbeat Pulse, Feel & Musical Feature HUD
-        v.row("dsp_bar", ui.Box { style: panel_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
-            v.row("beat_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                v.label_styled(dsp_lock_text, dsp_lock_badge_st)
-                for b in 0u32..beats_in_bar {
-                    let is_downbeat = b == 0
-                    let is_active = has_beat_clock && cur_beat == b
-                    let bst = if is_active && is_downbeat {
-                        downbeat_active_st
-                    } else if is_active {
-                        beat_active_st
-                    } else if is_downbeat {
-                        downbeat_idle_st
-                    } else {
-                        beat_inactive_st
-                    }
-                    v.label_styled("${b + 1}", bst)
-                }
-                v.label_styled("ONSET", onset_badge_st)
-                if has_beat_clock {
-                    v.label_styled("Bar $bar_num", muted_st)
-                }
+        // 1B. Stage Indicator, Locked BPM, Half/Double-Time Controls & Independent Metronome Controls
+        v.row("stage_bar", ui.Box { style: panel_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("stage_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.label_styled(stage_text, stage_badge_st)
+                v.label_styled(bpm_text, bpm_st)
             }
 
-            v.row("feature_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                v.label_styled(arranger_style_text, arranger_style_st)
-                v.label_styled(intensity_text, intensity_badge_st)
-                if s.arranger.is_fill {
-                    v.label_styled("FILL", fill_badge_st)
-                }
-                v.label_styled(dsp_feel_text, feel_badge_st)
-                v.label_styled("Energy $energy_pct%", energy_st)
-                v.label_styled(dsp_bright_text, bright_st)
-                if s.dsp.capture_drops > 0 {
-                    v.label_styled("Drops: ${s.dsp.capture_drops}", drop_badge_st)
-                }
+            v.row("octave_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.button_styled("half_time_btn", "1/2x", half_btn_st, .ApplyOctave { octave: .Half })
+                v.button_styled("double_time_btn", "2x", double_btn_st, .ApplyOctave { octave: .Double })
+            }
+
+            v.row("metronome_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.label_styled(click_text, muted_st)
+                v.button_styled("click_vol_down", "-", ctrl_btn_st, .MetronomeVolumeDown)
+                v.button_styled("click_vol_up", "+", ctrl_btn_st, .MetronomeVolumeUp)
+                v.button_styled("click_mute_btn", mute_label, mute_btn_st, .ToggleMetronomeMute)
             }
         }
 
-        // 2. Style Override Pills & Kit Folder Loader Bar
+        // 2. Style Override Pills (applied to next Listen composition) & Kit Folder Loader Bar
         v.row("hud_bar", ui.Box { style: panel_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
             v.row("style_pills", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
                 v.label_styled("Style:", muted_st)
@@ -1015,7 +962,7 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
             }
         }
 
-        // 3. Interactive 2.5D Animated Vector Drumkit Stage (4 zero-drop canvas layers + pointer hit-testing)
+        // 3. Interactive 2.5D Animated Vector Drumkit Stage
         v.col("kit_panel", ui.Box { style: stage_panel_st, w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
             v.stack("kit_stage", ui.Box { w: .Fixed { pt: KIT_CANVAS_W }, h: .Fixed { pt: KIT_CANVAS_H } }) { mut v =>
                 v.canvas("layer_shells", ui.Size { w: KIT_CANVAS_W, h: KIT_CANVAS_H }) { mut c, _ =>
@@ -1072,7 +1019,7 @@ pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
             }
         }
 
-        // 4. Compact 18-Piece Quick-Articulation Bar (every canonical articulation one click away)
+        // 4. Compact 18-Piece Quick-Articulation Bar
         v.col("pads", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
             let row0: [bloodykit.kit.DrumPiece; 5] = [
                 .Kick, .SnareCenter, .SnareRimshot, .SnareGhost, .SnareSidestick,

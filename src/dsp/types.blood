@@ -22,69 +22,6 @@ pub struct OnsetEvent {
     pub brightness: f32
 }
 
-/// High-level visual lock status derived from a `DspSnapshot`.
-@derive(Copy, Eq, Show)
-pub enum LockState {
-    Idle
-    Listening
-    Locking
-    Locked
-}
-
-pub fn LockState.label(st: LockState) -> str {
-    match st {
-        .Idle => "Idle"
-        .Listening => "Listening"
-        .Locking => "Locking"
-        .Locked => "Locked"
-    }
-}
-
-/// Lock-free snapshot of real-time musical DSP state published from the DSP worker
-/// to the UI HUD and future Phase 4 Live Groove Arranger.
-@derive(Eq, Show)
-pub struct DspSnapshot {
-    pub bpm: Option<f32> = .None
-    pub locked: bool = false
-    pub lock_confidence: f32 = 0.0
-    pub beat_phase: f32 = 0.0
-    pub beat_index: u32 = 0
-    pub bar_index: u32 = 0
-    pub time_sig: bloodykit.music.TimeSignature = .FourFour
-    pub feel: bloodykit.music.FeelKind = .Straight
-    pub swing_ratio: f32 = 0.5
-    pub energy: f32 = 0.0
-    pub brightness: f32 = 0.0
-    pub onset_flash: f32 = 0.0
-    pub last_onset_sample: u64 = 0
-    pub capture_drops: u64 = 0
-    pub sample_clock: u64 = 0
-    pub reset_epoch: u64 = 0
-}
-
-pub fn DspSnapshot.idle(time_sig: bloodykit.music.TimeSignature) -> DspSnapshot {
-    DspSnapshot { time_sig }
-}
-
-/// Classifies the current DSP snapshot into one of the four HUD lock badge states:
-/// `Idle`, `Listening`, `Locking`, or `Locked`.
-@budget(max_heap_allocs: 0)
-pub fn DspSnapshot.lock_state(snap: DspSnapshot) -> LockState {
-    if snap.locked {
-        return .Locked
-    }
-    if snap.bpm is .Some(_) || snap.lock_confidence >= 0.25 {
-        return .Locking
-    }
-    let recent_onset = snap.last_onset_sample > 0
-        && snap.sample_clock >= snap.last_onset_sample
-        && (snap.sample_clock - snap.last_onset_sample) < (DSP_SAMPLE_RATE.to_u64() * 2)
-    if snap.energy > 0.03 || snap.onset_flash > 0.05 || recent_onset {
-        return .Listening
-    }
-    .Idle
-}
-
 // ============================================================================
 // ADR 0002 Phase 2: Fixed Grid, Click, and Two-Bar Capture Types
 // ============================================================================

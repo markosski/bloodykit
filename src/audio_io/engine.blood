@@ -131,11 +131,10 @@ priv fn drain_arranger_ring(
     for i in 0u64..pending.count {
         let ev = pending.hits[i]
         if !arranger_events.is_current(ev, meter_epoch) {
-            arranger_events.release_timing(ev)
             continue
         }
-        if arranger_events.claim_due_timing(ev, block_end, meter_epoch) is .Some(claimed) {
-            triggered += trigger_arranger_hit(mut sampler, telemetry, claimed, block_start)
+        if ev.sample_offset < block_end {
+            triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
         } else {
             pending.hits[kept] = ev
             kept += 1
@@ -147,12 +146,11 @@ priv fn drain_arranger_ring(
         let ev = next
         if !arranger_events.is_current(ev, meter_epoch) {
             let _ = arranger_events.try_pop_pending()
-            arranger_events.release_timing(ev)
             continue
         }
-        if arranger_events.claim_due_timing(ev, block_end, meter_epoch) is .Some(claimed) {
+        if ev.sample_offset < block_end {
             let _ = arranger_events.try_pop_pending()
-            triggered += trigger_arranger_hit(mut sampler, telemetry, claimed, block_start)
+            triggered += trigger_arranger_hit(mut sampler, telemetry, ev, block_start)
         } else if pending.count < pending.hits.len() {
             let _ = arranger_events.try_pop_pending()
             pending.hits[pending.count] = ev
@@ -534,115 +532,22 @@ pub fn KitSwapState.step(
     false
 }
 
-/// Runs the dedicated audio render & capture pump loop until `stop_flag` becomes `true`.
+/// Riff-Lock audio render & capture pump loop (ADR 0002).
 /// Keeps `AudioBackend`'s lock-free playback ring topped up to `target_buffer_frames`,
-/// drains captured mono frames into `capture_ring` (accounting drops in `capture_drops`),
-/// hot-swaps incoming `DrumKit`s click-free via `KitSwapState` without ever dropping displaced
-/// kits on the audio thread, and bounds per-tick work so virtual/null backends never spin.
-pub fn run_audio_render_loop(
-    move sampler: bloodykit.kit.Sampler,
-    ui_events: HitEventRing,
-    arranger_events: HitEventRing,
-    telemetry: TelemetryRing,
-    capture_ring: SpscF32Ring,
-    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
-    kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
-    target_buffer_frames: Atomic<u64>,
-    render_sample_clock: Atomic<u64>,
-    capture_drops: Atomic<u64>,
-    stop_flag: Atomic<bool>,
-) needs { AudioBackend, std.sys.Clock } {
-    let mix_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 2, 0.0f32)
-    let cap_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 4, 0.0f32)
-    let swap_state = KitSwapState.new()
-    let pending = ArrangerRenderQueue {}
-    render_sample_clock.store(sampler.sample_clock, .Release)
-
-    while !stop_flag.load(.Acquire) {
-        // Advance pending kit retirement / click-free kit swap between render blocks.
-        let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
-
-        // Drain captured mono audio from OS backend until empty (bounded per tick).
-        for _ in 0u64..MAX_CAPTURE_DRAIN_ITERS_PER_TICK {
-            if stop_flag.load(.Acquire) {
-                break
-            }
-            let cap_n = AudioBackend.read_capture(mut cap_buf)
-            if cap_n == 0 {
-                break
-            }
-            let cap_slice = cap_buf.view_of()[0..cap_n]
-            let pushed = capture_ring.push_slice(cap_slice)
-            if pushed < cap_n {
-                let _ = capture_drops.fetch_add(cap_n - pushed, .Relaxed)
-            }
-        }
-
-        // Render drum blocks until playback ring meets dynamic target fill, bounded per tick.
-        let raw_target = target_buffer_frames.load(.Relaxed)
-        let clamped_target = if raw_target < MIN_TARGET_PLAYBACK_BUFFER_FRAMES {
-            MIN_TARGET_PLAYBACK_BUFFER_FRAMES
-        } else if raw_target > MAX_TARGET_PLAYBACK_BUFFER_FRAMES {
-            MAX_TARGET_PLAYBACK_BUFFER_FRAMES
-        } else {
-            raw_target
-        }
-
-        let refill_iters: u64 = 0
-        while !stop_flag.load(.Acquire)
-            && refill_iters < MAX_REFILL_ITERS_PER_TICK
-            && AudioBackend.playback_buffered_frames() < clamped_target
-        {
-            let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
-            if swap_state.has_pending_swap() {
-                // Keep queued HitEventRing events intact during the <= 5 ms fade-out so they
-                // trigger immediately on the newly swapped kit with zero dropped hits.
-                sampler.render_block(mut mix_buf, RENDER_QUANTUM_FRAMES)
-                let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
-            } else {
-                let _ = render_block_with_rings(
-                    mut sampler,
-                    ui_events,
-                    arranger_events,
-                    mut pending,
-                    telemetry,
-                    mut mix_buf,
-                    RENDER_QUANTUM_FRAMES,
-                )
-            }
-            let written = AudioBackend.write_playback(mix_buf)
-            render_sample_clock.store(sampler.sample_clock, .Release)
-            refill_iters += 1
-            if written < RENDER_QUANTUM_FRAMES {
-                break
-            }
-        }
-
-        if !stop_flag.load(.Acquire) && (refill_iters == 0 || refill_iters >= MAX_REFILL_ITERS_PER_TICK) {
-            std.time.sleep(std.time.millis(1))
-        }
-    }
-}
-
-/// Riff-Lock enabled audio render & capture pump loop (ADR 0002 Phase 2).
-/// Keeps all existing ADR 0001 live-path behavior intact while additionally:
-/// - Pushing timestamped capture chunks into `riff_link.capture` (advancing timestamps across
-///   backend overruns or ring-full drops so the DSP worker detects dropouts accurately),
-/// - Syncing `MetronomeClickRenderer` against `arranger_events.render_frontier()` and live
-///   `DuplexTiming` (queued playback frames + device duplex latency),
-/// - Additively mixing metronome clicks with independent volume/mute control and zero allocs.
+/// hot-swaps incoming `DrumKit`s click-free via `KitSwapState`, pushes timestamped capture
+/// chunks into `riff_link.capture` (advancing timestamps immediately across backend overruns),
+/// syncs `MetronomeClickRenderer` against `arranger_events.render_frontier()` and `riff_link`'s
+/// lock-free stream timing, and additively mixes metronome clicks with zero heap allocations.
 pub fn run_audio_render_loop_with_riff(
     move sampler: bloodykit.kit.Sampler,
     ui_events: HitEventRing,
     arranger_events: HitEventRing,
     telemetry: TelemetryRing,
-    capture_ring: SpscF32Ring,
     riff_link: RiffRenderLink,
     kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
     kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
     target_buffer_frames: Atomic<u64>,
     render_sample_clock: Atomic<u64>,
-    capture_drops: Atomic<u64>,
     stop_flag: Atomic<bool>,
 ) needs { AudioBackend, std.sys.Clock } {
     let mix_buf: Vec<f32> = Vec.filled(RENDER_QUANTUM_FRAMES * 2, 0.0f32)
@@ -657,7 +562,7 @@ pub fn run_audio_render_loop_with_riff(
     while !stop_flag.load(.Acquire) {
         let _ = swap_state.step(mut sampler, kit_swap, kit_retire)
 
-        // Drain captured mono audio into both legacy capture_ring and timestamped riff_link.capture.
+        // Drain captured mono audio into timestamped `riff_link.capture`.
         // Poll lock-free `AudioBackend.capture_overruns()` on every capture drain cycle so any
         // overrun gap advances `capture_head` immediately before pushing post-overrun samples.
         for _ in 0u64..MAX_CAPTURE_DRAIN_ITERS_PER_TICK {
@@ -676,10 +581,6 @@ pub fn run_audio_render_loop_with_riff(
                 break
             }
             let cap_slice = cap_buf.view_of()[0..cap_n]
-            let pushed = capture_ring.push_slice(cap_slice)
-            if pushed < cap_n {
-                let _ = capture_drops.fetch_add(cap_n - pushed, .Relaxed)
-            }
             let _ = riff_link.capture.push(capture_head, cap_slice)
             capture_head += cap_n
         }

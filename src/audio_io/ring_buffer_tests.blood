@@ -268,17 +268,16 @@ test "target_playback_buffer_frames scales dynamically for >384-frame and non-48
     assert target_playback_buffer_frames(StreamStatus { buffer_frames: 16384, hw_output_sample_rate: 48000 }) == MAX_TARGET_PLAYBACK_BUFFER_FRAMES
 }
 
-test "run_audio_render_loop processes events and shuts down cleanly under AudioBackend.Null" {
+test "run_audio_render_loop_with_riff processes events and shuts down cleanly under AudioBackend.Null" {
     provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, AudioBackend.Null } {
         let kit = bloodykit.kit.DrumKit.builtin_synth()
         let sampler = bloodykit.kit.Sampler.new(move kit)
         let events = HitEventRing.new(32)
         let arranger_events = HitEventRing.new(32)
         let telemetry = TelemetryRing.new(32)
-        let capture = SpscF32Ring.new(256)
+        let riff_link = RiffRenderLink.new(256)
         let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
         let render_clock = Atomic.new(0u64)
-        let drops = Atomic.new(0u64)
         let stop_flag = Atomic.new(false)
 
         let handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
@@ -300,7 +299,7 @@ test "run_audio_render_loop processes events and shuts down cleanly under AudioB
         scope {
             let worker = fork {
                 if handoff.try_recv() is .Ok(ws) {
-                    run_audio_render_loop(move ws, events, arranger_events, telemetry, capture, kit_swap, kit_retire, target_buf, render_clock, drops, stop_flag)
+                    run_audio_render_loop_with_riff(move ws, events, arranger_events, telemetry, riff_link, kit_swap, kit_retire, target_buf, render_clock, stop_flag)
                 }
             }
 
@@ -319,7 +318,6 @@ test "run_audio_render_loop processes events and shuts down cleanly under AudioB
         }
 
         assert got_kick
-        assert drops.load(.Acquire) == 0
     }
 }
 
@@ -328,7 +326,7 @@ priv fn zero_alloc_swap_kit(mut sampler: bloodykit.kit.Sampler, move next_kit: b
     sampler.swap_kit(move next_kit)
 }
 
-test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_loop hot-swaps kits live" {
+test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_loop_with_riff hot-swaps kits live" {
     provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, AudioBackend.Null } {
         // 1. Direct zero-alloc swap_kit check
         let initial_kit = bloodykit.kit.DrumKit.builtin_synth()
@@ -343,16 +341,15 @@ test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_
         assert direct_sampler.kit.name == "Swapped Direct Kit"
         assert direct_sampler.active_voice_count() == 0
 
-        // 2. Live multi-threaded hot-swap inside run_audio_render_loop
+        // 2. Live multi-threaded hot-swap inside run_audio_render_loop_with_riff
         let worker_kit = bloodykit.kit.DrumKit.builtin_synth()
         let sampler = bloodykit.kit.Sampler.new(move worker_kit)
         let events = HitEventRing.new(32)
         let arranger_events = HitEventRing.new(32)
         let telemetry = TelemetryRing.new(32)
-        let capture = SpscF32Ring.new(256)
+        let riff_link = RiffRenderLink.new(256)
         let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
         let render_clock = Atomic.new(0u64)
-        let drops = Atomic.new(0u64)
         let stop_flag = Atomic.new(false)
 
         let handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
@@ -369,7 +366,7 @@ test "Sampler.swap_kit is zero-alloc, clears stale voices, and run_audio_render_
         scope {
             let worker = fork {
                 if handoff.try_recv() is .Ok(ws) {
-                    run_audio_render_loop(move ws, events, arranger_events, telemetry, capture, kit_swap, kit_retire, target_buf, render_clock, drops, stop_flag)
+                    run_audio_render_loop_with_riff(move ws, events, arranger_events, telemetry, riff_link, kit_swap, kit_retire, target_buf, render_clock, stop_flag)
                 }
             }
 
@@ -534,112 +531,6 @@ test "B2: KitSwapState fades active voices smoothly over 5 ms before swapping wi
     assert sampler.kit.name == "Click-Free Swapped Kit"
     let .Ok(retired) = kit_retire.try_recv() else { assert false; return }
     assert retired.name == "DC Plateau Kit"
-}
-
-test "A render reservation made before meter cancellation owns its old downbeat" {
-    let ring = HitEventRing.new(16)
-    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
-    let telemetry = TelemetryRing.new(16)
-    let pending = ArrangerRenderQueue.new()
-    let old = DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 100, bar_revision: 1, timing_slot: 1 }
-    assert ring.try_push_timed(old)
-    let reserved_epoch = ring.reserve_render_block(128)
-    // The producer replaces the preview after reservation, before any event check.
-    let .Some(frontier) = ring.try_cancel_bar_revision(1, 144) else { assert false; return }
-    assert frontier == 128
-    assert ring.try_push(DrumHitEvent { piece: .China, velocity: 0.8, sample_offset: 144, bar_revision: 2 })
-    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 0, 128, reserved_epoch) == 1
-    let .Some(downbeat) = telemetry.try_pop() else { assert false; return }
-    assert downbeat.sample_time == 100 && downbeat.piece == .Kick
-    assert telemetry.try_pop() is .None
-    assert ring.timing_available(1)
-
-    let next_epoch = ring.reserve_render_block(256)
-    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 128, 256, next_epoch) == 1
-    let .Some(following) = telemetry.try_pop() else { assert false; return }
-    assert following.sample_time == 144 && following.piece == .China
-    assert telemetry.try_pop() is .None
-}
-
-test "An in-flight render claim survives a tempo pivot while an unclaimed hit retimes" {
-    let arr = bloodykit.arranger.LiveArranger.new()
-    let bridge = bloodykit.arranger.RenderClockBridge.align(0, 0)
-    let ring = HitEventRing.new(16)
-    let ui_ring = HitEventRing.new(4)
-    let telemetry = TelemetryRing.new(16)
-    let pending = ArrangerRenderQueue.new()
-    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
-    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
-    let initial = bloodykit.dsp.DspSnapshot { locked: true, lock_confidence: 0.95, bpm: .Some(120.0) }
-    arr.set_enabled(true)
-    arr.advance(initial)
-    arr.queue.clear()
-    for delay in [100u64, 600u64] {
-        arr.queue.push(bloodykit.arranger.ScheduledHit {
-            bar_index: 0, beat_pos: 2.0 + delay.to_f32() / 24000.0,
-            timing_offset_samples: 0, sample_time: 48000 + delay,
-            piece: .Kick, velocity: 0.8, is_fill: false,
-        })
-    }
-    sampler.sample_clock = 48000
-    assert arr.dispatch_due_hits(48000, bridge, ring, 1024) == 2
-    let _ = ring.reserve_render_block(48128)
-    let .Some(claimed) = ring.try_peek() else { assert false; return }
-    assert claimed.sample_offset == 48100 && ring.claim_timing(claimed)
-    assert ring.try_pop_pending().is_some()
-    // Pause between claiming the first event and submitting it to the sampler.
-    arr.advance(bloodykit.dsp.DspSnapshot {
-        locked: true, lock_confidence: 0.95, bpm: .Some(140.0),
-        sample_clock: 48000, last_onset_sample: 48000, beat_index: 2,
-    })
-    assert arr.dispatch_due_hits(48000, bridge, ring, 1024) == 0
-    let .Some(unclaimed) = ring.try_peek() else { assert false; return }
-    assert ring.resolve_timing(unclaimed) == 48514
-    assert trigger_arranger_hit(mut sampler, telemetry, claimed, 48000) == 1
-    sampler.render_block(mut mix, 128)
-    let following: u64 = 0
-    for _ in 0u64..6 {
-        following += render_block_with_rings(mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128)
-    }
-    assert following == 1
-    let .Some(first) = telemetry.try_pop() else { assert false; return }
-    let .Some(second) = telemetry.try_pop() else { assert false; return }
-    assert first.sample_time == 48100 && second.sample_time == 48514
-    assert telemetry.try_pop() is .None
-}
-
-test "Render scanning during a speculative retime can claim the original timestamp" {
-    let ring = HitEventRing.new(16)
-    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
-    let telemetry = TelemetryRing.new(16)
-    let pending = ArrangerRenderQueue.new()
-    assert ring.try_push_timed(DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 100, timing_slot: 1 })
-    let .Some(edit) = HitEventRing.begin_timing_edit(ring, 1, 100, 180, 0) else { assert false; return }
-    let epoch = ring.reserve_render_block(128)
-    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 0, 128, epoch) == 1
-    assert !HitEventRing.publish_timing_edit(ring, edit)
-    let .Some(hit) = telemetry.try_pop() else { assert false; return }
-    assert hit.piece == .Kick && hit.sample_time == 100
-    let next = ring.reserve_render_block(256)
-    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 128, 256, next) == 0
-    assert telemetry.try_pop() is .None && ring.timing_available(1)
-}
-
-test "A reservation won before retime publication keeps the original later hit playable" {
-    let ring = HitEventRing.new(16)
-    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
-    let telemetry = TelemetryRing.new(16)
-    let pending = ArrangerRenderQueue.new()
-    assert ring.try_push_timed(DrumHitEvent { piece: .Kick, velocity: 0.8, sample_offset: 200, timing_slot: 1 })
-    let .Some(edit) = HitEventRing.begin_timing_edit(ring, 1, 200, 100, 0) else { assert false; return }
-    let epoch = ring.reserve_render_block(128)
-    assert !HitEventRing.publish_timing_edit(ring, edit)
-    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 0, 128, epoch) == 0
-    let next = ring.reserve_render_block(256)
-    assert drain_arranger_ring(mut sampler, ring, mut pending, telemetry, 128, 256, next) == 1
-    let .Some(hit) = telemetry.try_pop() else { assert false; return }
-    assert hit.piece == .Kick && hit.sample_time == 200
-    assert telemetry.try_pop() is .None && ring.timing_available(1)
 }
 
 // ============================================================================
@@ -990,7 +881,6 @@ priv fn run_mock_riff_render_test(
         let ui_events = HitEventRing.new(32)
         let arranger_events = HitEventRing.new(32)
         let telemetry = TelemetryRing.new(32)
-        let capture = SpscF32Ring.new(4096)
         let riff_link = RiffRenderLink.new(4096)
         let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(2)
         defer std.sync.Channel.release(move kit_swap)
@@ -998,7 +888,6 @@ priv fn run_mock_riff_render_test(
         defer std.sync.Channel.release(move kit_retire)
         let target_buf = Atomic.new(MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
         let render_clock = Atomic.new(0u64)
-        let drops = Atomic.new(0u64)
         let stop_flag = Atomic.new(false)
 
         // Start with stream inactive -> RiffArm must be rejected (timing.active == false).
@@ -1020,13 +909,11 @@ priv fn run_mock_riff_render_test(
                         ui_events,
                         arranger_events,
                         telemetry,
-                        capture,
                         riff_link,
                         kit_swap,
                         kit_retire,
                         target_buf,
                         render_clock,
-                        drops,
                         stop_flag,
                     )
                 }
