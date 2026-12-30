@@ -264,3 +264,202 @@ test "load_kit_dir preserves independent choke_group and chokes defaults when on
         assert hhp.chokes_mask == choke_bit(CHOKE_GROUP_CRASH1)
     }
 }
+
+/// Helper generating a 24-bit PCM WAV (mono or stereo) at `sample_rate` matching BigMono's format.
+priv fn make_test_wav_i24_bytes(sample_rate: u32, channels: u16, frames: u64, amp: f32) -> Vec<u8> {
+    let bps: u16 = 24
+    let block_align: u16 = channels * 3
+    let byte_rate: u32 = sample_rate * block_align.to_u32()
+    let data_bytes: u32 = (frames * block_align.to_u64()).to_u32()
+    let pad_byte: u32 = data_bytes & 1u32
+    let riff_size: u32 = 36 + data_bytes + pad_byte
+
+    let out = std.bytes.Bytes.with_capacity(44 + data_bytes.to_u64() + pad_byte.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1) // PCM
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(bps)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+
+    let clamped = audio.clamp_f32(amp, -0.9999, 0.9999)
+    let sample_i32 = (clamped * 8388607.0f32).round().to_i32()
+    let sample_u32 = sample_i32.to_u32()
+    let b0 = (sample_u32 & 0xffu32).to_u8()
+    let b1 = ((sample_u32 >> 8) & 0xffu32).to_u8()
+    let b2 = ((sample_u32 >> 16) & 0xffu32).to_u8()
+
+    for _ in 0..frames {
+        for _ in 0u16..channels {
+            out.push_byte(b0)
+            out.push_byte(b1)
+            out.push_byte(b2)
+        }
+    }
+    if pad_byte != 0 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "load_kit_dir loads pattern-based kit.json without schema_version (BigMono layout)" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("bigmono")?
+
+        // Single-pattern kick with natural numeric ordering (Dyn1, Dyn2, Dyn10) as 24-bit 44.1kHz mono
+        std.sys.Fs.write("bigmono/CLudwigKick-Dyn1.wav", make_test_wav_i24_bytes(44100, 1, 441, 0.20))?
+        std.sys.Fs.write("bigmono/CLudwigKick-Dyn2.wav", make_test_wav_i24_bytes(44100, 1, 441, 0.50))?
+        std.sys.Fs.write("bigmono/CLudwigKick-Dyn10.wav", make_test_wav_i24_bytes(44100, 1, 441, 0.90))?
+
+        // Multi-pattern LH/RH snare with 24-bit 44.1kHz stereo and overlapping min_layer/max_layer slices
+        std.sys.Fs.write("bigmono/Rodgers_DynLH01.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.15))?
+        std.sys.Fs.write("bigmono/Rodgers_DynLH02.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.35))?
+        std.sys.Fs.write("bigmono/Rodgers_DynLH03.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.65))?
+        std.sys.Fs.write("bigmono/Rodgers_DynLH04.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.85))?
+        std.sys.Fs.write("bigmono/Rodgers_DynRH01.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.20))?
+        std.sys.Fs.write("bigmono/Rodgers_DynRH02.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.45))?
+        std.sys.Fs.write("bigmono/Rodgers_DynRH03.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.70))?
+        std.sys.Fs.write("bigmono/Rodgers_DynRH04.wav", make_test_wav_i24_bytes(44100, 2, 441, 0.95))?
+
+        let manifest = """
+        {
+          "name": "BigMono",
+          "pieces": {
+            "kick": {
+              "patterns": [
+                "CLudwigKick-Dyn*.wav"
+              ]
+            },
+            "snare_ghost": {
+              "patterns": [
+                "Rodgers_DynLH*.wav",
+                "Rodgers_DynRH*.wav"
+              ],
+              "min_layer": 1,
+              "max_layer": 2
+            },
+            "snare_center": {
+              "patterns": [
+                "Rodgers_DynLH*.wav",
+                "Rodgers_DynRH*.wav"
+              ],
+              "min_layer": 2,
+              "max_layer": 4
+            }
+          }
+        }
+        """
+        std.sys.write_text("bigmono/kit.json", manifest)?
+
+        let kit = load_kit_dir("bigmono")?
+        assert kit.name == "BigMono"
+
+        // Kick: 3 layers sorted naturally (Dyn1 -> 0.20, Dyn2 -> 0.50, Dyn10 -> 0.90)
+        let kick = kit.piece_view(.Kick)
+        assert kick.layers.len() == 3
+        assert (kick.layers[0].samples[0].peak_abs() - 0.20f32).abs() < 0.02f32
+        assert (kick.layers[1].samples[0].peak_abs() - 0.50f32).abs() < 0.02f32
+        assert (kick.layers[2].samples[0].peak_abs() - 0.90f32).abs() < 0.02f32
+        assert kick.layers[0].samples[0].sample_rate == TARGET_SAMPLE_RATE
+        assert kick.layers[0].min_velocity == 0.0f32
+        assert kick.layers[2].max_velocity == 1.0f32
+
+        // Snare ghost: layers 1..=2 -> 2 layers, 2 round-robin samples each (LH + RH)
+        let ghost = kit.piece_view(.SnareGhost)
+        assert ghost.layers.len() == 2
+        assert ghost.layers[0].samples.len() == 2
+        assert ghost.layers[1].samples.len() == 2
+        assert (ghost.layers[0].samples[0].peak_abs() - 0.15f32).abs() < 0.02f32
+        assert (ghost.layers[0].samples[1].peak_abs() - 0.20f32).abs() < 0.02f32
+
+        // Snare center: layers 2..=4 -> 3 layers, 2 round-robin samples each (LH + RH)
+        let center = kit.piece_view(.SnareCenter)
+        assert center.layers.len() == 3
+        assert center.layers[0].samples.len() == 2
+        assert (center.layers[0].samples[0].peak_abs() - 0.35f32).abs() < 0.02f32
+        assert (center.layers[0].samples[1].peak_abs() - 0.45f32).abs() < 0.02f32
+        assert (center.layers[2].samples[0].peak_abs() - 0.85f32).abs() < 0.02f32
+        assert (center.layers[2].samples[1].peak_abs() - 0.95f32).abs() < 0.02f32
+    }
+}
+
+test "pattern-based kit.json rejects invalid patterns, empty matches, and bad layer bounds" {
+    let both = try parse_kit_manifest(r#"{"pieces": {"kick": {"layers": [{"samples": ["a.wav"]}], "patterns": ["a*.wav"]}}}"#)
+    assert both is .Err(.InvalidLayer { .. })
+
+    let empty_pats = try parse_kit_manifest(r#"{"pieces": {"kick": {"patterns": []}}}"#)
+    assert empty_pats is .Err(.InvalidLayer { .. })
+
+    let zero_min = try parse_kit_manifest(r#"{"pieces": {"kick": {"patterns": ["a*.wav"], "min_layer": 0}}}"#)
+    assert zero_min is .Err(.InvalidLayer { .. })
+
+    let inverted_bounds = try parse_kit_manifest(r#"{"pieces": {"kick": {"patterns": ["a*.wav"], "min_layer": 5, "max_layer": 2}}}"#)
+    assert inverted_bounds is .Err(.InvalidLayer { .. })
+
+    let traversal_pat = try parse_kit_manifest(r#"{"pieces": {"kick": {"patterns": ["../a*.wav"]}}}"#)
+    assert traversal_pat is .Err(.InvalidSamplePath { .. })
+
+    let dir_glob = try parse_kit_manifest(r#"{"pieces": {"kick": {"patterns": ["sub*/a.wav"]}}}"#)
+    assert dir_glob is .Err(.InvalidSamplePath { .. })
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("emptykit")?
+        std.sys.write_text("emptykit/kit.json", r#"{"name": "Empty", "pieces": {"kick": {"patterns": ["Missing*.wav"]}}}"#)?
+        let missing = try load_kit_dir("emptykit")
+        assert missing is .Err(.InvalidLayer { .. })
+
+        std.sys.Fs.write("emptykit/Kick01.wav", make_const_wav_bytes(64, 0.5)?)?
+        std.sys.write_text("emptykit/kit.json", r#"{"name": "OOB", "pieces": {"kick": {"patterns": ["Kick*.wav"], "min_layer": 3}}}"#)?
+        let oob = try load_kit_dir("emptykit")
+        assert oob is .Err(.InvalidLayer { .. })
+    }
+}
+
+test "decode_wav_48k accepts unpadded odd-sized 24-bit mono WAV at EOF" {
+    // 441 frames * 3 bytes/sample = 1323 bytes (odd), without trailing RIFF pad byte
+    let channels: u16 = 1
+    let sample_rate: u32 = 44100
+    let frames: u64 = 441
+    let data_bytes: u32 = (frames * 3).to_u32()
+    let riff_size: u32 = 36 + data_bytes
+
+    let out = std.bytes.Bytes.with_capacity(44 + data_bytes.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * 3)
+    out.push_u16_le(3)
+    out.push_u16_le(24)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+
+    let sample_u32 = (0.5f32 * 8388607.0f32).round().to_i32().to_u32()
+    let b0 = (sample_u32 & 0xffu32).to_u8()
+    let b1 = ((sample_u32 >> 8) & 0xffu32).to_u8()
+    let b2 = ((sample_u32 >> 16) & 0xffu32).to_u8()
+    for _ in 0..frames {
+        out.push_byte(b0)
+        out.push_byte(b1)
+        out.push_byte(b2)
+    }
+    let wav = std.bytes.Bytes.into_vec(move out)
+    assert wav.len() == 44 + 1323
+
+    let decoded = decode_wav_48k("unpadded_24bit_mono.wav", wav)?
+    assert decoded.sample_rate == TARGET_SAMPLE_RATE
+    assert decoded.frames() >= 478 && decoded.frames() <= 482
+    assert decoded.all_finite()
+    assert (decoded.peak_abs() - 0.5f32).abs() < 0.02f32
+}

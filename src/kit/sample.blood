@@ -105,12 +105,55 @@ pub fn resample_stereo_to_48k(src: [f32], src_rate: u32) -> StereoSample {
     StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples: out }
 }
 
+/// If a RIFF/WAVE file ends on an odd-sized final chunk without the trailing 1-byte RIFF
+/// pad byte (common in 24-bit mono WAV sample packs), returns a padded copy with `riff_size + 1`
+/// and a single trailing `0u8` so strict RIFF chunk parsers accept it without altering audio data.
+priv fn try_pad_odd_riff_eof(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 44 || !has_magic(data, b"RIFF") {
+        return .None
+    }
+    if data[8] != 87u8 || data[9] != 65u8 || data[10] != 86u8 || data[11] != 69u8 {
+        return .None
+    }
+    let riff_sz = data[4].to_u32()
+        | (data[5].to_u32() << 8)
+        | (data[6].to_u32() << 16)
+        | (data[7].to_u32() << 24)
+    if riff_sz == std.u32.MAX || (riff_sz & 1u32) == 0u32 {
+        return .None
+    }
+    if riff_sz.to_u64() + 8 != data.len() {
+        return .None
+    }
+    let padded: Vec<u8> = Vec.with_capacity(data.len() + 1)
+    for i in 0..data.len() {
+        padded.push(data[i])
+    }
+    padded.push(0u8)
+    let new_sz = riff_sz + 1u32
+    padded[4] = (new_sz & 0xffu32).to_u8()
+    padded[5] = ((new_sz >> 8) & 0xffu32).to_u8()
+    padded[6] = ((new_sz >> 16) & 0xffu32).to_u8()
+    padded[7] = ((new_sz >> 24) & 0xffu32).to_u8()
+    .Some(padded)
+}
+
 /// Decodes a WAV file byte slice to a 48 kHz interleaved stereo `StereoSample`.
 pub fn decode_wav_48k(path: str, data: [u8]) -> StereoSample fails { KitError } {
     let buf = try {
         audio.decode_wav(data)?
     } catch {
-        e => fail .DecodeFailed { path: path.clone(), detail: "$e" }
+        e => {
+            if try_pad_odd_riff_eof(data) is .Some(padded) {
+                try {
+                    audio.decode_wav(padded)?
+                } catch {
+                    e2 => fail .DecodeFailed { path: path.clone(), detail: "$e2" }
+                }
+            } else {
+                fail .DecodeFailed { path: path.clone(), detail: "$e" }
+            }
+        }
     }
     if buf.sample_rate == 0 || buf.samples.len() < 2 {
         fail .DecodeFailed { path: path.clone(), detail: "WAV buffer is empty or has 0 Hz sample rate" }

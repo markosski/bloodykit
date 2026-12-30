@@ -26,6 +26,9 @@ pub struct PieceManifest {
     pub has_choke_group_override: bool
     pub has_chokes_override: bool
     pub layers: Vec<LayerManifest>
+    pub patterns: Vec<str>
+    pub min_layer: Option<u64>
+    pub max_layer: Option<u64>
 }
 
 /// Parsed `kit.json` manifest before audio files are decoded.
@@ -185,38 +188,328 @@ priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> Piece
         }
     }
 
-    let .Some(layers_val) = val.get_view("layers") else {
-        fail .InvalidLayer { piece: piece_name.clone(), detail: "piece missing 'layers' array" }
+    let has_layers = val.get_view("layers").is_some()
+    let has_patterns = val.get_view("patterns").is_some()
+    if has_layers && has_patterns {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "piece cannot specify both 'layers' and 'patterns'" }
     }
+
     let layers: Vec<LayerManifest> = []
-    match layers_val {
-        .List(items) => {
-            for i in 0..items.len() {
-                layers.push(parse_layer_manifest(piece_name, items.get(i))?)
+    let patterns: Vec<str> = []
+    let min_layer: Option<u64> = .None
+    let max_layer: Option<u64> = .None
+
+    if val.get_view("layers") is .Some(layers_val) {
+        match layers_val {
+            .List(items) => {
+                for i in 0..items.len() {
+                    layers.push(parse_layer_manifest(piece_name, items.get(i))?)
+                }
+            }
+            _ => fail .InvalidLayer { piece: piece_name.clone(), detail: "'layers' must be an array" }
+        }
+        if layers.is_empty() {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "'layers' array must not be empty" }
+        }
+
+        // Sort layers ascending by min_velocity for deterministic selection.
+        layers.sort_by { a, b =>
+            if a.min_velocity < b.min_velocity {
+                .Less
+            } else if a.min_velocity > b.min_velocity {
+                .Greater
+            } else if a.max_velocity < b.max_velocity {
+                .Less
+            } else if a.max_velocity > b.max_velocity {
+                .Greater
+            } else {
+                .Equal
             }
         }
-        _ => fail .InvalidLayer { piece: piece_name.clone(), detail: "'layers' must be an array" }
-    }
-    if layers.is_empty() {
-        fail .InvalidLayer { piece: piece_name.clone(), detail: "'layers' array must not be empty" }
+    } else if val.get_view("patterns") is .Some(patterns_val) {
+        match patterns_val {
+            .List(items) => {
+                for i in 0..items.len() {
+                    let pat = json_as_str(items.get(i), "patterns[]")?
+                    validate_pattern_rel_path(pat)?
+                    patterns.push(pat)
+                }
+            }
+            _ => fail .InvalidLayer { piece: piece_name.clone(), detail: "'patterns' must be an array of filename globs" }
+        }
+        if patterns.is_empty() {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "'patterns' array must not be empty" }
+        }
+
+        if val.get_view("min_layer") is .Some(mlv) {
+            let ml = json_as_u64(mlv, "min_layer")?
+            if ml == 0 {
+                fail .InvalidLayer { piece: piece_name.clone(), detail: "'min_layer' must be >= 1" }
+            }
+            min_layer = .Some(ml)
+        }
+        if val.get_view("max_layer") is .Some(xlv) {
+            let xl = json_as_u64(xlv, "max_layer")?
+            if xl == 0 {
+                fail .InvalidLayer { piece: piece_name.clone(), detail: "'max_layer' must be >= 1" }
+            }
+            max_layer = .Some(xl)
+        }
+        if min_layer is .Some(lo) && max_layer is .Some(hi) && lo > hi {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "'min_layer' must be <= 'max_layer'" }
+        }
+    } else {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "piece missing 'layers' or 'patterns' array" }
     }
 
-    // Sort layers ascending by min_velocity for deterministic selection.
-    layers.sort_by { a, b =>
-        if a.min_velocity < b.min_velocity {
-            .Less
-        } else if a.min_velocity > b.min_velocity {
-            .Greater
-        } else if a.max_velocity < b.max_velocity {
-            .Less
-        } else if a.max_velocity > b.max_velocity {
-            .Greater
+    PieceManifest {
+        piece,
+        gain_db,
+        pan,
+        choke_group,
+        chokes,
+        has_choke_group_override,
+        has_chokes_override,
+        layers,
+        patterns,
+        min_layer,
+        max_layer,
+    }
+}
+
+/// Validates a relative glob pattern path inside a kit directory.
+/// Rejects path traversal and wildcards inside parent directory segments.
+priv fn validate_pattern_rel_path(pat: str) -> () fails { KitError } {
+    validate_sample_rel_path(pat)?
+    let segs = pat.split("/")
+    if segs.len() > 1 {
+        for i in 0..(segs.len() - 1) {
+            if segs[i].contains("*") || segs[i].contains("?") {
+                fail .InvalidSamplePath { path: pat.clone() }
+            }
+        }
+    }
+}
+
+/// Splits a validated relative glob path into `(rel_dir, leaf_glob)`.
+priv fn split_pattern_dir_leaf(pat: str) -> (str, str) {
+    let segs = pat.split("/")
+    if segs.len() <= 1 {
+        ("", pat.clone())
+    } else {
+        let dir_segs: Vec<str> = Vec.with_capacity(segs.len() - 1)
+        for i in 0..(segs.len() - 1) {
+            dir_segs.push(segs[i].clone())
+        }
+        (std.text.join(dir_segs, "/"), segs[segs.len() - 1].clone())
+    }
+}
+
+const BYTE_STAR: u8 = 42
+const BYTE_QMARK: u8 = 63
+const BYTE_ZERO: u8 = 48
+const BYTE_NINE: u8 = 57
+
+/// Glob matcher supporting `*` (zero or more bytes) and `?` (any single byte).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pn = pattern.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+
+    while ti < tn {
+        if pi < pn && (pattern.byte(pi) == BYTE_QMARK || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pattern.byte(pi) == BYTE_STAR {
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
         } else {
-            .Equal
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == BYTE_STAR {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= BYTE_ZERO && b <= BYTE_NINE
+}
+
+/// Natural filename comparison so `Dyn2.wav` orders before `Dyn10.wav` and `Dyn02.wav` before `Dyn09.wav`.
+priv fn compare_natural(a: str, b: str) -> Ordering {
+    let an = a.len()
+    let bn = b.len()
+    let ia: u64 = 0
+    let ib: u64 = 0
+
+    while ia < an && ib < bn {
+        let ca = a.byte(ia)
+        let cb = b.byte(ib)
+        if is_ascii_digit(ca) && is_ascii_digit(cb) {
+            let sa = ia
+            let sb = ib
+            while ia < an && is_ascii_digit(a.byte(ia)) {
+                ia += 1
+            }
+            while ib < bn && is_ascii_digit(b.byte(ib)) {
+                ib += 1
+            }
+            // Strip leading zeros for numeric value comparison.
+            let za = sa
+            while za < ia && a.byte(za) == BYTE_ZERO {
+                za += 1
+            }
+            let zb = sb
+            while zb < ib && b.byte(zb) == BYTE_ZERO {
+                zb += 1
+            }
+            let la = ia - za
+            let lb = ib - zb
+            if la != lb {
+                return if la < lb { .Less } else { .Greater }
+            }
+            for k in 0..la {
+                let da = a.byte(za + k)
+                let db = b.byte(zb + k)
+                if da != db {
+                    return if da < db { .Less } else { .Greater }
+                }
+            }
+            // Equal numeric values: tie-break by total digit run length so order is strict.
+            let ra = ia - sa
+            let rb = ib - sb
+            if ra != rb {
+                return if ra < rb { .Less } else { .Greater }
+            }
+        } else {
+            if ca != cb {
+                return if ca < cb { .Less } else { .Greater }
+            }
+            ia += 1
+            ib += 1
         }
     }
 
-    PieceManifest { piece, gain_db, pan, choke_group, chokes, has_choke_group_override, has_chokes_override, layers }
+    if an < bn {
+        .Less
+    } else if an > bn {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Lists regular files in `scan_dir` once and caches the leaf filenames.
+priv fn list_dir_files_cached(
+    mut dir_cache: Map<str, Vec<str>>,
+    scan_dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { KitError } {
+    if dir_cache.get_view(scan_dir) is .Some(existing) {
+        let copy: Vec<str> = Vec.with_capacity(existing.len())
+        for i in 0..existing.len() {
+            copy.push(existing[i].clone())
+        }
+        return copy
+    }
+    let entries = try {
+        std.sys.Fs.list(scan_dir)?
+    } catch {
+        _ => fail .IoFailed { path: scan_dir.clone() }
+    }
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File || entry.kind == .Symlink {
+            files.push(entry.name.clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        out.push(files[i].clone())
+    }
+    dir_cache.insert(scan_dir.clone(), move files)
+    out
+}
+
+/// Expands a pattern-based `PieceManifest` into evenly spaced `LayerManifest` entries.
+priv fn resolve_pattern_layers(
+    dir: str,
+    pm: PieceManifest,
+    mut dir_cache: Map<str, Vec<str>>,
+) -> Vec<LayerManifest> needs { std.sys.Fs } fails { KitError } {
+    let piece_name = pm.piece.canonical_name()
+    let per_pattern: Vec<Vec<str>> = Vec.with_capacity(pm.patterns.len())
+    let max_layers: u64 = 0
+
+    for pat in pm.patterns {
+        let (rel_dir, leaf_glob) = split_pattern_dir_leaf(pat)
+        let dir_files = if rel_dir.is_empty() {
+            list_dir_files_cached(mut dir_cache, dir)?
+        } else {
+            let scan_dir = std.path.join(dir, rel_dir)
+            list_dir_files_cached(mut dir_cache, scan_dir)?
+        }
+        let matched: Vec<str> = []
+        for fname in dir_files {
+            if glob_match(leaf_glob, fname) {
+                matched.push(fname.clone())
+            }
+        }
+        if matched.is_empty() {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "pattern '$pat' matched no files" }
+        }
+        matched.sort_by { a, b => compare_natural(a, b) }
+
+        let start_idx: u64 = match pm.min_layer {
+            .Some(lo) => lo - 1
+            .None => 0
+        }
+        let end_excl: u64 = match pm.max_layer {
+            .Some(hi) => if hi < matched.len() { hi } else { matched.len() }
+            .None => matched.len()
+        }
+        if start_idx >= matched.len() || start_idx >= end_excl {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "layer slice out of range for pattern '$pat'" }
+        }
+
+        let sliced: Vec<str> = Vec.with_capacity(end_excl - start_idx)
+        for i in start_idx..end_excl {
+            let rel_sample = if rel_dir.is_empty() {
+                matched[i].clone()
+            } else {
+                "$rel_dir/${matched[i]}"
+            }
+            sliced.push(rel_sample)
+        }
+        if sliced.len() > max_layers {
+            max_layers = sliced.len()
+        }
+        per_pattern.push(move sliced)
+    }
+
+    let resolved: Vec<LayerManifest> = Vec.with_capacity(max_layers)
+    let n_f = max_layers.to_f32()
+    for li in 0..max_layers {
+        let samples: Vec<str> = Vec.with_capacity(per_pattern.len())
+        for pi in 0..per_pattern.len() {
+            if li < per_pattern[pi].len() {
+                samples.push(per_pattern[pi][li].clone())
+            }
+        }
+        let min_velocity = li.to_f32() / n_f
+        let max_velocity = if li + 1 == max_layers { 1.0f32 } else { (li + 1).to_f32() / n_f }
+        resolved.push(LayerManifest { min_velocity, max_velocity, samples })
+    }
+    resolved
 }
 
 /// Parses and validates a `kit.json` string into a `KitManifest`.
@@ -234,7 +527,7 @@ pub fn parse_kit_manifest(json_text: str) -> KitManifest fails { KitError } {
     let schema_version = if root.get_view("schema_version") is .Some(sv) {
         json_as_u64(sv, "schema_version")?
     } else {
-        fail .InvalidJson { detail: "missing required 'schema_version'" }
+        KIT_SCHEMA_VERSION
     }
     if schema_version != KIT_SCHEMA_VERSION {
         fail .UnsupportedSchemaVersion { version: schema_version }
@@ -318,19 +611,33 @@ pub fn load_kit_dir(dir: str) -> DrumKit needs { std.sys.Fs } fails { KitError }
 
     let group_ids: Map<str, u32> = Map.new()
     let next_group_id: u32 = 6
+    let dir_cache: Map<str, Vec<str>> = Map.new()
+    let sample_cache: Map<str, StereoSample> = Map.new()
 
     for pm in manifest.pieces {
-        let layers: Vec<VelocityLayer> = Vec.with_capacity(pm.layers.len())
-        for lm in pm.layers {
+        let resolved_layers: Vec<LayerManifest> = if !pm.layers.is_empty() {
+            pm.layers.clone()
+        } else {
+            resolve_pattern_layers(dir, pm, mut dir_cache)?
+        }
+
+        let layers: Vec<VelocityLayer> = Vec.with_capacity(resolved_layers.len())
+        for lm in resolved_layers {
             let decoded_samples: Vec<StereoSample> = Vec.with_capacity(lm.samples.len())
             for rel_path in lm.samples {
-                let full_path = std.path.join(dir, rel_path)
-                let raw_bytes = try {
-                    std.sys.Fs.read(full_path)?
-                } catch {
-                    _ => fail .IoFailed { path: full_path }
+                let sample: StereoSample = if sample_cache.get_view(rel_path) is .Some(cached) {
+                    StereoSample { sample_rate: cached.sample_rate, samples: cached.samples.clone() }
+                } else {
+                    let full_path = std.path.join(dir, rel_path)
+                    let raw_bytes = try {
+                        std.sys.Fs.read(full_path)?
+                    } catch {
+                        _ => fail .IoFailed { path: full_path }
+                    }
+                    let decoded = decode_audio_bytes_48k(full_path, raw_bytes)?
+                    sample_cache.insert(rel_path.clone(), StereoSample { sample_rate: decoded.sample_rate, samples: decoded.samples.clone() })
+                    decoded
                 }
-                let sample = decode_audio_bytes_48k(full_path, raw_bytes)?
                 decoded_samples.push(sample)
             }
             layers.push(VelocityLayer {
