@@ -1,0 +1,223 @@
+namespace bloodykit.arranger
+
+/// Total number of supported live arranger musical genres.
+pub const GENRE_COUNT: u64 = 6
+
+/// Live musical genre classification used by the groove/fill generator and HUD.
+@derive(Copy, Eq, Hash, Show)
+pub enum GenreStyle {
+    Rock
+    Metal
+    Blues
+    Funk
+    Jazz
+    Pop
+}
+
+/// All 6 genres in canonical index order.
+pub const ALL_GENRE_STYLES: [GenreStyle; 6] = [
+    .Rock,
+    .Metal,
+    .Blues,
+    .Funk,
+    .Jazz,
+    .Pop,
+]
+
+pub fn GenreStyle.label(g: GenreStyle) -> str {
+    match g {
+        .Rock => "Rock"
+        .Metal => "Metal"
+        .Blues => "Blues"
+        .Funk => "Funk"
+        .Jazz => "Jazz"
+        .Pop => "Pop"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn GenreStyle.index(g: GenreStyle) -> u64 {
+    match g {
+        .Rock => 0
+        .Metal => 1
+        .Blues => 2
+        .Funk => 3
+        .Jazz => 4
+        .Pop => 5
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn GenreStyle.to_code(g: GenreStyle) -> u32 {
+    g.index().to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn GenreStyle.from_code(code: u32) -> GenreStyle {
+    match code {
+        1 => .Metal
+        2 => .Blues
+        3 => .Funk
+        4 => .Jazz
+        5 => .Pop
+        _ => .Rock
+    }
+}
+
+/// Resolves an explicit manual `StyleOverride` pill to a `GenreStyle`, returning `.None` for `.Auto`.
+@budget(max_heap_allocs: 0)
+pub fn GenreStyle.from_override(ov: bloodykit.music.StyleOverride) -> Option<GenreStyle> {
+    match ov {
+        .Auto => .None
+        .Rock => .Some(.Rock)
+        .Metal => .Some(.Metal)
+        .Blues => .Some(.Blues)
+        .Funk => .Some(.Funk)
+        .Jazz => .Some(.Jazz)
+        .Pop => .Some(.Pop)
+    }
+}
+
+/// Smooth Cauchy-bell affinity in `(0.0, 1.0]` centered at `target` with half-width `width`.
+@budget(max_heap_allocs: 0)
+priv fn affinity(val: f32, target: f32, width: f32) -> f32 {
+    if width <= 0.0 {
+        return 0.0
+    }
+    let d = (val - target).abs() / width
+    1.0 / (1.0 + d * d)
+}
+
+/// Computes raw musical genre scores `[Rock, Metal, Blues, Funk, Jazz, Pop]` from DSP features.
+@budget(max_heap_allocs: 0)
+pub fn score_genres(
+    bpm: f32,
+    feel: bloodykit.music.FeelKind,
+    swing_ratio: f32,
+    energy: f32,
+    brightness: f32,
+    time_sig: bloodykit.music.TimeSignature,
+) -> [f32; 6] {
+    let b = audio.clamp_f32(if bpm.is_finite() { bpm } else { 120.0 }, 40.0, 240.0)
+    let e = audio.clamp_f32(if energy.is_finite() { energy } else { 0.5 }, 0.0, 1.0)
+    let br = audio.clamp_f32(if brightness.is_finite() { brightness } else { 0.5 }, 0.0, 1.0)
+    let sw = audio.clamp_f32(if swing_ratio.is_finite() { swing_ratio } else { 0.5 }, 0.40, 0.75)
+
+    let straight_base: f32 = if feel == .Straight { 1.0 } else { 0.10 }
+    let straight_sw = affinity(sw, 0.50, 0.07)
+    let straightness = 0.65 * straight_base + 0.35 * straight_sw
+
+    let shuffle_base: f32 = if feel == .Shuffle { 1.0 } else { 0.08 }
+    let shuffle_sw = affinity(sw, 0.65, 0.07)
+    let shuffleness = 0.65 * shuffle_base + 0.35 * shuffle_sw
+
+    // 1. Rock: mid-to-up tempo straight groove, punchy energy, warm-bright crunch tone.
+    let rock_bpm = affinity(b, 124.0, 22.0)
+    let rock_e = affinity(e, 0.70, 0.18)
+    let rock_br = affinity(br, 0.54, 0.18)
+    let rock_meter: f32 = match time_sig {
+        .FourFour => 0.05
+        .ThreeFour => 0.03
+        .SixEight => 0.0
+    }
+    let rock_score = 0.28 * rock_bpm + 0.25 * rock_e + 0.18 * rock_br + 0.29 * straightness + rock_meter
+
+    // 2. Metal: fast straight tempo, high energy, bright aggressive distorted tone.
+    let metal_bpm: f32 = if b >= 158.0 { 1.0 } else { affinity(b, 168.0, 22.0) }
+    let metal_e: f32 = if e >= 0.85 { 1.0 } else { affinity(e, 0.90, 0.14) }
+    let metal_br: f32 = if br >= 0.76 { 1.0 } else { affinity(br, 0.80, 0.18) }
+    let metal_meter: f32 = if time_sig == .FourFour { 0.04 } else { 0.0 }
+    let metal_score = 0.30 * metal_bpm + 0.28 * metal_e + 0.18 * metal_br + 0.24 * straightness + metal_meter
+
+    // 3. Blues: slow-to-mid shuffle (or 6/8 slow blues), gritty mid energy, warm-mid tone.
+    let blues_bpm = affinity(b, 88.0, 24.0)
+    let blues_e = affinity(e, 0.58, 0.20)
+    let blues_br = affinity(br, 0.44, 0.20)
+    let blues_feel: f32 = if time_sig == .SixEight {
+        if shuffleness > 0.82 { shuffleness } else { 0.82 }
+    } else {
+        shuffleness
+    }
+    let blues_meter: f32 = match time_sig {
+        .SixEight => 0.10
+        .FourFour => 0.04
+        .ThreeFour => 0.0
+    }
+    let blues_score = 0.24 * blues_bpm + 0.22 * blues_e + 0.16 * blues_br + 0.38 * blues_feel + blues_meter
+
+    // 4. Funk: tight pocket ~95-115 BPM, crisp bright percussive attack, straight/16th groove.
+    let funk_bpm = affinity(b, 102.0, 14.0)
+    let funk_e = affinity(e, 0.62, 0.18)
+    let funk_br: f32 = if br >= 0.76 { 1.0 } else { affinity(br, 0.82, 0.14) }
+    let funk_meter: f32 = if time_sig == .FourFour { 0.06 } else { 0.0 }
+    let funk_score = 0.26 * funk_bpm + 0.18 * funk_e + 0.32 * funk_br + 0.24 * straightness + funk_meter
+
+    // 5. Jazz: swing feel, dynamic lighter energy, warm tone, or up-tempo swing / 3/4 waltz.
+    let jazz_bpm_target: f32 = if time_sig == .ThreeFour { 122.0 } else { 142.0 }
+    let jazz_bpm = affinity(b, jazz_bpm_target, 32.0)
+    let jazz_e: f32 = if e <= 0.30 { 1.0 } else { affinity(e, 0.28, 0.18) }
+    let jazz_br: f32 = if br <= 0.30 { 1.0 } else { affinity(br, 0.28, 0.18) }
+    let jazz_meter: f32 = match time_sig {
+        .ThreeFour => 0.08
+        .FourFour => 0.04
+        .SixEight => 0.0
+    }
+    let jazz_score = 0.20 * jazz_bpm + 0.24 * jazz_e + 0.18 * jazz_br + 0.38 * shuffleness + jazz_meter
+
+    // 6. Pop: accessible mid-tempo straight groove, moderate energy, balanced clean tone.
+    let pop_bpm = affinity(b, 112.0, 18.0)
+    let pop_e = affinity(e, 0.42, 0.16)
+    let pop_br = affinity(br, 0.48, 0.16)
+    let pop_meter: f32 = match time_sig {
+        .FourFour => 0.05
+        .ThreeFour => 0.04
+        .SixEight => 0.0
+    }
+    let pop_score = 0.24 * pop_bpm + 0.30 * pop_e + 0.20 * pop_br + 0.26 * straightness + pop_meter
+
+    [rock_score, metal_score, blues_score, funk_score, jazz_score, pop_score]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn argmax_genre(scores: [f32; 6]) -> GenreStyle {
+    let best_i: u64 = 0
+    let best_v = scores[0]
+    for i in 1u64..GENRE_COUNT {
+        if scores[i] > best_v {
+            best_v = scores[i]
+            best_i = i
+        }
+    }
+    ALL_GENRE_STYLES[best_i]
+}
+
+/// Classifies the musical `GenreStyle` for a fixed 2-bar `RiffAnalysis` (ADR 0002 Phase 3),
+/// reusing `score_genres` and honoring any manual `StyleOverride` pill.
+@budget(max_heap_allocs: 0)
+pub fn classify_riff_style(
+    analysis: bloodykit.dsp.RiffAnalysis,
+    override_style: bloodykit.music.StyleOverride,
+) -> GenreStyle {
+    if GenreStyle.from_override(override_style) is .Some(forced) {
+        return forced
+    }
+    let scores = score_genres(
+        analysis.bpm,
+        analysis.feel,
+        analysis.swing_ratio,
+        analysis.energy,
+        analysis.brightness,
+        analysis.meter,
+    )
+    let pm = audio.clamp_f32(
+        if analysis.palm_mute_density.is_finite() { analysis.palm_mute_density } else { 0.0 },
+        0.0,
+        1.0,
+    )
+    // Heavy palm-muted chugs reinforce Rock/Metal scores slightly when energy is active.
+    if pm > 0.15 && analysis.energy >= 0.45 {
+        scores[GenreStyle.Metal.index()] += 0.10 * pm
+        scores[GenreStyle.Rock.index()] += 0.05 * pm
+    }
+    argmax_genre(scores)
+}

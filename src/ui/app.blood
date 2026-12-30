@@ -1,0 +1,1077 @@
+namespace bloodykit.ui
+
+/// Default velocity used when clicking a pad button in the audition UI.
+pub const DEFAULT_PAD_VELOCITY: f32 = 0.88
+
+/// Volume step for independent metronome +/- controls (10%).
+priv const METRONOME_VOLUME_STEP: f32 = 0.10
+
+/// Messages emitted by the BloodyKit Riff-Lock desktop UI window.
+@derive(Eq, Show)
+pub enum UiMsg {
+    HitPad { piece: bloodykit.kit.DrumPiece }
+    CanvasHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
+    HoverPiece { piece: Option<bloodykit.kit.DrumPiece> }
+    StartListen
+    StopTransport
+    SetTimeSignature { meter: bloodykit.music.TimeSignature }
+    SetLoopLength { length: bloodykit.arranger.PhraseLength }
+    SetStyleOverride { style: bloodykit.music.StyleOverride }
+    ApplyOctave { octave: bloodykit.dsp.RiffTempoOctave }
+    MetronomeVolumeDown
+    MetronomeVolumeUp
+    ToggleMetronomeMute
+    BrowseKitFolder
+    LoadKitDir { path: str }
+    ResetBuiltinKit
+    DismissKitError
+    DismissAudioError
+    PrevInputDevice
+    NextInputDevice
+    PrevInputChannel
+    NextInputChannel
+    PrevOutputDevice
+    NextOutputDevice
+    ToggleBufferFrames
+    RefreshDevices
+    FrameTick
+    PollStatus
+}
+
+/// Side-effect request returned by `update_state` for the host/audio/DSP/arranger bridge to execute.
+@derive(Eq, Show)
+pub enum UiAction {
+    None
+    TriggerHit { piece: bloodykit.kit.DrumPiece, velocity: f32 }
+    Reconfigure { config: bloodykit.audio_io.StreamConfig }
+    StartListen {
+        meter: bloodykit.music.TimeSignature
+        length: bloodykit.arranger.PhraseLength
+        style: bloodykit.music.StyleOverride
+    }
+    StopTransport
+    ApplyOctave { octave: bloodykit.dsp.RiffTempoOctave }
+    SetMetronome { settings: bloodykit.audio_io.MetronomeSettings }
+    SetStyleOverride { style: bloodykit.music.StyleOverride }
+    RefreshDevices
+    BrowseKitFolder
+    LoadKitDir { path: str }
+    ResetBuiltinKit
+    FrameTick
+    PollStatus
+}
+
+/// Pure UI state for BloodyKit (no linear handles, directly testable headlessly).
+pub struct UiState {
+    pub input_devices: Vec<bloodykit.audio_io.AudioDeviceInfo>
+    pub output_devices: Vec<bloodykit.audio_io.AudioDeviceInfo>
+    pub selected_input_idx: u64 = 0
+    pub selected_input_channel: u32 = 0
+    pub selected_output_idx: u64 = 0
+    pub buffer_frames: u32 = bloodykit.audio_io.MIN_BUFFER_FRAMES
+    pub active_config: bloodykit.audio_io.StreamConfig = bloodykit.audio_io.StreamConfig {}
+    pub status: bloodykit.audio_io.StreamStatus = bloodykit.audio_io.StreamStatus {}
+    pub kit_name: str = "BloodyKit Synth (Built-in)"
+    pub kit_dir: str = ""
+    pub kit_is_custom: bool = false
+    pub kit_loading: bool = false
+    pub kit_load_seq: u64 = 0
+    pub kit_load_error: str = ""
+    pub last_hit_piece: Option<bloodykit.kit.DrumPiece> = .None
+    pub last_hit_velocity: f32 = 0.0
+    pub total_hits: u64 = 0
+    pub last_error: str = ""
+    // Animated drumkit & input meter
+    pub hovered_piece: Option<bloodykit.kit.DrumPiece> = .None
+    pub anim: KitAnimationState = KitAnimationState {}
+    pub meter: InputMeterState = InputMeterState {}
+    // ADR 0002 pre-Listen pickers (4 bars default per Decision 7)
+    pub time_sig: bloodykit.music.TimeSignature = .FourFour
+    pub loop_length: bloodykit.arranger.PhraseLength = .FourBars
+    pub style_override: bloodykit.music.StyleOverride = .Auto
+    pub metronome: bloodykit.audio_io.MetronomeSettings = bloodykit.audio_io.MetronomeSettings {}
+    // Monotonic request / stop watermarks filtering late/stale worker replies
+    pub last_request_id: u64 = 0
+    pub stopped_request_id: u64 = 0
+    pub stop_pending_ack: bool = false
+    // Lock-free worker snapshots
+    pub dsp: bloodykit.dsp.RiffSessionSnapshot = bloodykit.dsp.RiffSessionSnapshot {}
+    pub arranger: bloodykit.arranger.RiffArrangerSnapshot = bloodykit.arranger.RiffArrangerSnapshot {}
+}
+
+/// Builds initial `UiState` from enumerated devices, defaulting to the OS default input/output devices.
+pub fn UiState.from_devices(
+    devices: [bloodykit.audio_io.AudioDeviceInfo],
+    move status: bloodykit.audio_io.StreamStatus,
+    kit_name: str,
+) -> UiState {
+    let in_devs = bloodykit.audio_io.input_devices(devices)
+    let out_devs = bloodykit.audio_io.output_devices(devices)
+
+    let sel_in: u64 = 0
+    for i in 0..in_devs.len() {
+        if in_devs[i].is_default_input {
+            sel_in = i
+            break
+        }
+    }
+    let sel_out: u64 = 0
+    for i in 0..out_devs.len() {
+        if out_devs[i].is_default_output {
+            sel_out = i
+            break
+        }
+    }
+
+    let init_peak = status.input_peak
+    let init_rms = status.input_rms
+    let init_sig = status.input_signal_present
+    let init_meter = InputMeterState.new()
+    init_meter.update(init_peak, init_rms, init_sig, FRAME_DT_S)
+
+    let st = UiState {
+        input_devices: in_devs,
+        output_devices: out_devs,
+        selected_input_idx: sel_in,
+        selected_input_channel: 0,
+        selected_output_idx: sel_out,
+        buffer_frames: if status.buffer_frames >= bloodykit.audio_io.MIN_BUFFER_FRAMES
+            && status.buffer_frames <= bloodykit.audio_io.MAX_BUFFER_FRAMES
+        {
+            status.buffer_frames
+        } else {
+            bloodykit.audio_io.MIN_BUFFER_FRAMES
+        },
+        status,
+        kit_name: kit_name.clone(),
+        meter: init_meter,
+    }
+    st.active_config = st.current_config()
+    st
+}
+
+/// Replaces device lists after a refresh while preserving currently selected device IDs when possible.
+pub fn UiState.sync_devices(mut s: UiState, devices: [bloodykit.audio_io.AudioDeviceInfo]) -> bool {
+    let prev_cfg = s.current_config()
+    let prev_in_id = prev_cfg.input_device_id
+    let prev_out_id = prev_cfg.output_device_id
+
+    s.input_devices = bloodykit.audio_io.input_devices(devices)
+    s.output_devices = bloodykit.audio_io.output_devices(devices)
+
+    let next_in: u64 = 0
+    let matched_in = false
+    for i in 0..s.input_devices.len() {
+        if prev_in_id != 0 && s.input_devices[i].id == prev_in_id {
+            next_in = i
+            matched_in = true
+            break
+        }
+        if !matched_in && s.input_devices[i].is_default_input {
+            next_in = i
+        }
+    }
+    s.selected_input_idx = next_in
+
+    let ch_count = s.selected_input_channel_count()
+    if ch_count == 0 {
+        s.selected_input_channel = 0
+    } else if s.selected_input_channel >= ch_count {
+        s.selected_input_channel = 0
+    }
+
+    let next_out: u64 = 0
+    let matched_out = false
+    for i in 0..s.output_devices.len() {
+        if prev_out_id != 0 && s.output_devices[i].id == prev_out_id {
+            next_out = i
+            matched_out = true
+            break
+        }
+        if !matched_out && s.output_devices[i].is_default_output {
+            next_out = i
+        }
+    }
+    s.selected_output_idx = next_out
+    s.current_config() != prev_cfg
+}
+
+/// Returns the channel count of the currently selected input device (0 when unknown).
+pub fn UiState.selected_input_channel_count(s: UiState) -> u32 {
+    if s.selected_input_idx < s.input_devices.len() {
+        s.input_devices[s.selected_input_idx].input_channels
+    } else {
+        0
+    }
+}
+
+/// Returns the `StreamConfig` corresponding to the user's current UI selections.
+pub fn UiState.current_config(s: UiState) -> bloodykit.audio_io.StreamConfig {
+    let in_id: u32 = if s.selected_input_idx < s.input_devices.len() {
+        s.input_devices[s.selected_input_idx].id
+    } else {
+        0
+    }
+    let out_id: u32 = if s.selected_output_idx < s.output_devices.len() {
+        s.output_devices[s.selected_output_idx].id
+    } else {
+        0
+    }
+    bloodykit.audio_io.StreamConfig {
+        input_device_id: in_id,
+        input_channel: s.selected_input_channel,
+        output_device_id: out_id,
+        buffer_frames: s.buffer_frames,
+        target_sample_rate: bloodykit.audio_io.ENGINE_SAMPLE_RATE,
+    }
+}
+
+/// Records telemetry returned from the audio thread via `TelemetryRing`.
+pub fn UiState.record_telemetry(mut s: UiState, tel: bloodykit.audio_io.HitTelemetry) {
+    s.last_hit_piece = .Some(tel.piece)
+    s.last_hit_velocity = tel.velocity
+    s.total_hits += 1
+    s.anim.on_hit(tel)
+}
+
+/// Advances 60 Hz spring animations and updates (or resets when inactive) the live input meter.
+pub fn UiState.step_frame(mut s: UiState, dt_s: f32) {
+    let _ = s.anim.step(dt_s)
+    if !s.status.running || !s.status.input_active {
+        s.meter.reset()
+    } else {
+        s.meter.update(
+            s.status.input_peak,
+            s.status.input_rms,
+            s.status.input_signal_present,
+            dt_s,
+        )
+    }
+}
+
+/// Records the monotonic `request_id` assigned when Listen was dispatched so late worker
+/// replies from superseded attempts or prior Stops are ignored.
+pub fn UiState.on_listen_dispatched(mut s: UiState, req_id: u64) {
+    if req_id > s.last_request_id {
+        s.last_request_id = req_id
+    }
+    s.stop_pending_ack = false
+    s.dsp = bloodykit.dsp.RiffSessionSnapshot {
+        request_id: s.last_request_id,
+        stage: .Acquiring,
+        meter: s.time_sig,
+    }
+    s.arranger.pending_request_id = s.last_request_id
+    s.arranger.pending_stage = .Acquiring
+    s.arranger.pending_meter = s.time_sig
+    s.arranger.pending_bpm = .None
+}
+
+/// Applies the latest lock-free `RiffSessionSnapshot` from the DSP worker, ignoring stale
+/// snapshots from older Listen requests or pre-Stop worker ticks.
+pub fn UiState.apply_riff_dsp_snapshot(mut s: UiState, move snap: bloodykit.dsp.RiffSessionSnapshot) {
+    if s.stop_pending_ack {
+        if snap.stage == .Idle {
+            s.dsp = move snap
+        }
+        return
+    }
+    if s.last_request_id == 0 {
+        return
+    }
+    if snap.request_id < s.last_request_id {
+        return
+    }
+    if snap.request_id <= s.stopped_request_id && snap.stage != .Idle {
+        return
+    }
+    s.dsp = move snap
+}
+
+/// Applies the latest lock-free `RiffArrangerSnapshot` from the arranger worker, ignoring
+/// stale replies from older Listen requests or pre-Stop worker ticks.
+pub fn UiState.apply_riff_arranger_snapshot(
+    mut s: UiState,
+    move snap: bloodykit.arranger.RiffArrangerSnapshot,
+) {
+    if s.stop_pending_ack {
+        if snap.active_stage == .Idle && snap.pending_stage == .None {
+            s.stop_pending_ack = false
+            s.arranger = move snap
+        }
+        return
+    }
+    if snap.pending_request_id != 0 && snap.pending_request_id < s.last_request_id {
+        // Keep active playback telemetry up to date while preserving our newer pending request.
+        let keep_req = s.arranger.pending_request_id
+        let keep_stage = s.arranger.pending_stage
+        let keep_meter = s.arranger.pending_meter
+        let keep_bpm = s.arranger.pending_bpm
+        s.arranger = move snap
+        s.arranger.pending_request_id = keep_req
+        s.arranger.pending_stage = keep_stage
+        s.arranger.pending_meter = keep_meter
+        s.arranger.pending_bpm = keep_bpm
+        return
+    }
+    s.arranger = move snap
+}
+
+/// Returns `true` when there is an active pending tempo lock eligible for Half-time / Double-time
+/// correction (during Armed, Recording Bar 1/2, Composing, or Waiting for Boundary; disabled
+/// once the new loop starts playing or after Stop/Failure).
+pub fn UiState.has_pending_lock(s: UiState) -> bool {
+    if s.stop_pending_ack || s.last_request_id == 0 || s.last_request_id <= s.stopped_request_id {
+        return false
+    }
+    if s.dsp.request_id != s.last_request_id || s.dsp.bpm is .None {
+        return false
+    }
+    let pending_active = match s.arranger.pending_stage {
+        .Armed | .RecordingBar1 | .RecordingBar2 | .Composing | .WaitingForBoundary => true
+        .None => false
+        .Acquiring | .Failed(_) => false
+    }
+    if !pending_active {
+        return false
+    }
+    match s.dsp.stage {
+        .Armed | .RecordingBar1 | .RecordingBar2 | .Captured => true
+        _ => false
+    }
+}
+
+pub fn UiState.can_half_time(s: UiState) -> bool {
+    s.has_pending_lock() && s.dsp.can_half_time
+}
+
+pub fn UiState.can_double_time(s: UiState) -> bool {
+    s.has_pending_lock() && s.dsp.can_double_time
+}
+
+/// Returns the `(bpm, meter)` to display in the primary BPM HUD: pending locked BPM when a
+/// pending lock is active, otherwise the active playing loop's BPM.
+pub fn UiState.displayed_bpm(s: UiState) -> (Option<f32>, bloodykit.music.TimeSignature) {
+    if s.has_pending_lock() {
+        return (s.dsp.bpm, s.dsp.meter)
+    }
+    if s.arranger.active_stage == .Playing && s.arranger.active_bpm > 0.0 {
+        return (.Some(s.arranger.active_bpm), s.arranger.active_meter)
+    }
+    (.None, s.time_sig)
+}
+
+/// Formats BPM readout, explicitly labeling dotted-quarter BPM in `6/8` (ADR 0002 Decision 8).
+pub fn format_bpm_readout(bpm: Option<f32>, meter: bloodykit.music.TimeSignature) -> str {
+    let suffix = if meter == .SixEight { " BPM (dotted 1/4)" } else { " BPM" }
+    if bpm is .Some(b) && b.is_finite() && b > 0.0 {
+        "${audio.fmt_fixed(b, 1)}$suffix"
+    } else {
+        "--$suffix"
+    }
+}
+
+/// Formats active playback loop status (empty when Idle).
+pub fn format_active_summary(s: UiState) -> str {
+    if s.arranger.active_stage != .Playing {
+        return ""
+    }
+    let bpm_str = format_bpm_readout(.Some(s.arranger.active_bpm), s.arranger.active_meter)
+    let bar_num = s.arranger.active_bar_index + 1
+    "Playing: ${s.arranger.active_style.label()} ${s.arranger.active_meter.label()} $bpm_str (Bar $bar_num/${s.arranger.active_bar_count})"
+}
+
+/// Formats pending Listen/Capture/Compose/Failure status (empty when no pending attempt).
+pub fn format_pending_summary(s: UiState) -> str {
+    if s.stop_pending_ack {
+        return ""
+    }
+    match s.arranger.pending_stage {
+        .None => ""
+        .Acquiring => "Listen: Acquiring (${s.arranger.pending_meter.label()})"
+        .Armed => "Listen: Click Armed (${s.arranger.pending_meter.label()})"
+        .RecordingBar1 => "Listen: Recording Bar 1/2"
+        .RecordingBar2 => "Listen: Recording Bar 2/2"
+        .Composing => "Compose: Building ${s.loop_length.label()}..."
+        .WaitingForBoundary => "Compose: Waiting for Bar Boundary"
+        .Failed(reason) => reason.label()
+    }
+}
+
+/// Formats the combined stage indicator, showing both active loop and pending stage together
+/// during re-Listen while playing (ADR 0002).
+pub fn format_stage_summary(s: UiState) -> str {
+    let active = format_active_summary(s)
+    let pending = format_pending_summary(s)
+    if !active.is_empty() && !pending.is_empty() {
+        "$active  |  Pending: $pending"
+    } else if !active.is_empty() {
+        active
+    } else if !pending.is_empty() {
+        pending
+    } else {
+        "Idle"
+    }
+}
+
+pub fn format_metronome_label(m: bloodykit.audio_io.MetronomeSettings) -> str {
+    if m.muted {
+        "Click: Muted"
+    } else {
+        let pct = (audio.clamp_f32(m.volume, 0.0, 1.0) * 100.0).round().to_u32()
+        "Click: $pct%"
+    }
+}
+
+/// Pure state transition function returning a `UiAction` for the host/audio layer.
+pub fn update_state(mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>) -> UiAction {
+    match move msg {
+        .HitPad { piece } => {
+            s.last_hit_piece = .Some(piece)
+            .TriggerHit { piece, velocity: DEFAULT_PAD_VELOCITY }
+        }
+        .CanvasHit { piece, velocity } => {
+            let clamped_v = if velocity.is_finite() {
+                audio.clamp_f32(velocity, 0.1, 1.0)
+            } else {
+                DEFAULT_PAD_VELOCITY
+            }
+            s.last_hit_piece = .Some(piece)
+            .TriggerHit { piece, velocity: clamped_v }
+        }
+        .HoverPiece { piece } => {
+            s.hovered_piece = piece
+            .None
+        }
+        .StartListen => {
+            s.stop_pending_ack = false
+            .StartListen {
+                meter: s.time_sig,
+                length: s.loop_length,
+                style: s.style_override,
+            }
+        }
+        .StopTransport => {
+            s.stopped_request_id = s.last_request_id
+            s.stop_pending_ack = true
+            s.dsp = bloodykit.dsp.RiffSessionSnapshot {}
+            s.arranger = bloodykit.arranger.RiffArrangerSnapshot {}
+            .StopTransport
+        }
+        .SetTimeSignature { meter } => {
+            s.time_sig = meter
+            .None
+        }
+        .SetLoopLength { length } => {
+            s.loop_length = length
+            .None
+        }
+        .SetStyleOverride { style } => {
+            s.style_override = style
+            .SetStyleOverride { style }
+        }
+        .ApplyOctave { octave } => {
+            let allowed = match octave {
+                .Half => s.can_half_time()
+                .Double => s.can_double_time()
+            }
+            if !allowed {
+                return .None
+            }
+            .ApplyOctave { octave }
+        }
+        .MetronomeVolumeDown => {
+            s.metronome.volume = audio.clamp_f32(s.metronome.volume - METRONOME_VOLUME_STEP, 0.0, 1.0)
+            s.metronome.muted = false
+            .SetMetronome { settings: s.metronome }
+        }
+        .MetronomeVolumeUp => {
+            s.metronome.volume = audio.clamp_f32(s.metronome.volume + METRONOME_VOLUME_STEP, 0.0, 1.0)
+            s.metronome.muted = false
+            .SetMetronome { settings: s.metronome }
+        }
+        .ToggleMetronomeMute => {
+            s.metronome.muted = !s.metronome.muted
+            .SetMetronome { settings: s.metronome }
+        }
+        .BrowseKitFolder => .BrowseKitFolder
+        .LoadKitDir { path } => .LoadKitDir { path }
+        .ResetBuiltinKit => .ResetBuiltinKit
+        .DismissKitError => {
+            s.kit_load_error = ""
+            .None
+        }
+        .DismissAudioError => {
+            s.last_error = ""
+            .None
+        }
+        .PrevInputDevice => {
+            let n = s.input_devices.len()
+            if n > 1 {
+                s.selected_input_idx = if s.selected_input_idx == 0 { n - 1 } else { s.selected_input_idx - 1 }
+                s.selected_input_channel = 0
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .NextInputDevice => {
+            let n = s.input_devices.len()
+            if n > 1 {
+                s.selected_input_idx = (s.selected_input_idx + 1) % n
+                s.selected_input_channel = 0
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .PrevInputChannel => {
+            let ch_count = s.selected_input_channel_count()
+            if ch_count > 1 {
+                s.selected_input_channel = if s.selected_input_channel == 0 {
+                    ch_count - 1
+                } else {
+                    s.selected_input_channel - 1
+                }
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .NextInputChannel => {
+            let ch_count = s.selected_input_channel_count()
+            if ch_count > 1 {
+                s.selected_input_channel = (s.selected_input_channel + 1) % ch_count
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .PrevOutputDevice => {
+            let n = s.output_devices.len()
+            if n > 1 {
+                s.selected_output_idx = if s.selected_output_idx == 0 { n - 1 } else { s.selected_output_idx - 1 }
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .NextOutputDevice => {
+            let n = s.output_devices.len()
+            if n > 1 {
+                s.selected_output_idx = (s.selected_output_idx + 1) % n
+                .Reconfigure { config: s.current_config() }
+            } else {
+                .None
+            }
+        }
+        .ToggleBufferFrames => {
+            s.buffer_frames = if s.buffer_frames <= bloodykit.audio_io.MIN_BUFFER_FRAMES {
+                bloodykit.audio_io.MAX_BUFFER_FRAMES
+            } else {
+                bloodykit.audio_io.MIN_BUFFER_FRAMES
+            }
+            .Reconfigure { config: s.current_config() }
+        }
+        .RefreshDevices => .RefreshDevices
+        .FrameTick => .FrameTick
+        .PollStatus => .PollStatus
+    }
+}
+
+/// Stable hierarchical `ui.Id` for a drum audition pad.
+priv fn pad_button_id(piece: bloodykit.kit.DrumPiece) -> ui.Id {
+    let row_key = match piece {
+        .Kick | .SnareCenter | .SnareRimshot | .SnareGhost | .SnareSidestick => "pad_row_0"
+        .HhClosed | .HhHalfOpen | .HhOpen | .HhPedal => "pad_row_1"
+        .TomHigh | .TomMid | .TomFloor | .RideBow | .RideBell => "pad_row_2"
+        .Crash1 | .Crash2 | .China | .Splash => "pad_row_3"
+    }
+    ui.key("root").child("pads").child(row_key).child("pad_${piece.canonical_name()}")
+}
+
+/// Stable hierarchical `ui.Id` for device/channel selector buttons.
+priv fn selector_button_id(section: str, key: str) -> ui.Id {
+    ui.key("root").child("io_panel").child(section).child(key)
+}
+
+/// Stable `ui.Id` for the interactive 2.5D drumkit canvas stage.
+pub fn kit_stage_id() -> ui.Id {
+    ui.key("root").child("kit_panel").child("kit_stage")
+}
+
+/// Stable `ui.Id` for the Listen transport button.
+pub fn listen_button_id() -> ui.Id {
+    ui.key("root").child("header").child("transport_group").child("listen_btn")
+}
+
+/// Stable `ui.Id` for the Stop transport button.
+pub fn stop_button_id() -> ui.Id {
+    ui.key("root").child("header").child("transport_group").child("stop_btn")
+}
+
+/// Stable `ui.Id` for a time signature selector button.
+pub fn meter_pill_id(meter: bloodykit.music.TimeSignature) -> ui.Id {
+    ui.key("root").child("header").child("transport_group").child("meter_${meter.key_slug()}")
+}
+
+/// Stable `ui.Id` for a loop length selector button (`4 Bars` / `8 Bars`).
+pub fn loop_length_pill_id(length: bloodykit.arranger.PhraseLength) -> ui.Id {
+    let slug = if length == .EightBars { "len_8" } else { "len_4" }
+    ui.key("root").child("header").child("transport_group").child(slug)
+}
+
+/// Stable `ui.Id` for the Half-time octave button on a pending lock.
+pub fn half_time_button_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("octave_group").child("half_time_btn")
+}
+
+/// Stable `ui.Id` for the Double-time octave button on a pending lock.
+pub fn double_time_button_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("octave_group").child("double_time_btn")
+}
+
+/// Stable `ui.Id` for the metronome mute toggle button.
+pub fn metronome_mute_button_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("metronome_group").child("click_mute_btn")
+}
+
+/// Stable `ui.Id` for the metronome volume down/up buttons.
+pub fn metronome_vol_down_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("metronome_group").child("click_vol_down")
+}
+
+pub fn metronome_vol_up_id() -> ui.Id {
+    ui.key("root").child("stage_bar").child("metronome_group").child("click_vol_up")
+}
+
+/// Stable `ui.Id` for a style override pill button.
+pub fn style_pill_id(style: bloodykit.music.StyleOverride) -> ui.Id {
+    ui.key("root").child("hud_bar").child("style_pills").child("style_${style.key_slug()}")
+}
+
+/// Stable `ui.Id` for kit loader buttons (`"load_kit_btn"`, `"reset_kit_btn"`).
+pub fn kit_button_id(key: str) -> ui.Id {
+    ui.key("root").child("hud_bar").child("kit_controls").child(key)
+}
+
+/// Stable `ui.Id` for dismissible error banner buttons (`kit_err_row`/`audio_err_row`).
+pub fn error_dismiss_button_id(row_key: str, key: str) -> ui.Id {
+    ui.key("root").child("io_panel").child(row_key).child(key)
+}
+
+priv fn draw_pad_row(
+    s: UiState,
+    mut v: ui.View<UiMsg>,
+    row_key: str,
+    pieces: [bloodykit.kit.DrumPiece],
+    pad_style: ui.StyleId,
+    active_pad_style: ui.StyleId,
+) {
+    v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        for p in pieces {
+            let glow = s.anim.piece_glow[p.index()]
+            let is_last = if s.last_hit_piece is .Some(lp) { lp == p } else { false }
+            let st = if glow > 0.15 || is_last { active_pad_style } else { pad_style }
+            v.button_box(
+                "pad_${p.canonical_name()}",
+                p.display_name(),
+                .Fill,
+                .Fixed { pt: 22.0 },
+                st,
+                .HitPad { piece: p },
+            )
+        }
+    }
+}
+
+/// Renders the ADR 0002 Riff-Lock desktop UI:
+/// - Transport bar: separate Listen & Stop buttons, pre-Listen meter & 4/8-bar loop length pickers, live input meter
+/// - Stage & Metronome bar: active/pending stage indicator, locked BPM (dotted-quarter in 6/8),
+///   Half-time / Double-time buttons on pending locks, independent metronome volume & mute
+/// - Style Override pills & Kit Folder Loader / Built-in Synth reset
+/// - Interactive Procedural 2.5D Vector Drumkit Canvas + 18-Piece Quick-Articulation Strip
+/// - Full CoreAudio Input/Output Device & Channel Selector Panel
+pub fn draw_view(s: UiState, mut v: ui.View<UiMsg>) {
+    let bg_root = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(15, 17, 23, 1.0)),
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0 },
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24, 27, 36, 1.0)),
+        border: .Some(ui.Color.srgb(48, 54, 70, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+    })
+    let stage_panel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(19, 22, 30, 1.0)),
+        border: .Some(ui.Color.srgb(54, 62, 82, 1.0)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 },
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(244, 246, 252, 1.0)),
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let value_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(228, 234, 246, 1.0)),
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let bpm_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(252, 212, 118, 1.0)),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(144, 152, 174, 1.0)),
+        font: ui.Font { size_pt: 11.0 },
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(248, 128, 128, 1.0)),
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+
+    let ctrl_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(40, 46, 60, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(54, 62, 82, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(70, 80, 106, 1.0)),
+        color: .Some(ui.Color.srgb(234, 238, 248, 1.0)),
+        border: .Some(ui.Color.srgb(68, 76, 98, 1.0)),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let disabled_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(26, 30, 40, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(26, 30, 40, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(26, 30, 40, 1.0)),
+        color: .Some(ui.Color.srgb(94, 102, 122, 1.0)),
+        border: .Some(ui.Color.srgb(44, 50, 64, 1.0)),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0 },
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let pill_idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34, 38, 50, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(48, 55, 72, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(64, 72, 94, 1.0)),
+        color: .Some(ui.Color.srgb(192, 200, 220, 1.0)),
+        border: .Some(ui.Color.srgb(58, 66, 86, 1.0)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 },
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true },
+    })
+    let pill_active_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(186, 62, 50, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(206, 74, 60, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(224, 92, 74, 1.0)),
+        color: .Some(ui.Color.srgb(255, 250, 246, 1.0)),
+        border: .Some(ui.Color.srgb(244, 138, 118, 1.0)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 },
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let listen_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(42, 138, 84, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(52, 162, 98, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(36, 116, 70, 1.0)),
+        color: .Some(ui.Color.srgb(248, 255, 250, 1.0)),
+        border: .Some(ui.Color.srgb(92, 212, 138, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+    let stop_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(196, 68, 56, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(218, 82, 68, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(168, 54, 44, 1.0)),
+        color: .Some(ui.Color.srgb(255, 250, 248, 1.0)),
+        border: .Some(ui.Color.srgb(248, 138, 122, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 },
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+
+    let stage_col = if s.arranger.pending_stage is .Failed(_) {
+        ui.Color.srgb(248, 128, 128, 1.0)
+    } else if s.arranger.pending_stage != .None {
+        ui.Color.srgb(252, 212, 98, 1.0)
+    } else if s.arranger.active_stage == .Playing {
+        ui.Color.srgb(92, 232, 142, 1.0)
+    } else {
+        ui.Color.srgb(154, 164, 188, 1.0)
+    }
+    let stage_badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(30, 35, 46, 1.0)),
+        border: .Some(stage_col.with_alpha(0.65)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0 },
+        color: .Some(stage_col),
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+
+    let pad_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34, 39, 52, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(48, 56, 74, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(192, 72, 56, 1.0)),
+        color: .Some(ui.Color.srgb(228, 234, 246, 1.0)),
+        border: .Some(ui.Color.srgb(60, 68, 88, 1.0)),
+        border_w: 1.0,
+        radius: 5.0,
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
+    })
+    let active_pad_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(168, 56, 46, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(188, 68, 56, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(218, 86, 70, 1.0)),
+        color: .Some(ui.Color.srgb(255, 250, 248, 1.0)),
+        border: .Some(ui.Color.srgb(242, 134, 114, 1.0)),
+        border_w: 1.2,
+        radius: 5.0,
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_BOLD, explicit_face: true },
+    })
+
+    let in_name = if s.selected_input_idx < s.input_devices.len() {
+        s.input_devices[s.selected_input_idx].name.clone()
+    } else {
+        "System Default (No Input)"
+    }
+    let out_name = if s.selected_output_idx < s.output_devices.len() {
+        s.output_devices[s.selected_output_idx].name.clone()
+    } else {
+        "System Default"
+    }
+    let ch_count = s.selected_input_channel_count()
+    let ch_label = if ch_count > 0 {
+        "Ch ${s.selected_input_channel + 1}/$ch_count"
+    } else {
+        "Ch --"
+    }
+
+    let (disp_bpm, disp_meter) = s.displayed_bpm()
+    let bpm_text = format_bpm_readout(disp_bpm, disp_meter)
+    let stage_text = format_stage_summary(s)
+    let click_text = format_metronome_label(s.metronome)
+    let half_btn_st = if s.can_half_time() { ctrl_btn_st } else { disabled_btn_st }
+    let double_btn_st = if s.can_double_time() { ctrl_btn_st } else { disabled_btn_st }
+    let mute_btn_st = if s.metronome.muted { pill_active_st } else { ctrl_btn_st }
+    let mute_label = if s.metronome.muted { "Unmute" } else { "Mute" }
+
+    let buf_label = if s.status.running && s.status.buffer_frames > 0 {
+        if s.status.buffer_frames != s.buffer_frames {
+            "Buf: ${s.status.buffer_frames}f (req ${s.buffer_frames})"
+        } else {
+            "Buf: ${s.status.buffer_frames}f"
+        }
+    } else {
+        "Buf: ${s.buffer_frames}f"
+    }
+
+    let stage_caption = if s.hovered_piece is .Some(hp) {
+        "Hover: ${hp.display_name()}"
+    } else if s.last_hit_piece is .Some(lp) {
+        "Last Hit: ${lp.display_name()} (hits: ${s.total_hits})"
+    } else {
+        "Click any drum, rim, bell, cymbal, or pedal to audition"
+    }
+
+    let hh_caption = match s.anim.hh_state {
+        .Closed => "HH: Closed"
+        .HalfOpen => "HH: Half-Open"
+        .Open => "HH: Open"
+    }
+
+    let clip_badge = if s.meter.clipping { "CLIP" } else if s.meter.signal_present { "IN" } else { "QUIET" }
+    let clip_st = if s.meter.clipping { err_st } else { muted_st }
+    let kit_status_text = if s.kit_loading { "Loading kit..." } else { "Kit: ${s.kit_name}" }
+    let kit_status_st = if s.kit_loading { bpm_st } else { value_st }
+
+    let hover_snap = s.hovered_piece
+    let meter_snap = s.meter
+    let hh_lift_snap = hihat_lift_px(s.anim)
+
+    v.col("root", ui.Box { style: bg_root, w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        // 1. Top Transport (Separate Listen & Stop), Pre-Listen Meter & Loop Length Pickers, Input Meter
+        v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("transport_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.label_styled("BloodyKit", title_st)
+                v.button_styled("listen_btn", "Listen", listen_btn_st, .StartListen)
+                v.button_styled("stop_btn", "Stop", stop_btn_st, .StopTransport)
+                for ts in bloodykit.music.ALL_TIME_SIGNATURES {
+                    let mst = if s.time_sig == ts { pill_active_st } else { pill_idle_st }
+                    v.button_styled("meter_${ts.key_slug()}", ts.label(), mst, .SetTimeSignature { meter: ts })
+                }
+                let l4_st = if s.loop_length == .FourBars { pill_active_st } else { pill_idle_st }
+                let l8_st = if s.loop_length == .EightBars { pill_active_st } else { pill_idle_st }
+                v.button_styled("len_4", "4 Bars", l4_st, .SetLoopLength { length: .FourBars })
+                v.button_styled("len_8", "8 Bars", l8_st, .SetLoopLength { length: .EightBars })
+            }
+
+            v.row("status_pills", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.label_styled("${s.status.sample_rate} Hz", muted_st)
+                v.button_styled("buf_toggle", buf_label, ctrl_btn_st, .ToggleBufferFrames)
+                v.canvas("input_meter", ui.Size { w: METER_CANVAS_W, h: METER_CANVAS_H }) { mut c, _ =>
+                    paint_input_meter(meter_snap, mut c)
+                }
+                v.label_styled(clip_badge, clip_st)
+            }
+        }
+
+        // 1B. Stage Indicator, Locked BPM, Half/Double-Time Controls & Independent Metronome Controls
+        v.row("stage_bar", ui.Box { style: panel_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("stage_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.label_styled(stage_text, stage_badge_st)
+                v.label_styled(bpm_text, bpm_st)
+            }
+
+            v.row("octave_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.button_styled("half_time_btn", "1/2x", half_btn_st, .ApplyOctave { octave: .Half })
+                v.button_styled("double_time_btn", "2x", double_btn_st, .ApplyOctave { octave: .Double })
+            }
+
+            v.row("metronome_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.label_styled(click_text, muted_st)
+                v.button_styled("click_vol_down", "-", ctrl_btn_st, .MetronomeVolumeDown)
+                v.button_styled("click_vol_up", "+", ctrl_btn_st, .MetronomeVolumeUp)
+                v.button_styled("click_mute_btn", mute_label, mute_btn_st, .ToggleMetronomeMute)
+            }
+        }
+
+        // 2. Style Override Pills (applied to next Listen composition) & Kit Folder Loader Bar
+        v.row("hud_bar", ui.Box { style: panel_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            v.row("style_pills", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.label_styled("Style:", muted_st)
+                for st_opt in bloodykit.music.ALL_STYLE_OVERRIDES {
+                    let pst = if s.style_override == st_opt { pill_active_st } else { pill_idle_st }
+                    v.button_styled("style_${st_opt.key_slug()}", st_opt.label(), pst, .SetStyleOverride { style: st_opt })
+                }
+            }
+
+            v.row("kit_controls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.label_styled(kit_status_text, kit_status_st)
+                v.button_styled("load_kit_btn", "Load Kit...", ctrl_btn_st, .BrowseKitFolder)
+                v.button_styled("reset_kit_btn", "Built-in Synth", ctrl_btn_st, .ResetBuiltinKit)
+            }
+        }
+
+        // 3. Interactive 2.5D Animated Vector Drumkit Stage
+        v.col("kit_panel", ui.Box { style: stage_panel_st, w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+            v.stack("kit_stage", ui.Box { w: .Fixed { pt: KIT_CANVAS_W }, h: .Fixed { pt: KIT_CANVAS_H } }) { mut v =>
+                v.canvas("layer_shells", ui.Size { w: KIT_CANVAS_W, h: KIT_CANVAS_H }) { mut c, _ =>
+                    paint_kit_shells_and_stands(s.anim, mut c)
+                }
+                v.canvas("layer_heads", ui.Size { w: KIT_CANVAS_W, h: KIT_CANVAS_H }) { mut c, _ =>
+                    paint_kit_drum_heads(s.anim, mut c)
+                }
+                v.canvas("layer_cymbals", ui.Size { w: KIT_CANVAS_W, h: KIT_CANVAS_H }) { mut c, _ =>
+                    paint_kit_cymbals(s.anim, mut c)
+                }
+                v.canvas("layer_fx", ui.Size { w: KIT_CANVAS_W, h: KIT_CANVAS_H }) { mut c, _ =>
+                    paint_kit_fx_overlay(s.anim, hover_snap, mut c)
+                }
+            }
+            v.on_input_masked(
+                ui.InputMask.of(.Down).with(.Move).with(.Leave),
+                { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => {
+                            if hit_test_drumkit_with_lift(ev.x, ev.y, hh_lift_snap) is .Some(hit) {
+                                ui.Reply.Send(.CanvasHit { piece: hit.piece, velocity: hit.velocity })
+                            } else {
+                                ui.Reply.Pass
+                            }
+                        }
+                        .Move => {
+                            let next_hover: Option<bloodykit.kit.DrumPiece> = if hit_test_drumkit_with_lift(ev.x, ev.y, hh_lift_snap) is .Some(hit) {
+                                .Some(hit.piece)
+                            } else {
+                                .None
+                            }
+                            if next_hover != hover_snap {
+                                ui.Reply.Send(.HoverPiece { piece: next_hover })
+                            } else {
+                                ui.Reply.Pass
+                            }
+                        }
+                        .Leave => {
+                            if hover_snap is .Some(_) {
+                                ui.Reply.Send(.HoverPiece { piece: .None })
+                            } else {
+                                ui.Reply.Pass
+                            }
+                        }
+                        _ => ui.Reply.Pass
+                    }
+                },
+            )
+
+            v.row("stage_footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.label_styled(stage_caption, muted_st)
+                v.label_styled(hh_caption, muted_st)
+            }
+        }
+
+        // 4. Compact 18-Piece Quick-Articulation Bar
+        v.col("pads", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            let row0: [bloodykit.kit.DrumPiece; 5] = [
+                .Kick, .SnareCenter, .SnareRimshot, .SnareGhost, .SnareSidestick,
+            ]
+            let row1: [bloodykit.kit.DrumPiece; 4] = [
+                .HhClosed, .HhHalfOpen, .HhOpen, .HhPedal,
+            ]
+            let row2: [bloodykit.kit.DrumPiece; 5] = [
+                .TomHigh, .TomMid, .TomFloor, .RideBow, .RideBell,
+            ]
+            let row3: [bloodykit.kit.DrumPiece; 4] = [
+                .Crash1, .Crash2, .China, .Splash,
+            ]
+            draw_pad_row(s, mut v, "pad_row_0", row0, pad_st, active_pad_st)
+            draw_pad_row(s, mut v, "pad_row_1", row1, pad_st, active_pad_st)
+            draw_pad_row(s, mut v, "pad_row_2", row2, pad_st, active_pad_st)
+            draw_pad_row(s, mut v, "pad_row_3", row3, pad_st, active_pad_st)
+        }
+
+        // 5. Compact Audio I/O Device & Channel Selector Panel
+        v.col("io_panel", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("in_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.label_styled("In:", muted_st)
+                v.button_styled("in_dev_prev", "<", ctrl_btn_st, .PrevInputDevice)
+                v.label_styled(in_name, value_st)
+                v.button_styled("in_dev_next", ">", ctrl_btn_st, .NextInputDevice)
+                v.button_styled("in_ch_prev", "<", ctrl_btn_st, .PrevInputChannel)
+                v.label_styled(ch_label, value_st)
+                v.button_styled("in_ch_next", ">", ctrl_btn_st, .NextInputChannel)
+                v.button_styled("refresh_devs", "Refresh Devices", ctrl_btn_st, .RefreshDevices)
+            }
+
+            v.row("out_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.label_styled("Out:", muted_st)
+                v.button_styled("out_dev_prev", "<", ctrl_btn_st, .PrevOutputDevice)
+                v.label_styled(out_name, value_st)
+                v.button_styled("out_dev_next", ">", ctrl_btn_st, .NextOutputDevice)
+            }
+
+            if !s.kit_load_error.is_empty() {
+                v.row("kit_err_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.label_styled(s.kit_load_error, err_st)
+                    v.button_styled("dismiss_kit_err", "Dismiss", ctrl_btn_st, .DismissKitError)
+                }
+            }
+
+            if !s.last_error.is_empty() {
+                v.row("audio_err_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.label_styled("Audio: ${s.last_error}", err_st)
+                    v.button_styled("dismiss_audio_err", "Dismiss", ctrl_btn_st, .DismissAudioError)
+                }
+            }
+        }
+    }
+}

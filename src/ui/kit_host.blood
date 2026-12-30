@@ -1,0 +1,222 @@
+namespace bloodykit.ui
+
+/// Formats a `KitError` into a concise user-facing message without exposing raw struct dumps
+/// or long absolute filesystem paths in the UI bar.
+pub fn format_kit_error(err: bloodykit.kit.KitError) -> str {
+    match err {
+        .IoFailed { path } => {
+            if path.ends_with("kit.json") {
+                "Kit error: missing or unreadable kit.json"
+            } else {
+                "Kit error: missing or unreadable sample file"
+            }
+        }
+        .InvalidJson { .. } => "Kit error: invalid kit.json format"
+        .UnsupportedSchemaVersion { version } => "Kit error: unsupported kit.json schema v$version"
+        .UnknownPiece { name } => "Kit error: unknown piece '$name' in kit.json"
+        .InvalidLayer { piece, .. } => "Kit error: invalid velocity layer for '$piece'"
+        .InvalidSamplePath { .. } => "Kit error: invalid sample path in kit.json"
+        .DecodeFailed { .. } => "Kit error: unsupported or corrupt WAV/FLAC sample"
+    }
+}
+
+/// Request sent from the UI thread to the background kit-loader worker task.
+@derive(Eq, Show)
+pub enum KitLoadRequest {
+    LoadDir { req_id: u64, dir: str }
+    ResetBuiltin { req_id: u64 }
+    Shutdown
+}
+
+/// Result returned from the background kit-loader worker task back to the UI thread.
+pub enum KitLoadResult {
+    Loaded {
+        req_id: u64
+        kit: bloodykit.kit.DrumKit
+        dir: str
+        is_custom: bool
+    }
+    Failed {
+        req_id: u64
+        error_msg: str
+    }
+}
+
+/// Dedicated background worker task that runs `load_kit_dir` and `DrumKit.builtin_synth`
+/// completely off the UI and audio threads, sleeping cleanly between requests until `.Shutdown`.
+pub fn run_kit_loader_worker(
+    req_ch: std.sync.Channel<KitLoadRequest>,
+    res_ch: std.sync.Channel<KitLoadResult>,
+) needs { std.sys.Fs } {
+    loop {
+        let req = try {
+            req_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        match move req {
+            .Shutdown => break
+            .LoadDir { req_id, dir } => {
+                let res = try {
+                    let loaded = bloodykit.kit.load_kit_dir(dir)?
+                    KitLoadResult.Loaded {
+                        req_id,
+                        kit: move loaded,
+                        dir: dir.clone(),
+                        is_custom: true,
+                    }
+                } catch {
+                    e => KitLoadResult.Failed {
+                        req_id,
+                        error_msg: format_kit_error(e),
+                    }
+                }
+                if res_ch.send(move res) is .Err(_) {
+                    break
+                }
+            }
+            .ResetBuiltin { req_id } => {
+                let synth = bloodykit.kit.DrumKit.builtin_synth()
+                let res = KitLoadResult.Loaded {
+                    req_id,
+                    kit: move synth,
+                    dir: "",
+                    is_custom: false,
+                }
+                if res_ch.send(move res) is .Err(_) {
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Queues an asynchronous custom kit load on the background loader worker without blocking the UI.
+pub fn request_load_kit_dir(
+    mut s: UiState,
+    dir: str,
+    req_ch: std.sync.Channel<KitLoadRequest>,
+) -> bool {
+    if dir.is_empty() {
+        s.kit_load_error = "Kit error: folder path is empty"
+        return false
+    }
+    let next_id = s.kit_load_seq + 1
+    match req_ch.try_send(.LoadDir { req_id: next_id, dir: dir.clone() }) {
+        .Ok(_) => {
+            s.kit_load_seq = next_id
+            s.kit_loading = true
+            s.kit_load_error = ""
+            true
+        }
+        .Err(_) => {
+            s.kit_load_error = "Kit loader busy; wait for current load"
+            false
+        }
+    }
+}
+
+/// Queues an asynchronous built-in synth kit reset on the background loader worker.
+pub fn request_reset_builtin_kit(
+    mut s: UiState,
+    req_ch: std.sync.Channel<KitLoadRequest>,
+) -> bool {
+    let next_id = s.kit_load_seq + 1
+    match req_ch.try_send(.ResetBuiltin { req_id: next_id }) {
+        .Ok(_) => {
+            s.kit_load_seq = next_id
+            s.kit_loading = true
+            s.kit_load_error = ""
+            true
+        }
+        .Err(_) => {
+            s.kit_load_error = "Kit loader busy; wait for current load"
+            false
+        }
+    }
+}
+
+/// Opens the native folder picker via `ui.desktop.open_files` on the UI thread (required by
+/// macOS `NSOpenPanel`), then dispatches disk I/O and WAV/FLAC decoding asynchronously onto
+/// `req_ch` so the UI event loop and capture drain never stall.
+pub fn browse_and_request_kit(
+    mut s: UiState,
+    req_ch: std.sync.Channel<KitLoadRequest>,
+) -> bool needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Select BloodyKit Drum Kit Folder"),
+        prompt: .Some("Load Kit"),
+        directory: if s.kit_dir.is_empty() { .None } else { .Some(s.kit_dir.clone()) },
+        can_choose_files: false,
+        can_choose_directories: true,
+        allows_multiple: false,
+        allowed_extensions: [],
+    }
+    let picked = try {
+        ui.desktop.open_files(opts)?
+    } catch {
+        ui.desktop.Error.Unsupported => {
+            s.kit_load_error = "Kit error: folder picker unsupported on this platform"
+            return false
+        }
+        ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.Failed { .. } => {
+            s.kit_load_error = "Kit error: folder picker unavailable"
+            return false
+        }
+    }
+    if picked is .Some(paths) && !paths.is_empty() {
+        return request_load_kit_dir(mut s, paths[0], req_ch)
+    }
+    false
+}
+
+/// Drains `kit_retire` on the UI thread (freeing displaced sample buffers off the audio thread)
+/// and forwards any completed `KitLoadResult`s into `kit_swap`.
+/// Returns `true` if a loaded kit was handed off to the audio thread or a load error settled.
+pub fn poll_kit_load_results(
+    mut s: UiState,
+    res_ch: std.sync.Channel<KitLoadResult>,
+    kit_swap: std.sync.Channel<bloodykit.kit.DrumKit>,
+    kit_retire: std.sync.Channel<bloodykit.kit.DrumKit>,
+) -> bool {
+    // Always retire displaced kits on the UI thread before enqueueing any new swap (B1).
+    while kit_retire.try_recv() is .Ok(_old_kit) {}
+
+    let handled = false
+    while res_ch.try_recv() is .Ok(result) {
+        match move result {
+            .Loaded { req_id, kit, dir, is_custom } => {
+                if req_id < s.kit_load_seq {
+                    // Superseded by a newer load request; drop stale kit safely on UI thread.
+                    continue
+                }
+                while kit_retire.try_recv() is .Ok(_old_kit) {}
+                let next_name = kit.name.clone()
+                match kit_swap.try_send(move kit) {
+                    .Ok(_) => {
+                        s.kit_name = next_name
+                        s.kit_dir = dir
+                        s.kit_is_custom = is_custom
+                        s.kit_loading = false
+                        s.kit_load_error = ""
+                        handled = true
+                    }
+                    .Err(_) => {
+                        s.kit_loading = false
+                        s.kit_load_error = "Audio engine busy; retry loading kit"
+                        handled = true
+                    }
+                }
+            }
+            .Failed { req_id, error_msg } => {
+                if req_id < s.kit_load_seq {
+                    continue
+                }
+                s.kit_loading = false
+                s.kit_load_error = error_msg
+                handled = true
+            }
+        }
+    }
+    handled
+}

@@ -1,0 +1,873 @@
+namespace bloodykit.arranger
+
+test "Generator produces valid chronological grooves, fills, and lifts across all 6 genres, 3 meters, and straight/shuffle" {
+    let piece_seen: Vec<bool> = Vec.filled(bloodykit.kit.PIECE_COUNT, false)
+    let feels: [bloodykit.music.FeelKind; 2] = [.Straight, .Shuffle]
+    let intensities: [SectionIntensity; 3] = [.Low, .Medium, .High]
+    let total_bars: u64 = 0
+
+    for genre in ALL_GENRE_STYLES {
+        for ts in bloodykit.music.ALL_TIME_SIGNATURES {
+            let bar_beats = ts.beats_per_bar().to_f32()
+            for feel in feels {
+                let sw: f32 = if feel == .Shuffle { 0.66 } else { 0.50 }
+                for lvl in intensities {
+                    // Groove bar (bar 0 / bar 1) and periodic fill bar (bar 3 & bar 7)
+                    let bars: [u64; 3] = [0, 1, 7]
+                    for bi in bars {
+                        let is_fill = is_periodic_fill_bar(bi)
+                        let pat = generate_bar_pattern(BarGenSpec {
+                            style: genre,
+                            time_sig: ts,
+                            feel,
+                            swing_ratio: sw,
+                            intensity: lvl,
+                            bar_index: bi,
+                            is_fill,
+                            is_section_lift: lvl == .High && bi == 0,
+                            after_fill: bi == 0,
+                        })
+                        assert pat.validate()
+                        assert pat.style == genre
+                        assert pat.time_sig == ts
+                        assert pat.is_fill == is_fill
+                        assert !pat.hits.is_empty()
+
+                        let prev_pos: f32 = -1.0
+                        for h in pat.hits {
+                            assert h.beat_pos >= 0.0 && h.beat_pos < bar_beats
+                            assert h.beat_pos >= prev_pos
+                            assert h.velocity >= MIN_HIT_VELOCITY && h.velocity <= MAX_HIT_VELOCITY
+                            prev_pos = h.beat_pos
+                            piece_seen[h.piece.index()] = true
+                        }
+                        total_bars += 1
+                    }
+                }
+            }
+        }
+    }
+
+    assert total_bars == 6 * 3 * 2 * 3 * 3
+
+    // Across the full genre/intensity/fill repertoire, every single one of the 18 DrumPieces is used!
+    for i in 0u64..bloodykit.kit.PIECE_COUNT {
+        assert piece_seen[i]
+    }
+
+    // Dynamic section lift check: High lift bar adds downbeat crash and higher peak energy than Low bar
+    let low_rock = generate_bar_pattern(BarGenSpec {
+        style: .Rock,
+        time_sig: .FourFour,
+        feel: .Straight,
+        intensity: .Low,
+        bar_index: 1,
+    })
+    let lift_rock = generate_bar_pattern(BarGenSpec {
+        style: .Rock,
+        time_sig: .FourFour,
+        feel: .Straight,
+        intensity: .High,
+        bar_index: 2,
+        is_section_lift: true,
+    })
+    assert lift_rock.hits.len() > low_rock.hits.len()
+    let has_crash = false
+    for h in lift_rock.hits {
+        if h.beat_pos == 0.0 && (h.piece == .Crash1 || h.piece == .Crash2) {
+            has_crash = true
+        }
+    }
+    assert has_crash
+
+    // Post-fill resolution adds downbeat crash on the following bar
+    let post_fill = generate_bar_pattern(BarGenSpec {
+        style: .Pop,
+        time_sig: .ThreeFour,
+        feel: .Straight,
+        intensity: .Medium,
+        bar_index: 4,
+        after_fill: true,
+    })
+    let post_crash = false
+    for h in post_fill.hits {
+        if h.beat_pos == 0.0 && (h.piece == .Crash1 || h.piece == .Crash2) {
+            post_crash = true
+        }
+    }
+    assert post_crash
+}
+
+test "Humanizer is deterministic, strictly bounded by role, and clamps velocities to [0.05, 1.0]" {
+    let h1 = Humanizer.new(0x1234_5678_9ABC_DEF0u64)
+    let h2 = Humanizer.new(0x1234_5678_9ABC_DEF0u64)
+    let h3 = Humanizer.new(0xFEDC_BA98_7654_3210u64)
+
+    let tight_downbeat = PatternHit { beat_pos: 0.0, piece: .Kick, velocity: 0.95, accent: true, ghost: false }
+    let tight_backbeat = PatternHit { beat_pos: 1.0, piece: .SnareCenter, velocity: 0.90, accent: true, ghost: false }
+    let loose_ghost = PatternHit { beat_pos: 1.75, piece: .SnareGhost, velocity: 0.06, accent: false, ghost: true }
+    let loose_crash = PatternHit { beat_pos: 2.5, piece: .Crash1, velocity: 0.99, accent: false, ghost: false }
+
+    let max_tight_samples = std.f64.ceil((MAX_TIMING_TIGHT_MS.to_f64() * 48000.0) / 1000.0).to_i64() + 1
+    let max_loose_samples = std.f64.ceil((MAX_TIMING_LOOSE_MS.to_f64() * 48000.0) / 1000.0).to_i64() + 1
+
+    let saw_variation = false
+    let saw_seed_diff = false
+    for bar in 0u64..32 {
+        let a = h1.apply(bar, 0, tight_downbeat, 48000.0)
+        let b = h2.apply(bar, 0, tight_downbeat, 48000.0)
+        let c = h3.apply(bar, 0, tight_downbeat, 48000.0)
+        assert a == b
+        if a != c { saw_seed_diff = true }
+        // Beat 0.0 downbeat must never go negative before bar start
+        assert a.timing_offset_samples >= 0 && a.timing_offset_samples <= max_tight_samples
+        assert a.velocity >= MIN_HIT_VELOCITY && a.velocity <= MAX_HIT_VELOCITY
+
+        let bb = h1.apply(bar, 1, tight_backbeat, 48000.0)
+        assert bb.timing_offset_samples.abs() <= max_tight_samples
+        assert (bb.velocity - tight_backbeat.velocity).abs() <= MAX_VEL_DELTA_TIGHT + 0.0001
+        if bb.timing_offset_samples != 0 { saw_variation = true }
+
+        let gh = h1.apply(bar, 2, loose_ghost, 48000.0)
+        assert gh.timing_offset_samples.abs() <= max_loose_samples
+        assert gh.velocity >= MIN_HIT_VELOCITY && gh.velocity <= MAX_HIT_VELOCITY
+
+        let cr = h1.apply(bar, 3, loose_crash, 48000.0)
+        assert cr.timing_offset_samples.abs() <= max_loose_samples
+        assert cr.velocity >= MIN_HIT_VELOCITY && cr.velocity <= MAX_HIT_VELOCITY
+    }
+    assert saw_variation
+    assert saw_seed_diff
+}
+
+
+// ============================================================================
+// ADR 0002 Phase 3: Immutable Phrase Composer Tests
+// ============================================================================
+
+priv fn make_dummy_take(meter: bloodykit.music.TimeSignature, bpm: f32) -> bloodykit.dsp.RiffTake {
+    let period = (bloodykit.dsp.DSP_SAMPLE_RATE_F64 * 60.0) / bpm.to_f64()
+    let pulse_period = if meter == .SixEight { period / 3.0 } else { period }
+    let bar1_len = (meter.beats_per_bar().to_f64() * pulse_period).round().to_u64()
+    let take_len = bar1_len * 2
+    bloodykit.dsp.RiffTake {
+        request_id: 7,
+        meter,
+        bpm,
+        beat_period_samples: period,
+        fixed_grid_origin: 96000,
+        bar1_capture_sample: 96640,
+        bar3_capture_sample: 96640 + take_len,
+        bar1_len,
+        sample_rate: bloodykit.dsp.DSP_SAMPLE_RATE,
+        samples: Vec.filled(1024, 0.0f32),
+    }
+}
+
+priv fn avg_phrase_velocity(p: ComposedPhrase) -> f32 {
+    if p.hits.is_empty() { return 0.0 }
+    let sum: f32 = 0.0
+    for h in p.hits { sum += h.velocity }
+    sum / p.hits.len().to_f32()
+}
+
+priv fn count_phrase_piece(p: ComposedPhrase, piece: bloodykit.kit.DrumPiece) -> u64 {
+    let n: u64 = 0
+    for h in p.hits {
+        if h.piece == piece { n += 1 }
+    }
+    n
+}
+
+priv fn has_kick_near(p: ComposedPhrase, bar_index: u64, beat_pos: f32) -> bool {
+    for h in p.hits {
+        if h.bar_index == bar_index && h.piece == .Kick && (h.beat_pos - beat_pos).abs() <= 0.06 {
+            return true
+        }
+    }
+    false
+}
+
+test "compose_phrase generates valid, deterministic 4-bar and 8-bar phrases with lift and end fill across all meters" {
+    assert PhraseLength.default() == .FourBars
+    let meters: [bloodykit.music.TimeSignature; 3] = [.FourFour, .ThreeFour, .SixEight]
+    let bpms: [f32; 3] = [118.0, 108.0, 90.0]
+
+    for m_idx in 0u64..3 {
+        let meter = meters[m_idx]
+        let bpm = bpms[m_idx]
+        let take = make_dummy_take(meter, bpm)
+        let slots = bloodykit.dsp.riff_slots_per_bar(meter, .Straight)
+        let b1: Vec<f32> = Vec.filled(slots, 0.1f32)
+        let b2: Vec<f32> = Vec.filled(slots, 0.1f32)
+        b1[0] = 1.0
+        b2[0] = 0.9
+        let analysis = bloodykit.dsp.RiffAnalysis {
+            request_id: take.request_id,
+            meter,
+            bpm,
+            beat_period_samples: take.beat_period_samples,
+            feel: .Straight,
+            swing_ratio: 0.50,
+            energy: 0.58,
+            brightness: 0.52,
+            palm_mute_density: 0.25,
+            slots_per_bar: slots,
+            bar1_accents: b1,
+            bar2_accents: b2,
+        }
+
+        let p4 = compose_phrase(take, analysis, .FourBars, .Auto, Humanizer.new())
+        let p4_repeat = compose_phrase(take, analysis, .FourBars, .Auto, Humanizer.new())
+        let p8 = compose_phrase(take, analysis, .EightBars, .Auto, Humanizer.new())
+
+        assert p4.validate()
+        assert p8.validate()
+        assert p4 == p4_repeat // Pre-baked humanization is 100% deterministic
+        assert p4.bar_count == 4 && p8.bar_count == 8
+        assert p4.request_id == 7 && p8.request_id == 7
+        assert p4.fixed_grid_origin == 96000 && p8.fixed_grid_origin == 96000
+        assert p8.hits.len() > p4.hits.len()
+
+        // Verify planned fill hits exist on the final bar of both 4-bar (bar 3) and 8-bar (bar 7) phrases.
+        let p4_fill_hits: u64 = 0
+        for h in p4.hits {
+            if h.bar_index == 3 && h.is_fill { p4_fill_hits += 1 }
+        }
+        assert p4_fill_hits > 0
+
+        let p8_fill_hits: u64 = 0
+        for h in p8.hits {
+            if h.bar_index == 7 && h.is_fill { p8_fill_hits += 1 }
+        }
+        assert p8_fill_hits > 0
+    }
+}
+
+test "compose_phrase shapes dynamics from energy, cymbals from brightness, and kicks from accents and palm-mutes" {
+    let take = make_dummy_take(.FourFour, 120.0)
+
+    // 1. Energy -> dynamics
+    let b1_a: Vec<f32> = Vec.filled(16, 0.1f32)
+    let b2_a: Vec<f32> = Vec.filled(16, 0.1f32)
+    let low_e = bloodykit.dsp.RiffAnalysis {
+        request_id: 7, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        feel: .Straight, swing_ratio: 0.50, energy: 0.22, brightness: 0.50,
+        palm_mute_density: 0.0, slots_per_bar: 16, bar1_accents: b1_a.slice(0, 16), bar2_accents: b2_a.slice(0, 16),
+    }
+    let high_e = bloodykit.dsp.RiffAnalysis {
+        request_id: 7, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        feel: .Straight, swing_ratio: 0.50, energy: 0.88, brightness: 0.50,
+        palm_mute_density: 0.0, slots_per_bar: 16, bar1_accents: b1_a.slice(0, 16), bar2_accents: b2_a.slice(0, 16),
+    }
+    let p_low_e = compose_phrase(take, low_e, .FourBars, .Rock, Humanizer.new())
+    let p_high_e = compose_phrase(take, high_e, .FourBars, .Rock, Humanizer.new())
+    assert p_low_e.validate() && p_high_e.validate()
+    assert avg_phrase_velocity(p_high_e) > avg_phrase_velocity(p_low_e) + 0.15
+
+    // 2. Brightness -> cymbal choice (dark favors HhClosed; bright shifts to HhHalfOpen / HhOpen / RideBell)
+    let dark_an = bloodykit.dsp.RiffAnalysis {
+        request_id: 7, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        feel: .Straight, swing_ratio: 0.50, energy: 0.55, brightness: 0.20,
+        palm_mute_density: 0.0, slots_per_bar: 16, bar1_accents: b1_a.slice(0, 16), bar2_accents: b2_a.slice(0, 16),
+    }
+    let bright_an = bloodykit.dsp.RiffAnalysis {
+        request_id: 7, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        feel: .Straight, swing_ratio: 0.50, energy: 0.55, brightness: 0.85,
+        palm_mute_density: 0.0, slots_per_bar: 16, bar1_accents: b1_a.slice(0, 16), bar2_accents: b2_a.slice(0, 16),
+    }
+    let p_dark = compose_phrase(take, dark_an, .FourBars, .Rock, Humanizer.new())
+    let p_bright = compose_phrase(take, bright_an, .FourBars, .Rock, Humanizer.new())
+    assert p_dark.validate() && p_bright.validate()
+    assert count_phrase_piece(p_dark, .HhClosed) > count_phrase_piece(p_bright, .HhClosed)
+    let bright_open = count_phrase_piece(p_bright, .HhHalfOpen) + count_phrase_piece(p_bright, .HhOpen) + count_phrase_piece(p_bright, .RideBell)
+    let dark_open = count_phrase_piece(p_dark, .HhHalfOpen) + count_phrase_piece(p_dark, .HhOpen) + count_phrase_piece(p_dark, .RideBell)
+    assert bright_open > dark_open
+
+    // 3. Separate Bar 1 / Bar 2 riff accents + palm-mute density -> kick alignment & density
+    let bar1_acc: Vec<f32> = Vec.filled(16, 0.0f32)
+    let bar2_acc: Vec<f32> = Vec.filled(16, 0.0f32)
+    bar1_acc[0] = 1.0
+    bar1_acc[6] = 0.90  // beat 1.50 (Bar 1 only)
+    bar1_acc[14] = 0.85 // beat 3.50 (Bar 1 only)
+    bar2_acc[0] = 1.0
+    bar2_acc[2] = 0.90  // beat 0.50 (Bar 2 only)
+    bar2_acc[10] = 0.85 // beat 2.50 (Bar 2 only)
+
+    let low_pm = bloodykit.dsp.RiffAnalysis {
+        request_id: 7, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        feel: .Straight, swing_ratio: 0.50, energy: 0.55, brightness: 0.50,
+        palm_mute_density: 0.0, slots_per_bar: 16, bar1_accents: bar1_acc.slice(0, 16), bar2_accents: bar2_acc.slice(0, 16),
+    }
+    let high_pm = bloodykit.dsp.RiffAnalysis {
+        request_id: 7, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        feel: .Straight, swing_ratio: 0.50, energy: 0.55, brightness: 0.50,
+        palm_mute_density: 0.90, slots_per_bar: 16, bar1_accents: bar1_acc.slice(0, 16), bar2_accents: bar2_acc.slice(0, 16),
+    }
+    // Add moderate secondary accents at 0.50 intensity that only high palm-mute density activates.
+    high_pm.bar1_accents[3] = 0.50  // beat 0.75
+    high_pm.bar1_accents[11] = 0.50 // beat 2.75
+    high_pm.bar2_accents[3] = 0.50
+    high_pm.bar2_accents[11] = 0.50
+    low_pm.bar1_accents[3] = 0.50
+    low_pm.bar1_accents[11] = 0.50
+    low_pm.bar2_accents[3] = 0.50
+    low_pm.bar2_accents[11] = 0.50
+
+    let p_low_pm = compose_phrase(take, low_pm, .FourBars, .Rock, Humanizer.new())
+    let p_high_pm = compose_phrase(take, high_pm, .FourBars, .Rock, Humanizer.new())
+    assert p_low_pm.validate() && p_high_pm.validate()
+    // Bar 0 (even) aligns kick to Bar 1 accent at 1.50; Bar 1 (odd) aligns kick to Bar 2 accent at 0.50.
+    assert has_kick_near(p_low_pm, 0, 1.50)
+    assert has_kick_near(p_low_pm, 1, 0.50)
+    assert count_phrase_piece(p_high_pm, .Kick) > count_phrase_piece(p_low_pm, .Kick)
+
+    // 4. Shuffle feel shapes timekeeping offbeat positions
+    let shuf_b1: Vec<f32> = Vec.filled(12, 0.1f32)
+    let shuf_b2: Vec<f32> = Vec.filled(12, 0.1f32)
+    let shuf_an = bloodykit.dsp.RiffAnalysis {
+        request_id: 7, meter: .FourFour, bpm: 100.0, beat_period_samples: 28800.0,
+        feel: .Shuffle, swing_ratio: 0.667, energy: 0.55, brightness: 0.45,
+        palm_mute_density: 0.0, slots_per_bar: 12, bar1_accents: shuf_b1, bar2_accents: shuf_b2,
+    }
+    let p_shuf = compose_phrase(make_dummy_take(.FourFour, 100.0), shuf_an, .FourBars, .Blues, Humanizer.new())
+    assert p_shuf.validate()
+    assert p_shuf.feel == .Shuffle
+    let has_swung_hat = false
+    for h in p_shuf.hits {
+        if h.bar_index == 0 && (h.beat_pos - 0.667).abs() < 0.02 {
+            has_swung_hat = true
+        }
+    }
+    assert has_swung_hat
+}
+
+test "compose_phrase_from_take runs end-to-end from a 6/8 dotted-quarter RiffTake" {
+    // 6/8 at 90 BPM dotted-quarter -> period = 32000, bar = 64000, 2 bars = 128000
+    let buf: Vec<f32> = Vec.filled(128000, 0.0f32)
+    for p in 0u64..12 {
+        let start = (p.to_f64() * (32000.0 / 3.0)).round().to_u64()
+        let end = std.num.min(start + 2400, buf.len())
+        let amp: f32 = if p % 3 == 0 { 0.65 } else { 0.25 }
+        for i in start..end {
+            let t = (i - start).to_f32() / bloodykit.dsp.DSP_SAMPLE_RATE_F32
+            let env = std.f32.exp(-t / 0.04)
+            buf[i] = amp * env * std.f32.sin(std.f32.TAU * 165.0 * t)
+        }
+    }
+    let take = bloodykit.dsp.RiffTake {
+        request_id: 99,
+        meter: .SixEight,
+        bpm: 90.0,
+        beat_period_samples: 32000.0,
+        fixed_grid_origin: 48000,
+        bar1_capture_sample: 48640,
+        bar3_capture_sample: 48640 + 128000,
+        bar1_len: 64000,
+        sample_rate: bloodykit.dsp.DSP_SAMPLE_RATE,
+        samples: buf,
+    }
+    let p4 = compose_phrase_from_take(take, .FourBars, .Auto)
+    let p8 = compose_phrase_from_take(take, .EightBars, .Auto)
+    assert p4.validate() && p8.validate()
+    assert p4.meter == .SixEight && p4.bpm == 90.0 && p4.request_id == 99
+    assert p8.bar_count == 8 && p8.hits.len() > p4.hits.len()
+}
+
+// ============================================================================
+// ADR 0002 Phase 4: Fixed Playback, Bar-Boundary Replacement & Worker Tests
+// ============================================================================
+
+priv fn make_simple_phrase(
+    request_id: u64,
+    meter: bloodykit.music.TimeSignature,
+    bpm: f32,
+    bar_count: u64,
+    fixed_grid_origin: u64,
+    downbeat_piece: bloodykit.kit.DrumPiece,
+    mid_piece: bloodykit.kit.DrumPiece,
+) -> ComposedPhrase {
+    let period = (bloodykit.dsp.DSP_SAMPLE_RATE_F64 * 60.0) / bpm.to_f64()
+    let hits: Vec<PhraseHit> = Vec.with_capacity(bar_count * 2)
+    let mid_beat: f32 = match meter {
+        .FourFour => 2.0
+        .ThreeFour => 1.0
+        .SixEight => 3.0
+    }
+    for b in 0u64..bar_count {
+        hits.push(PhraseHit {
+            bar_index: b,
+            beat_pos: 0.0,
+            timing_offset_samples: 0,
+            piece: downbeat_piece,
+            velocity: 0.88,
+            accent: true,
+        })
+        hits.push(PhraseHit {
+            bar_index: b,
+            beat_pos: mid_beat,
+            timing_offset_samples: 0,
+            piece: mid_piece,
+            velocity: 0.78,
+        })
+    }
+    ComposedPhrase {
+        request_id,
+        meter,
+        bpm,
+        beat_period_samples: period,
+        fixed_grid_origin,
+        bar_count,
+        style: .Rock,
+        feel: .Straight,
+        swing_ratio: 0.50,
+        base_intensity: .Medium,
+        hits,
+    }
+}
+
+test "RiffLoopScheduler maintains zero drift over 120 bars and never auto-stops on silence" {
+    // 6/8 at fractional 113 BPM dotted-quarter, 4-bar phrase
+    let phrase = make_simple_phrase(1, .SixEight, 113.0, 4, 48000, .Kick, .SnareCenter)
+    assert phrase.validate()
+    let period = phrase.beat_period_samples
+    let pulse_period = period / 3.0
+    let bar_len_f = 6.0 * pulse_period
+
+    let sched = RiffLoopScheduler.new()
+    let ring = bloodykit.audio_io.HitEventRing.new(512)
+    assert sched.on_listen(1, .SixEight, .FourBars, .Auto)
+    assert sched.accept_take_for_compose(1, 1)
+    assert sched.on_composed_phrase(1, 1, move phrase)
+
+    // Initial start at render_head = 48000 -> lands on Bar 3 of click grid (origin + 2*bar).
+    let expected_origin = 48000 + (2.0 * bar_len_f).round().to_u64()
+    let _ = sched.dispatch(48000, 1024, ring)
+    assert sched.active_origin == expected_origin
+
+    // Advance across 120 full bars (30 phrase wraps) with ZERO guitar input / total silence.
+    let total_bars_target: u64 = 120
+    let end_sample = expected_origin + (total_bars_target.to_f64() * bar_len_f).round().to_u64() + 1024
+    let render_head = expected_origin
+    let downbeats_seen: u64 = 0
+    while render_head < end_sample {
+        let _ = sched.dispatch(render_head, 1024, ring)
+        while ring.try_pop() is .Some(ev) {
+            if ev.piece == .Kick {
+                let expected = expected_origin + (downbeats_seen.to_f64() * bar_len_f).round().to_u64()
+                assert ev.sample_offset == expected
+                downbeats_seen += 1
+            }
+        }
+        render_head += 1024
+    }
+    assert downbeats_seen >= 120
+    assert sched.active_phrase.is_some() // Still playing after 120 bars of silence!
+
+    // Explicit Stop halts playback and invalidates queued hits.
+    sched.on_stop(ring)
+    assert sched.active_phrase is .None
+    assert sched.snapshot().active_stage == .Idle
+}
+
+test "RiffLoopScheduler initial start lands on exact click-grid downbeat respecting render frontier" {
+    let phrase = make_simple_phrase(1, .FourFour, 120.0, 4, 10000, .Kick, .SnareCenter)
+    let sched = RiffLoopScheduler.new()
+    let ring = bloodykit.audio_io.HitEventRing.new(64)
+    // Click grid: Bar 1 = 10000, Bar 2 = 106000, Bar 3 = 202000, Bar 4 = 298000.
+    // Reserve renderer past Bar 3 downbeat (frontier = 202128 > 202000).
+    let _ = ring.reserve_render_block(202128)
+    assert sched.on_listen(1, .FourFour, .FourBars, .Auto)
+    assert sched.accept_take_for_compose(1, 1)
+    assert sched.on_composed_phrase(1, 1, move phrase)
+    let _ = sched.dispatch(202000, 1024, ring)
+    // Must advance cleanly to Bar 4 downbeat = 298000 (>= frontier 202128).
+    assert sched.active_origin == 298000
+}
+
+test "RiffLoopScheduler replaces active loop cleanly at bar boundary across different BPM, meter, and length" {
+    let ui_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let ring = bloodykit.audio_io.HitEventRing.new(256)
+    let telemetry = bloodykit.audio_io.TelemetryRing.new(256)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+
+    let sched = RiffLoopScheduler.new()
+    // Active loop: 4/4 at 120 BPM (bar = 96000), 4 bars, Kick on 1 & Snare on 3.
+    let p1 = make_simple_phrase(1, .FourFour, 120.0, 4, 0, .Kick, .SnareCenter)
+    assert sched.on_listen(1, .FourFour, .FourBars, .Auto)
+    assert sched.accept_take_for_compose(1, 1)
+    assert sched.on_composed_phrase(1, 1, move p1)
+
+    // Start at click-grid Bar 3 = 192000.
+    sampler.sample_clock = 192000
+    let _ = sched.dispatch(192000, 512, ring)
+    assert sched.active_origin == 192000
+
+    // Stage re-Listen replacement: 6/8 at 90 BPM dotted-quarter (bar = 64000), 8 bars, China on 1 & RideBell on 4.
+    let p2 = make_simple_phrase(2, .SixEight, 90.0, 8, 200000, .China, .RideBell)
+    assert sched.on_listen(2, .SixEight, .EightBars, .Auto)
+    assert sched.accept_take_for_compose(2, 1)
+    assert sched.on_composed_phrase(2, 1, move p2)
+
+    // Render from 192000 across Bar 1 [192000, 288000) -> replacement cut at exact 288000 ->
+    // new 6/8 Bar 1 [288000, 352000) and Bar 2 downbeat at 352000!
+    let cut_sample: u64 = 288000
+    while sampler.sample_clock < 353000 {
+        let _ = sched.dispatch(sampler.sample_clock, 512, ring)
+        let _ = bloodykit.audio_io.render_block_with_rings(
+            mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128,
+        )
+    }
+
+    assert sched.active_origin == cut_sample
+    let snap = sched.snapshot()
+    assert snap.active_stage == .Playing
+    assert snap.active_meter == .SixEight
+    assert snap.active_bar_count == 8
+    assert (snap.active_bpm - 90.0).abs() < 0.01
+
+    let saw_old_kick = false
+    let saw_old_snare = false
+    let saw_new_downbeat = false
+    let saw_new_mid = false
+    let saw_new_bar2 = false
+    while telemetry.try_pop() is .Some(t) {
+        if t.sample_time < cut_sample {
+            // Only old track hits before cut_sample
+            assert t.piece == .Kick || t.piece == .SnareCenter
+            if t.piece == .Kick && t.sample_time == 192000 { saw_old_kick = true }
+            if t.piece == .SnareCenter && t.sample_time == 240000 { saw_old_snare = true }
+        } else {
+            // ZERO old track hits at or after cut_sample!
+            assert t.piece == .China || t.piece == .RideBell
+            if t.piece == .China && t.sample_time == cut_sample { saw_new_downbeat = true }
+            if t.piece == .RideBell && t.sample_time == cut_sample + 32000 { saw_new_mid = true }
+            if t.piece == .China && t.sample_time == cut_sample + 64000 { saw_new_bar2 = true }
+        }
+    }
+    assert saw_old_kick && saw_old_snare && saw_new_downbeat && saw_new_mid && saw_new_bar2
+}
+
+test "RiffLoopScheduler defers cleanly to the next bar end when renderer reserves through a candidate boundary" {
+    let ui_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let ring = bloodykit.audio_io.HitEventRing.new(256)
+    let telemetry = bloodykit.audio_io.TelemetryRing.new(256)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+
+    let sched = RiffLoopScheduler.new()
+    let p1 = make_simple_phrase(1, .FourFour, 120.0, 4, 0, .Kick, .SnareCenter)
+    assert sched.on_listen(1, .FourFour, .FourBars, .Auto)
+    assert sched.accept_take_for_compose(1, 1)
+    assert sched.on_composed_phrase(1, 1, move p1)
+
+    // Start at Bar 3 = 192000; Bar ends are 288000, 384000, ...
+    sampler.sample_clock = 192000
+    let _ = sched.dispatch(192000, 512, ring)
+    assert sched.active_origin == 192000
+
+    // Render up to 287936, then renderer reserves [287936, 288064) crossing the 288000 boundary!
+    while sampler.sample_clock < 287936 {
+        let _ = sched.dispatch(sampler.sample_clock, 512, ring)
+        let _ = bloodykit.audio_io.render_block_with_rings(
+            mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128,
+        )
+    }
+    // Simulate renderer reserving through 288000 before replacement arrives.
+    let _ = ring.reserve_render_block(288064)
+
+    let p2 = make_simple_phrase(2, .ThreeFour, 135.0, 4, 200000, .China, .RideBell)
+    assert sched.on_listen(2, .ThreeFour, .FourBars, .Auto)
+    assert sched.accept_take_for_compose(2, 1)
+    assert sched.on_composed_phrase(2, 1, move p2)
+
+    // Dispatch at 287936: 288000 is already reserved (< frontier 288064), so replacement MUST
+    // defer to the next active bar end at 384000!
+    let _ = sched.dispatch(sampler.sample_clock, 512, ring)
+    assert sched.pending_stage == .WaitingForBoundary
+    assert sched.pending_cut_sample == .Some(384000)
+
+    while sampler.sample_clock < 385000 {
+        let _ = sched.dispatch(sampler.sample_clock, 512, ring)
+        let _ = bloodykit.audio_io.render_block_with_rings(
+            mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128,
+        )
+    }
+
+    assert sched.active_origin == 384000
+    assert sched.snapshot().active_meter == .ThreeFour
+    let saw_deferred_old_bar_kick = false
+    let saw_deferred_old_bar_snare = false
+    let saw_new_china_at_384000 = false
+    while telemetry.try_pop() is .Some(t) {
+        if t.sample_time == 288000 && t.piece == .Kick { saw_deferred_old_bar_kick = true }
+        if t.sample_time == 336000 && t.piece == .SnareCenter { saw_deferred_old_bar_snare = true }
+        if t.sample_time == 384000 && t.piece == .China { saw_new_china_at_384000 = true }
+        if t.sample_time >= 384000 {
+            assert t.piece == .China || t.piece == .RideBell
+        }
+    }
+    assert saw_deferred_old_bar_kick && saw_deferred_old_bar_snare && saw_new_china_at_384000
+}
+
+test "RiffLoopScheduler rejects stale composition replies after Stop, new Listen, or octave rearm while keeping active loop playing" {
+    let sched = RiffLoopScheduler.new()
+    let ring = bloodykit.audio_io.HitEventRing.new(64)
+    let p1 = make_simple_phrase(1, .FourFour, 120.0, 4, 0, .Kick, .SnareCenter)
+    assert sched.on_listen(1, .FourFour, .FourBars, .Auto)
+    assert sched.accept_take_for_compose(1, 1)
+    assert sched.on_composed_phrase(1, 1, move p1)
+    let _ = sched.dispatch(0, 512, ring)
+    assert sched.active_phrase_gen == 1
+
+    // 1. Failed pending attempt leaves active loop playing undisturbed.
+    assert sched.on_listen(2, .ThreeFour, .FourBars, .Auto)
+    sched.on_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+        request_id: 2,
+        arm_revision: 1,
+        stage: .Failed(.Dropout),
+        meter: .ThreeFour,
+    })
+    assert sched.pending_stage == .Failed(.Dropout)
+    assert sched.active_phrase_gen == 1 && sched.active_phrase.is_some()
+
+    // 2. Octave correction during Composing rejects stale (req 3, rev 1) reply and accepts (req 3, rev 2).
+    assert sched.on_listen(3, .FourFour, .FourBars, .Auto)
+    assert sched.accept_take_for_compose(3, 1)
+    assert sched.on_octave_rearm(3, 2)
+    assert sched.pending_stage == .Armed
+    let stale_p3 = make_simple_phrase(3, .FourFour, 120.0, 4, 0, .China, .RideBell)
+    assert !sched.on_composed_phrase(3, 1, move stale_p3)
+    assert sched.active_phrase_gen == 1
+
+    assert sched.accept_take_for_compose(3, 2)
+    let good_p3 = make_simple_phrase(3, .FourFour, 60.0, 4, 0, .China, .RideBell)
+    assert sched.on_composed_phrase(3, 2, move good_p3)
+    assert sched.pending_stage == .WaitingForBoundary
+
+    // 3. Octave correction during WaitingForBoundary cancels pending switch while keeping active loop playing.
+    assert sched.on_octave_rearm(3, 3)
+    assert sched.pending_stage == .Armed && sched.pending_phrase is .None
+    assert sched.active_phrase_gen == 1
+
+    // 4. Newer Listen supersedes old request; Stop cancels active + pending and rejects late replies.
+    assert sched.on_listen(4, .SixEight, .EightBars, .Auto)
+    assert !sched.accept_take_for_compose(3, 3)
+    assert sched.accept_take_for_compose(4, 1)
+    sched.on_stop(ring)
+    assert sched.active_phrase is .None && sched.pending_stage == .None
+    let late_p4 = make_simple_phrase(4, .SixEight, 90.0, 8, 0, .China, .RideBell)
+    assert !sched.on_composed_phrase(4, 1, move late_p4)
+}
+
+test "run_riff_arranger_worker and run_phrase_composer_worker compose off-thread and switch playback cleanly" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let dsp_mailbox = bloodykit.dsp.RiffSnapshotMailbox.new()
+        let takes_in: std.sync.Channel<bloodykit.dsp.RiffTake> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move takes_in)
+        let compose_jobs: std.sync.Channel<ComposeJob> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move compose_jobs)
+        let compose_results: std.sync.Channel<ComposeResult> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move compose_results)
+        let arranger_events = bloodykit.audio_io.HitEventRing.new(256)
+        let control = RiffArrangerControl.new(.Rock)
+        let mailbox = RiffArrangerSnapshotMailbox.new()
+        let render_clock = Atomic.new(192000u64)
+        let target_buf = Atomic.new(bloodykit.audio_io.MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+        let stop_flag = Atomic.new(false)
+
+        control.request_listen(1, .FourFour, .FourBars, .Rock)
+        let take = make_dummy_take(.FourFour, 120.0)
+        take.request_id = 1
+        take.arm_revision = 1
+        take.fixed_grid_origin = 0
+        let _ = takes_in.try_send(move take)
+
+        scope {
+            let composer_task = fork {
+                run_phrase_composer_worker(compose_jobs, compose_results, stop_flag)
+            }
+            let arranger_task = fork {
+                run_riff_arranger_worker(
+                    dsp_mailbox,
+                    takes_in,
+                    compose_jobs,
+                    compose_results,
+                    arranger_events,
+                    control,
+                    mailbox,
+                    render_clock,
+                    target_buf,
+                    stop_flag,
+                )
+            }
+
+            // Wait for background composition to complete and arranger to enter Playback + dispatch hits.
+            let playing_snap = RiffArrangerSnapshot {}
+            loop {
+                if mailbox.try_read() is .Some(snap) {
+                    if snap.active_stage == .Playing && snap.dispatched_hits > 0 {
+                        playing_snap = move snap
+                        break
+                    }
+                }
+            }
+            assert playing_snap.active_stage == .Playing
+            assert playing_snap.active_meter == .FourFour
+            assert playing_snap.active_bar_count == 4
+            assert playing_snap.active_origin == 192000
+            assert playing_snap.dispatched_hits > 0
+
+            // Request Stop and verify arranger returns cleanly to Idle.
+            control.request_stop()
+            let stopped_snap = RiffArrangerSnapshot {}
+            loop {
+                if mailbox.try_read() is .Some(snap) {
+                    if snap.active_stage == .Idle && snap.pending_stage == .None {
+                        stopped_snap = move snap
+                        break
+                    }
+                }
+            }
+            assert stopped_snap.active_stage == .Idle && stopped_snap.pending_stage == .None
+
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move composer_task)
+            std.tasks.Task.join_ok(move arranger_task)
+        }
+    }
+}
+
+test "RiffLoopScheduler dispatches opposite-sign humanized simultaneous hits in exact sample order without clamping or drops" {
+    // 1. Explicit simultaneous hits at beat 1.0 with opposite-sign humanized offsets (+400 and -400).
+    let hits: Vec<PhraseHit> = [
+        PhraseHit { bar_index: 0, beat_pos: 0.0, timing_offset_samples: 0, piece: .Kick, velocity: 0.9, accent: true },
+        PhraseHit { bar_index: 0, beat_pos: 1.0, timing_offset_samples: 400, piece: .Kick, velocity: 0.85 },
+        PhraseHit { bar_index: 0, beat_pos: 1.0, timing_offset_samples: -400, piece: .HhClosed, velocity: 0.75 },
+    ]
+    let phrase = ComposedPhrase {
+        request_id: 1,
+        meter: .FourFour,
+        bpm: 120.0,
+        beat_period_samples: 24000.0,
+        fixed_grid_origin: 0,
+        bar_count: 4,
+        style: .Rock,
+        feel: .Straight,
+        swing_ratio: 0.50,
+        base_intensity: .Medium,
+        hits,
+    }
+    assert phrase.validate()
+
+    let ui_ring = bloodykit.audio_io.HitEventRing.new(16)
+    let ring = bloodykit.audio_io.HitEventRing.new(64)
+    let telemetry = bloodykit.audio_io.TelemetryRing.new(64)
+    let pending = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let sampler = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+
+    let sched = RiffLoopScheduler.new()
+    assert sched.on_listen(1, .FourFour, .FourBars, .Rock)
+    assert sched.accept_take_for_compose(1, 1)
+    assert sched.on_composed_phrase(1, 1, move phrase)
+
+    // Default 320-sample submission window (smaller than the 800-sample spread between -400 and +400!).
+    let origin: u64 = 192000
+    sampler.sample_clock = origin
+    while sampler.sample_clock < origin + 26000 {
+        let _ = sched.dispatch(sampler.sample_clock, 320, ring)
+        let _ = bloodykit.audio_io.render_block_with_rings(
+            mut sampler, ui_ring, ring, mut pending, telemetry, mut mix, 128,
+        )
+    }
+
+    let .Some(t0) = telemetry.try_pop() else { assert false; return }
+    let .Some(t1) = telemetry.try_pop() else { assert false; return }
+    let .Some(t2) = telemetry.try_pop() else { assert false; return }
+    assert t0.piece == .Kick && t0.sample_time == origin
+    // Early HhClosed (-400) MUST fire at exact origin + 23600 (before late Kick at origin + 24400)!
+    assert t1.piece == .HhClosed && t1.sample_time == origin + 23600
+    assert t2.piece == .Kick && t2.sample_time == origin + 24400
+    assert telemetry.try_pop() is .None
+
+    // 2. Real `compose_phrase_from_take` output rendered across a full 4-bar phrase with 320-sample window.
+    let take = make_dummy_take(.FourFour, 120.0)
+    take.fixed_grid_origin = 0
+    let real_phrase = compose_phrase_from_take(take, .FourBars, .Rock)
+    let expected_hits = real_phrase.hits.len()
+    let sched2 = RiffLoopScheduler.new()
+    let ring2 = bloodykit.audio_io.HitEventRing.new(256)
+    let tel2 = bloodykit.audio_io.TelemetryRing.new(256)
+    let pending2 = bloodykit.audio_io.ArrangerRenderQueue.new()
+    let sampler2 = bloodykit.kit.Sampler.new(bloodykit.kit.DrumKit.builtin_synth())
+    assert sched2.on_listen(1, .FourFour, .FourBars, .Rock)
+    assert sched2.accept_take_for_compose(1, 1)
+    assert sched2.on_composed_phrase(1, 1, move real_phrase)
+
+    sampler2.sample_clock = 192000
+    let rendered_count: u64 = 0
+    let last_time: u64 = 0
+    while sampler2.sample_clock < 192000 + 4 * 96000 {
+        let _ = sched2.dispatch(sampler2.sample_clock, 320, ring2)
+        let _ = bloodykit.audio_io.render_block_with_rings(
+            mut sampler2, ui_ring, ring2, mut pending2, tel2, mut mix, 128,
+        )
+        while tel2.try_pop() is .Some(ev) {
+            if ev.sample_time < 192000 + 4 * 96000 {
+                assert ev.sample_time >= last_time
+                last_time = ev.sample_time
+                rendered_count += 1
+            }
+        }
+    }
+    assert rendered_count == expected_hits
+}
+
+test "RiffLoopScheduler does not regress Composing or WaitingForBoundary on stale same-revision DSP snapshots" {
+    let sched = RiffLoopScheduler.new()
+    assert sched.on_listen(1, .FourFour, .FourBars, .Rock)
+    assert sched.accept_take_for_compose(1, 2)
+    assert sched.pending_stage == .Composing
+
+    // Stale `.RecordingBar2`, `.RecordingBar1`, `.Armed`, `.Acquiring` with SAME (req=1, rev=2) must NOT regress Composing!
+    let stale_stages: [bloodykit.dsp.RiffStage; 4] = [.RecordingBar2, .RecordingBar1, .Armed, .Acquiring]
+    for st in stale_stages {
+        sched.on_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+            request_id: 1,
+            arm_revision: 2,
+            stage: st,
+            meter: .FourFour,
+            bpm: .Some(120.0),
+        })
+        assert sched.pending_stage == .Composing
+    }
+
+    // Complete composition -> enters WaitingForBoundary with `pending_phrase` populated.
+    let p = make_simple_phrase(1, .FourFour, 120.0, 4, 0, .Kick, .SnareCenter)
+    assert sched.on_composed_phrase(1, 2, move p)
+    assert sched.pending_stage == .WaitingForBoundary && sched.pending_phrase.is_some()
+
+    // Stale `.RecordingBar2` with SAME (req=1, rev=2) must NOT regress WaitingForBoundary or wipe `pending_phrase`!
+    sched.on_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+        request_id: 1,
+        arm_revision: 2,
+        stage: .RecordingBar2,
+        meter: .FourFour,
+        bpm: .Some(120.0),
+    })
+    assert sched.pending_stage == .WaitingForBoundary && sched.pending_phrase.is_some()
+
+    // A strictly HIGHER `arm_revision` (rev=3, octave correction) MUST invalidate `pending_phrase` and return to `.Armed`.
+    sched.on_dsp_snapshot(bloodykit.dsp.RiffSessionSnapshot {
+        request_id: 1,
+        arm_revision: 3,
+        stage: .Armed,
+        meter: .FourFour,
+        bpm: .Some(60.0),
+    })
+    assert sched.pending_stage == .Armed && sched.pending_phrase is .None
+}

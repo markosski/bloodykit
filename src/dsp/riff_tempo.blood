@@ -1,0 +1,799 @@
+namespace bloodykit.dsp
+
+// Average four STFT hops per novelty sample (93.75 Hz). Keep six seconds of
+// history, score twice per second, and give up after ten seconds of input.
+priv const RIFF_HOPS_PER_BIN: u64 = 4
+priv const RIFF_BIN_SAMPLES: u64 = HOP_SIZE * RIFF_HOPS_PER_BIN
+priv const RIFF_BINS_PER_SECOND: f32 = 93.75
+priv const RIFF_WINDOW_BINS: u64 = 563
+priv const RIFF_MIN_BINS: u64 = 375
+priv const RIFF_EVALUATE_BINS: u64 = 47
+priv const RIFF_TIMEOUT_SAMPLES: u64 = 480000
+priv const RIFF_CONFIRMATIONS: u32 = 3
+priv const RIFF_RECENT_ACTIVITY_BINS: u64 = 94
+priv const RIFF_ATTACK_REFRACTORY_BINS: u64 = 8
+
+// Search roughly 40–240 main beats per minute. The correlation table also
+// covers two beat periods for comparing accents on alternating beats.
+priv const RIFF_MIN_LAG: u64 = 23
+priv const RIFF_MAX_LAG: u64 = 141
+priv const RIFF_MIN_BPM: f32 = 40.0
+priv const RIFF_MAX_BPM: f32 = 240.0
+priv const RIFF_PHASE_BINS_PER_BEAT: u64 = 12
+
+@derive(Copy, Eq, Show)
+pub enum RiffTempoOctave {
+    Half
+    Double
+}
+
+@derive(Copy, Show)
+pub struct RiffTempoLock {
+    /// Quarter notes in 4/4 or 3/4, dotted quarters in 6/8.
+    pub bpm: f32
+    pub beat_period_samples: f64
+    /// Estimated downbeat within the analyzed audio, in the attempt's sample clock.
+    pub downbeat_sample: u64
+    pub locked_at_sample: u64
+}
+
+@derive(Copy)
+pub struct RiffTempoCorrection {
+    priv original: RiffTempoLock
+    priv octave: Option<RiffTempoOctave> = .None
+}
+
+/// Start from the acquired lock and retain it exactly for round trips.
+@budget(max_heap_allocs: 0)
+pub fn RiffTempoLock.correction(lock: RiffTempoLock) -> RiffTempoCorrection {
+    RiffTempoCorrection { original: lock }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn riff_octave_ratio(octave: RiffTempoOctave) -> f32 {
+    match octave {
+        .Half => 0.5
+        .Double => 2.0
+    }
+}
+
+/// Query each button independently. Pressing the same direction twice is disabled.
+@budget(max_heap_allocs: 0)
+pub fn RiffTempoCorrection.can_apply(correction: RiffTempoCorrection, octave: RiffTempoOctave) -> bool {
+    if correction.octave is .Some(current) {
+        return current != octave
+    }
+    let bpm = correction.original.bpm * riff_octave_ratio(octave)
+    bpm >= RIFF_MIN_BPM && bpm <= RIFF_MAX_BPM
+}
+
+/// Select one octave or return to the original when the opposite button is pressed.
+@budget(max_heap_allocs: 0)
+pub fn RiffTempoCorrection.apply(mut correction: RiffTempoCorrection, octave: RiffTempoOctave) -> bool {
+    if !correction.can_apply(octave) {
+        return false
+    }
+    correction.octave = if correction.octave is .Some(_) { .None } else { .Some(octave) }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffTempoCorrection.lock(correction: RiffTempoCorrection) -> RiffTempoLock {
+    let original = correction.original
+    let .Some(octave) = correction.octave else { return original }
+    let ratio = riff_octave_ratio(octave)
+    RiffTempoLock {
+        bpm: original.bpm * ratio,
+        beat_period_samples: original.beat_period_samples / ratio.to_f64(),
+        downbeat_sample: original.downbeat_sample,
+        locked_at_sample: original.locked_at_sample,
+    }
+}
+
+@derive(Copy, Show)
+pub enum RiffTempoStatus {
+    Acquiring
+    Locked(RiffTempoLock)
+    TimedOut
+}
+
+pub struct RiffTempoEstimator {
+    priv onset: OnsetDetector
+    priv meter: bloodykit.music.TimeSignature
+    priv novelty: Vec<f32>
+    priv attacks: Vec<bool>
+    priv energy_history: [f32; 14] = [0.0; 14]
+    priv write_pos: u64 = 0
+    priv count: u64 = 0
+    priv hops: u64 = 0
+    priv bins: u64 = 0
+    priv broadband_baseline: f32 = 0.0
+    priv low_baseline: f32 = 0.0
+    priv bucket_sum: f32 = 0.0
+    priv bucket_energy: f32 = 0.0
+    priv last_active_bin: u64 = 0
+    priv last_attack_bin: u64 = 0
+    priv energy_rising: bool = false
+    priv smooth_novelty: f32 = 0.0
+    priv previous_period: f32 = 0.0
+    priv confirmations: u32 = 0
+    priv status: RiffTempoStatus = .Acquiring
+}
+
+pub fn RiffTempoEstimator.new(meter: bloodykit.music.TimeSignature) -> RiffTempoEstimator {
+    RiffTempoEstimator {
+        onset: OnsetDetector.new(),
+        meter,
+        novelty: Vec.filled(RIFF_WINDOW_BINS, 0.0f32),
+        attacks: Vec.filled(RIFF_WINDOW_BINS, false),
+    }
+}
+
+/// Begin a fresh attempt, retaining all allocated working buffers.
+@budget(max_heap_allocs: 0)
+pub fn RiffTempoEstimator.reset(mut estimator: RiffTempoEstimator, meter: bloodykit.music.TimeSignature) {
+    estimator.onset.reset()
+    estimator.meter = meter
+    estimator.write_pos = 0
+    estimator.count = 0
+    estimator.hops = 0
+    estimator.bins = 0
+    estimator.broadband_baseline = 0.0
+    estimator.low_baseline = 0.0
+    estimator.bucket_sum = 0.0
+    estimator.bucket_energy = 0.0
+    estimator.energy_history = [0.0; 14]
+    estimator.last_active_bin = 0
+    estimator.last_attack_bin = 0
+    estimator.energy_rising = false
+    estimator.smooth_novelty = 0.0
+    estimator.previous_period = 0.0
+    estimator.confirmations = 0
+    estimator.status = .Acquiring
+}
+
+@budget(max_heap_allocs: 0)
+priv fn normalized_riff_flux(flux: f32, baseline: f32, floor: f32) -> (f32, f32) {
+    let strength = audio.clamp_f32(flux / (floor + baseline), 0.0, 5.0)
+    // Roughly one second of adaptation at the STFT hop rate.
+    (strength, baseline + 0.003 * (flux - baseline))
+}
+
+/// Feed consecutive mono 48 kHz samples from the start of Listen. Lock and
+/// timeout are terminal until reset. The existing peak-based live tracker is independent.
+@budget(max_heap_allocs: 0)
+pub fn RiffTempoEstimator.process_block(
+    mut estimator: RiffTempoEstimator,
+    samples: [f32],
+) -> RiffTempoStatus {
+    if estimator.status is .Acquiring {
+        for sample in samples {
+            if estimator.onset.push_sample(sample) is .Some(frame) {
+                estimator.push_frame(frame)
+            }
+            if estimator.status is .Locked(_) {
+                break
+            }
+            if estimator.onset.sample_clock >= RIFF_TIMEOUT_SAMPLES {
+                estimator.status = .TimedOut
+                break
+            }
+        }
+    }
+    estimator.status
+}
+
+@budget(max_heap_allocs: 0)
+priv fn RiffTempoEstimator.push_frame(mut estimator: RiffTempoEstimator, frame: FrameAnalysis) {
+    let (wide, wide_baseline) = normalized_riff_flux(frame.flux, estimator.broadband_baseline, 0.5)
+    let (low, low_baseline) = normalized_riff_flux(frame.low_flux, estimator.low_baseline, 0.10)
+    estimator.broadband_baseline = wide_baseline
+    estimator.low_baseline = low_baseline
+    estimator.bucket_sum += 0.55 * wide + 0.45 * low
+    estimator.bucket_energy += frame.hop_rms * frame.hop_rms
+    estimator.hops += 1
+    if estimator.hops < RIFF_HOPS_PER_BIN {
+        return
+    }
+
+    let average = estimator.bucket_sum / RIFF_HOPS_PER_BIN.to_f32()
+    estimator.smooth_novelty += 0.55 * (average - estimator.smooth_novelty)
+    estimator.novelty[estimator.write_pos] = estimator.smooth_novelty
+    estimator.bins += 1
+    let rms = std.f32.sqrt(estimator.bucket_energy / RIFF_HOPS_PER_BIN.to_f32())
+    estimator.record_attack(rms)
+    estimator.write_pos = (estimator.write_pos + 1) % RIFF_WINDOW_BINS
+    estimator.count = std.num.min(estimator.count + 1, RIFF_WINDOW_BINS)
+    estimator.hops = 0
+    estimator.bucket_sum = 0.0
+    estimator.bucket_energy = 0.0
+
+    if estimator.bins >= RIFF_MIN_BINS && (estimator.bins - RIFF_MIN_BINS) % RIFF_EVALUATE_BINS == 0 {
+        estimator.evaluate()
+    }
+}
+
+/// Compare about 53 ms of recent RMS with the preceding 96 ms. A short-term
+/// level rise supplies evidence for a reattack even when spectral peaks smear.
+@budget(max_heap_allocs: 0)
+priv fn RiffTempoEstimator.record_attack(mut estimator: RiffTempoEstimator, rms: f32) {
+    if rms >= 0.01 {
+        estimator.last_active_bin = estimator.bins
+    }
+    let history_len = estimator.energy_history.len()
+    let index = estimator.bins % history_len
+    estimator.energy_history[index] = rms
+    let recent_bins: u64 = 5
+    let earlier_bins = history_len - recent_bins
+    let recent_sum: f32 = 0.0
+    for i in 0u64..recent_bins {
+        recent_sum += estimator.energy_history[(index + history_len - i) % history_len]
+    }
+    let earlier_sum: f32 = 0.0
+    for i in 1u64..=earlier_bins {
+        earlier_sum += estimator.energy_history[(index + i) % history_len]
+    }
+    let recent = recent_sum / recent_bins.to_f32()
+    let baseline = earlier_sum / earlier_bins.to_f32()
+    // Hysteresis keeps brief ripple dips within one gradual swell from
+    // producing multiple competing attacks.
+    let rise = recent - baseline
+    let rising = if estimator.energy_rising {
+        rise >= std.num.max(0.008, 0.05 * baseline)
+    } else {
+        rise >= std.num.max(0.018, 0.14 * baseline)
+    }
+    let spaced = estimator.last_attack_bin == 0 || estimator.bins - estimator.last_attack_bin >= RIFF_ATTACK_REFRACTORY_BINS
+    let attack = rising && !estimator.energy_rising && spaced
+    estimator.energy_rising = rising
+    estimator.attacks[estimator.write_pos] = attack
+    if attack {
+        estimator.last_attack_bin = estimator.bins
+    }
+}
+
+/// Require one recurring phase across a majority of the cycles spanned by
+/// the envelope events. Count at most one event per cycle and allow beats or
+/// entire sections to be missed. The recurring phase may be a subdivision,
+/// since an envelope rise need not coincide with the metrical downbeat.
+@budget(max_heap_allocs: 0)
+priv fn riff_has_recurrence(events: [u64], period: f32) -> bool {
+    if events.len() < 3 {
+        return false
+    }
+    let origin = events[0]
+    let span = ((events[events.len() - 1] - origin).to_f32() / period).to_u64() + 1
+    for slot in 0u64..16 {
+        let phase = slot.to_f32() / 16.0
+        let last_cycle: u64 = 0
+        let matched: u64 = 0
+        let cycle_sum: f32 = 0.0
+        let cycle_sq_sum: f32 = 0.0
+        let time_sum: f32 = 0.0
+        let cycle_time_sum: f32 = 0.0
+        for event in events {
+            let time = (event - origin).to_f32()
+            let position = 1.0 + time / period - phase
+            let nearest = position.round()
+            let cycle = nearest.to_u64() + 1
+            if cycle != last_cycle && (position - nearest).abs() <= 0.11 {
+                matched += 1
+                last_cycle = cycle
+                cycle_sum += nearest
+                cycle_sq_sum += nearest * nearest
+                time_sum += time
+                cycle_time_sum += nearest * time
+            }
+        }
+        if matched >= 3 && matched * 20 >= span * 11 {
+            // A nearby but wrong grid can overlap several attacks as it
+            // drifts through the tolerance band. Fit the event times against
+            // their cycle indices to reject that systematic drift.
+            let n = matched.to_f32()
+            let fitted = (n * cycle_time_sum - cycle_sum * time_sum) / (n * cycle_sq_sum - cycle_sum * cycle_sum)
+            if (fitted - period).abs() <= 0.0175 * period {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pearson correlation of overlapping novelty traces. Centering both sides
+/// prevents a constant envelope or the noise floor from looking periodic.
+@budget(max_heap_allocs: 0)
+priv fn riff_correlation(samples: [f32], lag: u64) -> f32 {
+    let len = samples.len() - lag
+    let sum_a: f32 = 0.0
+    let sum_b: f32 = 0.0
+    let square_a: f32 = 0.0
+    let square_b: f32 = 0.0
+    let cross: f32 = 0.0
+    for i in 0u64..len {
+        let a = samples[i]
+        let b = samples[i + lag]
+        sum_a += a
+        sum_b += b
+        square_a += a * a
+        square_b += b * b
+        cross += a * b
+    }
+    let n = len.to_f32()
+    let variance_a = square_a - sum_a * sum_a / n
+    let variance_b = square_b - sum_b * sum_b / n
+    // Also reject windows with negligible novelty variation.
+    if variance_a <= 0.0004 * n || variance_b <= 0.0004 * n {
+        return 0.0
+    }
+    (cross - sum_a * sum_b / n) / std.f32.sqrt(variance_a * variance_b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn riff_peak_offset(prev: f32, current: f32, next: f32) -> f32 {
+    let curve = prev + next - 2.0 * current
+    if curve < -0.00001 {
+        audio.clamp_f32(0.5 * (prev - next) / curve, -0.5, 0.5)
+    } else {
+        0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn riff_phase_strength(folded: [f32], index: u64) -> f32 {
+    let len = folded.len()
+    0.5 * folded[index % len]
+        + 0.25 * folded[(index + len - 1) % len]
+        + 0.25 * folded[(index + 1) % len]
+}
+
+/// The accent crest can lag a smeared attack. Pick the strongest rise in the
+/// few phase bins leading into the crest for the click's phase reference.
+@budget(max_heap_allocs: 0)
+priv fn riff_leading_phase(bar: [f32], crest: u64) -> u64 {
+    let len = bar.len()
+    let phase = crest
+    let best_rise: f32 = 0.0
+    for back in 0u64..=2 {
+        let point = crest + len - back
+        let rise = riff_phase_strength(bar, point) - riff_phase_strength(bar, point - 1)
+        if rise > best_rise {
+            best_rise = rise
+            phase = point % len
+        }
+    }
+    phase
+}
+
+@budget(max_heap_allocs: 0)
+priv fn riff_main_beats(meter: bloodykit.music.TimeSignature) -> u64 {
+    if meter == .SixEight { 2 } else { meter.beats_per_bar().to_u64() }
+}
+
+/// A repeating bar gives a longer baseline for refining the beat period. Use
+/// its recurrence over half-bar recurrence to distinguish octave aliases.
+@budget(max_heap_allocs: 0)
+priv fn riff_bar_fit(samples: [f32], period: f32, meter: bloodykit.music.TimeSignature) -> (f32, f32) {
+    let beats = riff_main_beats(meter).to_f32()
+    let bar = period * beats
+    let start = (0.965 * bar).to_u64()
+    let end = (1.035 * bar).to_u64() + 1
+    if end.to_f32() + 0.5 * bar > samples.len().to_f32() {
+        return (period, 0.0)
+    }
+    let best_lag = bar
+    let best_peak: f32 = 0.45
+    let prev = riff_correlation(samples, start - 1)
+    let current = riff_correlation(samples, start)
+    for lag in start..end {
+        let next = riff_correlation(samples, lag + 1)
+        if current > best_peak && current >= prev && current > next {
+            best_lag = lag.to_f32() + riff_peak_offset(prev, current, next)
+            best_peak = current
+        }
+        prev = current
+        current = next
+    }
+    if best_peak == 0.45 {
+        return (period, 0.0)
+    }
+    let half = riff_correlation(samples, (0.5 * best_lag).round().to_u64())
+    (best_lag / beats, std.num.max(best_peak - half, 0.0))
+}
+
+/// Fold into a bar and reward strong, populated beats and a recurring
+/// downbeat. In 6/8, also look for three-part subdivision of the main beat.
+@budget(max_heap_allocs: 0)
+priv fn riff_meter_fit(
+    samples: [f32],
+    period: f32,
+    meter: bloodykit.music.TimeSignature,
+) -> (f32, u64) {
+    let beats = riff_main_beats(meter)
+    let bins = beats * RIFF_PHASE_BINS_PER_BEAT
+    let step = RIFF_PHASE_BINS_PER_BEAT.to_f32() / period
+    let folded: [f32; 48] = [0.0; 48] // 4 beats * 12 bins
+    let weights: [f32; 48] = [0.0; 48]
+    for i in 0u64..samples.len() {
+        let pos = i.to_f32() * step
+        let whole = pos.to_u64()
+        let amount = pos - whole.to_f32()
+        let first = whole % bins
+        let next = (first + 1) % bins
+        folded[first] += samples[i] * (1.0 - amount)
+        folded[next] += samples[i] * amount
+        weights[first] += 1.0 - amount
+        weights[next] += amount
+    }
+    for i in 0u64..bins {
+        folded[i] /= std.num.max(weights[i], 1.0)
+    }
+    let bar = folded[0..bins]
+    let best_score: f32 = -1.0
+    let downbeat: u64 = 0
+    for phase in 0u64..bins {
+        let beat_sum: f32 = 0.0
+        let beat_peak: f32 = 0.0
+        let offbeat: f32 = 0.0
+        let triplet: f32 = 0.0
+        for beat in 0u64..beats {
+            let base = phase + beat * RIFF_PHASE_BINS_PER_BEAT
+            let accent = riff_phase_strength(bar, base)
+            beat_sum += accent
+            beat_peak = std.num.max(beat_peak, accent)
+            offbeat += riff_phase_strength(bar, base + 6)
+            if meter == .SixEight {
+                triplet += 0.5 * (riff_phase_strength(bar, base + 4) + riff_phase_strength(bar, base + 8))
+            }
+        }
+        let mean = beat_sum / beats.to_f32()
+        let contrast = (beat_sum - offbeat) / (beat_sum + offbeat + 0.01)
+        let coverage = mean / (beat_peak + 0.01)
+        let downbeat_strength = riff_phase_strength(bar, phase)
+        let others_mean = (beat_sum - downbeat_strength) / (beats - 1).to_f32()
+        let downbeat_contrast = (downbeat_strength - others_mean) / (beat_peak + 0.01)
+        let compound = if meter == .SixEight {
+            (triplet - offbeat) / (beat_sum + triplet + offbeat + 0.01)
+        } else {
+            0.0
+        }
+        let score = 0.25 * contrast + 0.13 * coverage + 0.09 * downbeat_contrast + 0.10 * compound
+        if score > best_score {
+            best_score = score
+            downbeat = phase
+        }
+    }
+    (best_score, riff_leading_phase(bar, downbeat))
+}
+
+@derive(Copy)
+priv struct RiffCandidate {
+    priv period: f32 = 0.0
+    priv score: f32 = 0.0
+    priv phase: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_riff_period(a: f32, b: f32) -> bool {
+    (a - b).abs() <= std.num.max(a, b) * 0.035
+}
+
+/// A constant pulse train can be regrouped into many meters. A syncopated
+/// bar hypothesis needs a repeating accent pattern with unequal gaps.
+@budget(max_heap_allocs: 0)
+priv fn riff_has_unequal_gaps(mask: u64, slots: u64) -> bool {
+    let first: u64 = 0
+    let previous: u64 = 0
+    let count: u64 = 0
+    let shortest = slots
+    let longest: u64 = 0
+    for i in 0u64..slots {
+        if (mask & (1u64 << i)) == 0 {
+            continue
+        }
+        if count == 0 {
+            first = i
+        } else {
+            shortest = std.num.min(shortest, i - previous)
+            longest = std.num.max(longest, i - previous)
+        }
+        previous = i
+        count += 1
+    }
+    let tail = slots + first - previous
+    count >= 2 && std.num.max(longest, tail) * 4 >= std.num.min(shortest, tail) * 5
+}
+
+/// Match attacks on a straight sixteenth or triplet subdivision grid. Two
+/// renditions must share an asymmetric accent pattern, with support across
+/// most observed attacks. Empty bars can sit between matching renditions.
+@budget(max_heap_allocs: 0)
+priv fn riff_has_bar_pattern(events: [u64], period: f32, beats: u64) -> bool {
+    let origin = events[0]
+    for divisions in [4u64, 3] {
+        let slots = beats * divisions
+        let step = divisions.to_f32() / period
+        for offset in 0u64..5 {
+            let phase = offset.to_f32() / 5.0
+            let masks: [u64; 16] = [0; 16]
+            for event in events {
+                let position = (event - origin).to_f32() * step + phase
+                let index = position.round().to_u64()
+                if (position - index.to_f32()).abs() <= 0.34 {
+                    masks[index / slots] |= 1u64 << (index % slots)
+                }
+            }
+            for first in 0u64..masks.len() {
+                if masks[first] == 0 {
+                    continue
+                }
+                for second in (first + 1)..masks.len() {
+                    let common = masks[first] & masks[second]
+                    if !riff_has_unequal_gaps(common, slots) {
+                        continue
+                    }
+                    let supported: u64 = 0
+                    for mask in masks {
+                        let matching = mask & common
+                        for slot in 0u64..slots {
+                            supported += (matching >> slot) & 1
+                        }
+                    }
+                    if supported * 4 >= events.len() * 3 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// An almost uniform series of reattacks already has a pulse interpretation.
+@budget(max_heap_allocs: 0)
+priv fn riff_uniform_attacks(events: [u64]) -> bool {
+    let gaps = events.len() - 1
+    let short_gaps: u64 = 0
+    let total: u64 = 0
+    for i in 1u64..events.len() {
+        let gap = events[i] - events[i - 1]
+        // Gaps beyond the supported beat range can be missing bars.
+        if gap <= RIFF_MAX_LAG {
+            short_gaps += 1
+            total += gap
+        }
+    }
+    if short_gaps < 3 {
+        return false
+    }
+    let mean = total.to_f32() / short_gaps.to_f32()
+    let matching: u64 = 0
+    for i in 1u64..events.len() {
+        let gap = (events[i] - events[i - 1]).to_f32()
+        if (gap - mean).abs() <= 0.13 * mean {
+            matching += 1
+        }
+    }
+    matching * 4 >= gaps * 3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn riff_bar_evidence(samples: [f32], attacks: [f32], lag: u64) -> f32 {
+    let novelty = riff_correlation(samples, lag)
+    std.num.max(novelty, 0.30 * novelty + 0.70 * riff_correlation(attacks, lag))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn riff_syncopated_candidate(
+    samples: [f32],
+    meter: bloodykit.music.TimeSignature,
+    events: [u64],
+    baseline: RiffCandidate = RiffCandidate {},
+) -> Option<RiffCandidate> {
+    let beats = riff_main_beats(meter)
+    let first = RIFF_MIN_LAG * beats
+    // Keep at least a second of overlapping audio for the bar correlation.
+    let last = std.num.min(RIFF_MAX_LAG * beats, samples.len() - RIFF_BINS_PER_SECOND.to_u64())
+    if last < first || riff_uniform_attacks(events) {
+        return .None
+    }
+    // Spread each reattack over a short neighborhood so differences in attack
+    // timing do not erase the bar peak.
+    let attack_curve: [f32; 563] = [0.0; 563]
+    for event in events {
+        let start = event - std.num.min(event, 5u64)
+        let end = std.num.min(event + 6, samples.len())
+        for i in start..end {
+            attack_curve[i] += 1.0 - (i.to_f32() - event.to_f32()).abs() / 6.0
+        }
+    }
+    let attacks = attack_curve[0..samples.len()]
+    let baseline_lag = (baseline.period * beats.to_f32()).round().to_u64()
+    let minimum = if baseline_lag > 0 && baseline_lag <= last {
+        std.num.max(0.44, riff_bar_evidence(samples, attacks, baseline_lag) + 0.10)
+    } else {
+        0.44
+    }
+    let winner = RiffCandidate {}
+    let rival = RiffCandidate {}
+    let previous = riff_bar_evidence(samples, attacks, first - 1)
+    let peak = riff_bar_evidence(samples, attacks, first)
+    for lag in first..=last {
+        let next = riff_bar_evidence(samples, attacks, lag + 1)
+        if peak >= minimum && peak >= previous && peak > next {
+            let bar = lag.to_f32() + riff_peak_offset(previous, peak, next)
+            let period = bar / beats.to_f32()
+            let bpm = 60.0 * RIFF_BINS_PER_SECOND / period
+            let octave_alias = baseline.period > 0.0
+                && (same_riff_period(period, baseline.period * 2.0) || same_riff_period(period * 2.0, baseline.period))
+            if !octave_alias && bpm >= RIFF_MIN_BPM && bpm <= RIFF_MAX_BPM && riff_has_bar_pattern(events, period, beats) {
+                let half = riff_bar_evidence(samples, attacks, (bar * 0.5).round().to_u64())
+                let (fit, phase) = riff_meter_fit(samples, period, meter)
+                let score = 0.65 * peak + 0.20 * std.num.max(peak - half, 0.0) + 0.35 * fit
+                let candidate = RiffCandidate { period, score, phase }
+                if score > winner.score {
+                    rival = winner
+                    winner = candidate
+                } else if score > rival.score {
+                    rival = candidate
+                }
+            }
+        }
+        previous = peak
+        peak = next
+    }
+    if winner.score >= 0.38 && winner.score - rival.score >= 0.035 {
+        return .Some(winner)
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn riff_candidate(samples: [f32], meter: bloodykit.music.TimeSignature, events: [u64]) -> Option<RiffCandidate> {
+    if events.len() < 3 {
+        return .None
+    }
+    let corr: [f32; 283] = [0.0; 283] // through 2 * RIFF_MAX_LAG
+    for lag in (RIFF_MIN_LAG - 1)..corr.len() {
+        corr[lag] = riff_correlation(samples, lag)
+    }
+
+    let candidates: [RiffCandidate; 142] = [RiffCandidate {}; 142]
+    let winner = RiffCandidate {}
+    for lag in RIFF_MIN_LAG..=RIFF_MAX_LAG {
+        let peak = corr[lag]
+        if peak < 0.30 || peak < corr[lag - 1] || peak <= corr[lag + 1] {
+            continue
+        }
+        let beat_lag = lag.to_f32() + riff_peak_offset(corr[lag - 1], peak, corr[lag + 1])
+        let (period, recurrence) = riff_bar_fit(samples, beat_lag, meter)
+        let bpm = 60.0 * RIFF_BINS_PER_SECOND / period
+        if bpm < RIFF_MIN_BPM || bpm > RIFF_MAX_BPM || !riff_has_recurrence(events, period) {
+            continue
+        }
+        // Half weight near 70 and 160 BPM. Rhythmic evidence can win outside that range.
+        let distance = std.f32.ln(bpm / 106.0) / 0.42
+        let preference = 0.15 / (1.0 + distance * distance)
+        let periodicity = 0.48 * peak + 0.12 * corr[lag * 2]
+        let (fit, phase) = riff_meter_fit(samples, period, meter)
+        let candidate = RiffCandidate { period, score: periodicity + fit + 0.16 * recurrence + preference, phase }
+        candidates[lag] = candidate
+        if candidate.score > winner.score {
+            winner = candidate
+        }
+    }
+
+    if winner.score < 0.54 {
+        return riff_syncopated_candidate(samples, meter, events)
+    }
+    for candidate in candidates {
+        if winner.score - candidate.score < 0.035 && !same_riff_period(candidate.period, winner.period) {
+            return riff_syncopated_candidate(samples, meter, events)
+        }
+    }
+    // A regular attack phase can be an alias of a syncopated pattern. Only
+    // challenge it if the full bar on its own grid has weak novelty recurrence.
+    let beats = riff_main_beats(meter).to_f32()
+    let bar_lag = (winner.period * beats).round().to_u64()
+    if bar_lag + RIFF_BINS_PER_SECOND.to_u64() <= samples.len() && riff_correlation(samples, bar_lag) < 0.70 {
+        if riff_syncopated_candidate(samples, meter, events, winner) is .Some(pattern) {
+            return .Some(pattern)
+        }
+    }
+    .Some(winner)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn RiffTempoEstimator.evaluate(mut estimator: RiffTempoEstimator) {
+    if estimator.bins - estimator.last_active_bin > RIFF_RECENT_ACTIVITY_BINS {
+        estimator.confirmations = 0
+        return
+    }
+    let window: [f32; 563] = [0.0; 563]
+    let oldest = (estimator.write_pos + RIFF_WINDOW_BINS - estimator.count) % RIFF_WINDOW_BINS
+    for i in 0u64..estimator.count {
+        window[i] = estimator.novelty[(oldest + i) % RIFF_WINDOW_BINS]
+    }
+
+    let events: [u64; 563] = [0; 563]
+    let event_count: u64 = 0
+    for i in 0u64..estimator.count {
+        if estimator.attacks[(oldest + i) % RIFF_WINDOW_BINS] {
+            events[event_count] = i
+            event_count += 1
+        }
+    }
+    let .Some(candidate) = riff_candidate(window[0..estimator.count], estimator.meter, events[0..event_count]) else {
+        estimator.confirmations = 0
+        return
+    }
+    if same_riff_period(estimator.previous_period, candidate.period) {
+        estimator.confirmations += 1
+    } else {
+        estimator.confirmations = 1
+    }
+    estimator.previous_period = candidate.period
+    if estimator.confirmations < RIFF_CONFIRMATIONS {
+        return
+    }
+
+    let locked_at_sample = estimator.onset.sample_clock
+    let period_samples = candidate.period.to_f64() * RIFF_BIN_SAMPLES.to_f64()
+    let phase_samples = candidate.phase.to_f64() * period_samples / RIFF_PHASE_BINS_PER_BEAT.to_f64()
+    // The first bin ends one bin into the window. Compensate for the FFT
+    // center, four-hop average, and the delay of the one-pole smoother.
+    let first_bin_end = locked_at_sample - (estimator.count - 1) * RIFF_BIN_SAMPLES
+    let feature_delay: f64 = 0.5 * FFT_SIZE.to_f64() + 1.5 * HOP_SIZE.to_f64() + (0.45 / 0.55) * RIFF_BIN_SAMPLES.to_f64()
+    let downbeat = std.num.max(0.0f64, first_bin_end.to_f64() + phase_samples - feature_delay)
+    estimator.status = .Locked(RiffTempoLock {
+        bpm: 60.0 * RIFF_BINS_PER_SECOND / candidate.period,
+        beat_period_samples: period_samples,
+        downbeat_sample: downbeat.to_u64(),
+        locked_at_sample,
+    })
+}
+
+// Run with blood test --release -k 'riff evaluation timing' --show-output.
+// Time one full evaluation at a time on prefilled windows. Dense periodic
+// novelty stresses the candidate scan. This measures observed cost without
+// timing fixture construction or asserting a hardware-dependent ceiling.
+test "riff evaluation timing on dense release stress fixtures" {
+    let evaluations: u64 = 0
+    provide { std.sys.Host } {
+        for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+            for spacing in [2u64, 4, 24] {
+                let estimator = RiffTempoEstimator.new(meter)
+                estimator.count = RIFF_WINDOW_BINS
+                estimator.bins = estimator.count
+                estimator.last_active_bin = estimator.bins
+                estimator.onset.sample_clock = estimator.count * RIFF_BIN_SAMPLES
+                for i in 0u64..estimator.count {
+                    estimator.novelty[i] = if i % spacing == 0 { 1.0 } else { 0.0 }
+                    estimator.attacks[i] = if spacing == 4 {
+                        i % 20 == 0 || i % 20 == 8
+                    } else {
+                        i % 8 == 0
+                    }
+                }
+                for _ in 0u64..32 {
+                    estimator.evaluate()
+                }
+                let total: u64 = 0
+                let worst: u64 = 0
+                for _ in 0u64..200 {
+                    let timer = std.time.Timer.start()
+                    estimator.evaluate()
+                    let ns = timer.elapsed_ns()
+                    total += ns
+                    worst = std.num.max(worst, ns)
+                    evaluations += 1
+                }
+                let label = meter.label()
+                let mean = total / 200
+                let _ = std.sys.Stdio.write_out("$label spacing=$spacing mean_ns=$mean worst_ns=$worst\n") catch {
+                    std.sys.IoError { .. } => { assert false }
+                }
+            }
+        }
+    }
+    assert evaluations == 1800
+}

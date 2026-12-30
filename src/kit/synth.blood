@@ -1,0 +1,263 @@
+namespace bloodykit.kit
+
+/// Synthesizes a smooth fade-in / fade-out window to guarantee zero-click edges.
+priv fn edge_envelope(frame: u64, total_frames: u64, attack_frames: u64, release_frames: u64) -> f32 {
+    let env: f32 = 1.0
+    if attack_frames > 0 && frame < attack_frames {
+        env *= frame.to_f32() / attack_frames.to_f32()
+    }
+    if release_frames > 0 && total_frames > release_frames {
+        let rem = total_frames - 1 - frame
+        if rem < release_frames {
+            env *= rem.to_f32() / release_frames.to_f32()
+        }
+    }
+    env
+}
+
+/// Normalizes a stereo buffer so its peak does not exceed `target_peak` (if non-silent).
+priv fn normalize_stereo(mut samples: Vec<f32>, target_peak: f32) {
+    let peak: f32 = 0.0
+    for x in samples {
+        let a = x.abs()
+        if a > peak {
+            peak = a
+        }
+    }
+    if peak > 0.0001 {
+        let scale = target_peak / peak
+        for x in mut samples {
+            x = audio.clamp_f32(x * scale, -0.98, 0.98)
+        }
+    }
+}
+
+/// Generates a pitch-swept membrane drum (kick or tom) with warm body + click transient.
+priv fn synth_membrane(
+    dur_s: f32,
+    f_start: f32,
+    f_end: f32,
+    pitch_decay_s: f32,
+    amp_decay_s: f32,
+    click_gain: f32,
+    overtone_gain: f32,
+    drive: f32,
+    seed: u64,
+) -> StereoSample {
+    let sr = TARGET_SAMPLE_RATE.to_f32()
+    let frames = (dur_s * sr).to_u64()
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    let phase: f32 = 0.0
+    let phase2: f32 = 0.0
+    let rng = seed
+    let click_lp: f32 = 0.0
+
+    for i in 0..frames {
+        let t = i.to_f32() / sr
+        let freq = f_end + (f_start - f_end) * (-t / pitch_decay_s).exp()
+        phase += (std.f32.TAU * freq) / sr
+        phase2 += (std.f32.TAU * freq * 1.62) / sr
+
+        let amp_env = (-t / amp_decay_s).exp()
+        let body = (phase.sin() + overtone_gain * phase2.sin() * (-t / (amp_decay_s * 0.45)).exp()) * amp_env
+
+        let noise = audio.rng_bipolar(mut rng)
+        click_lp += 0.32 * (noise - click_lp)
+        let click_env = (-t / 0.0045).exp()
+        let click = click_lp * click_gain * click_env
+
+        let edge = edge_envelope(i, frames, 12, 320)
+        let mono = audio.tanh7((body + click) * drive) * edge
+        samples.push(mono)
+        samples.push(mono)
+    }
+
+    normalize_stereo(mut samples, 0.90)
+    StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples }
+}
+
+/// Generates snare articulations (center, rimshot, ghost, sidestick).
+priv fn synth_snare(
+    dur_s: f32,
+    shell_f0: f32,
+    shell_f1: f32,
+    shell_gain: f32,
+    shell_decay_s: f32,
+    wire_gain: f32,
+    wire_decay_s: f32,
+    rim_freq: f32,
+    rim_gain: f32,
+    target_peak: f32,
+    seed: u64,
+) -> StereoSample {
+    let sr = TARGET_SAMPLE_RATE.to_f32()
+    let frames = (dur_s * sr).to_u64()
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    let phase_s: f32 = 0.0
+    let phase_r1: f32 = 0.0
+    let phase_r2: f32 = 0.0
+    let rng_l = seed
+    let rng_r = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    let lp_l: f32 = 0.0
+    let hp_prev_l: f32 = 0.0
+    let lp_r: f32 = 0.0
+    let hp_prev_r: f32 = 0.0
+
+    for i in 0..frames {
+        let t = i.to_f32() / sr
+        let f = shell_f1 + (shell_f0 - shell_f1) * (-t / 0.018).exp()
+        phase_s += (std.f32.TAU * f) / sr
+        phase_r1 += (std.f32.TAU * rim_freq) / sr
+        phase_r2 += (std.f32.TAU * rim_freq * 1.94) / sr
+
+        let shell = phase_s.sin() * shell_gain * (-t / shell_decay_s).exp()
+        let rim = (phase_r1.sin() + 0.55 * phase_r2.sin()) * rim_gain * (-t / 0.032).exp()
+
+        let nl = audio.rng_bipolar(mut rng_l)
+        let nr = audio.rng_bipolar(mut rng_r)
+        // Simple high-pass then gentle low-pass for crisp snare wires.
+        let hpl = nl - hp_prev_l
+        hp_prev_l = nl
+        lp_l += 0.45 * (hpl - lp_l)
+
+        let hpr = nr - hp_prev_r
+        hp_prev_r = nr
+        lp_r += 0.45 * (hpr - lp_r)
+
+        let wire_env = (-t / wire_decay_s).exp()
+        let edge = edge_envelope(i, frames, 10, 360)
+        let l = audio.tanh7((shell + rim + lp_l * wire_gain * wire_env) * 1.25) * edge
+        let r = audio.tanh7((shell + rim + lp_r * wire_gain * wire_env) * 1.25) * edge
+        samples.push(l)
+        samples.push(r)
+    }
+
+    normalize_stereo(mut samples, target_peak)
+    StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples }
+}
+
+/// Generates metallic cymbal / hi-hat articulations using 6 inharmonic metallic partials + shaped noise.
+priv fn synth_cymbal(
+    dur_s: f32,
+    base_freq: f32,
+    metal_gain: f32,
+    noise_gain: f32,
+    decay_fast_s: f32,
+    decay_slow_s: f32,
+    attack_frames: u64,
+    hp_mix: f32,
+    target_peak: f32,
+    seed: u64,
+) -> StereoSample {
+    let sr = TARGET_SAMPLE_RATE.to_f32()
+    let frames = (dur_s * sr).to_u64()
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+
+    // Six inharmonic cymbal partial ratios (inspired by acoustic bronze & 808 metallic banks).
+    let f0 = base_freq * 1.000
+    let f1 = base_freq * 1.342
+    let f2 = base_freq * 1.618
+    let f3 = base_freq * 2.095
+    let f4 = base_freq * 2.671
+    let f5 = base_freq * 3.413
+
+    let p0: f32 = 0.0
+    let p1: f32 = 0.0
+    let p2: f32 = 0.0
+    let p3: f32 = 0.0
+    let p4: f32 = 0.0
+    let p5: f32 = 0.0
+
+    let rng_l = seed
+    let rng_r = seed ^ 0xa076_1d64_78bd_642fu64
+    let prev_l: f32 = 0.0
+    let prev_r: f32 = 0.0
+    let prev_m: f32 = 0.0
+
+    for i in 0..frames {
+        let t = i.to_f32() / sr
+        p0 += (std.f32.TAU * f0) / sr
+        p1 += (std.f32.TAU * f1) / sr
+        p2 += (std.f32.TAU * f2) / sr
+        p3 += (std.f32.TAU * f3) / sr
+        p4 += (std.f32.TAU * f4) / sr
+        p5 += (std.f32.TAU * f5) / sr
+
+        let raw_metal = (p0.sin() + 0.85 * p1.sin() + 0.78 * p2.sin() + 0.70 * p3.sin() + 0.58 * p4.sin() + 0.45 * p5.sin()) * 0.24
+        let hp_metal = raw_metal - prev_m * hp_mix
+        prev_m = raw_metal
+
+        let nl = audio.rng_bipolar(mut rng_l)
+        let nr = audio.rng_bipolar(mut rng_r)
+        let hpl = nl - prev_l * 0.82
+        prev_l = nl
+        let hpr = nr - prev_r * 0.82
+        prev_r = nr
+
+        let env = 0.45 * (-t / decay_fast_s).exp() + 0.55 * (-t / decay_slow_s).exp()
+        let edge = edge_envelope(i, frames, attack_frames, 480)
+        let l = (hp_metal * metal_gain + hpl * noise_gain) * env * edge
+        let r = (hp_metal * metal_gain * 0.96 + hpr * noise_gain) * env * edge
+        samples.push(l)
+        samples.push(r)
+    }
+
+    normalize_stereo(mut samples, target_peak)
+    StereoSample { sample_rate: TARGET_SAMPLE_RATE, samples }
+}
+
+/// Synthesizes a single canonical 48 kHz stereo sample for `piece`.
+pub fn synthesize_piece(piece: DrumPiece) -> StereoSample {
+    match piece {
+        .Kick => synth_membrane(0.36, 155.0, 48.0, 0.032, 0.14, 0.55, 0.12, 1.35, 101)
+        .SnareCenter => synth_snare(0.28, 205.0, 162.0, 0.85, 0.055, 0.82, 0.085, 760.0, 0.10, 0.88, 202)
+        .SnareRimshot => synth_snare(0.30, 235.0, 178.0, 0.90, 0.060, 0.92, 0.095, 920.0, 0.52, 0.92, 303)
+        .SnareGhost => synth_snare(0.18, 195.0, 168.0, 0.48, 0.038, 0.55, 0.055, 720.0, 0.04, 0.52, 404)
+        .SnareSidestick => synth_snare(0.11, 1080.0, 860.0, 0.92, 0.014, 0.14, 0.016, 2240.0, 0.65, 0.82, 505)
+        .HhClosed => synth_cymbal(0.085, 620.0, 0.55, 0.72, 0.012, 0.024, 8, 0.75, 0.76, 606)
+        .HhHalfOpen => synth_cymbal(0.26, 590.0, 0.60, 0.76, 0.045, 0.095, 10, 0.72, 0.78, 707)
+        .HhOpen => synth_cymbal(0.62, 565.0, 0.64, 0.80, 0.090, 0.25, 12, 0.70, 0.82, 808)
+        .HhPedal => synth_cymbal(0.095, 510.0, 0.42, 0.80, 0.010, 0.028, 24, 0.68, 0.74, 909)
+        .TomHigh => synth_membrane(0.32, 225.0, 142.0, 0.045, 0.11, 0.30, 0.22, 1.15, 1010)
+        .TomMid => synth_membrane(0.38, 162.0, 102.0, 0.055, 0.135, 0.28, 0.20, 1.15, 1111)
+        .TomFloor => synth_membrane(0.46, 112.0, 66.0, 0.068, 0.175, 0.26, 0.18, 1.20, 1212)
+        .RideBow => synth_cymbal(0.76, 470.0, 0.76, 0.46, 0.070, 0.34, 14, 0.50, 0.78, 1313)
+        .RideBell => synth_cymbal(0.66, 840.0, 0.96, 0.22, 0.055, 0.26, 8, 0.25, 0.86, 1414)
+        .Crash1 => synth_cymbal(0.84, 410.0, 0.68, 0.86, 0.085, 0.36, 16, 0.62, 0.86, 1515)
+        .Crash2 => synth_cymbal(0.88, 355.0, 0.70, 0.84, 0.095, 0.39, 18, 0.60, 0.85, 1616)
+        .China => synth_cymbal(0.68, 520.0, 0.88, 0.78, 0.050, 0.24, 12, 0.42, 0.86, 1717)
+        .Splash => synth_cymbal(0.40, 680.0, 0.72, 0.80, 0.032, 0.13, 10, 0.65, 0.82, 1818)
+    }
+}
+
+/// Builds a complete 18-piece `PieceKit` from built-in synthesis for one `DrumPiece`.
+pub fn builtin_piece_kit(piece: DrumPiece) -> PieceKit {
+    let sample = synthesize_piece(piece)
+    let layer = VelocityLayer {
+        min_velocity: 0.0,
+        max_velocity: 1.0,
+        samples: [sample],
+    }
+    PieceKit {
+        piece,
+        gain: piece.default_gain(),
+        pan: piece.default_pan(),
+        choke_group: piece.default_choke_group(),
+        chokes_mask: piece.default_chokes_mask(),
+        layers: [layer],
+    }
+}
+
+/// Generates the full built-in 18-piece synthesized drum kit at 48 kHz.
+pub fn DrumKit.builtin_synth() -> DrumKit {
+    let pieces: Vec<PieceKit> = Vec.with_capacity(PIECE_COUNT)
+    for p in ALL_PIECES {
+        pieces.push(builtin_piece_kit(p))
+    }
+    DrumKit {
+        name: "BloodyKit Synth (Built-in)",
+        author: "BloodyKit",
+        description: "18-piece procedural 48 kHz synthesized drum kit",
+        pieces,
+    }
+}

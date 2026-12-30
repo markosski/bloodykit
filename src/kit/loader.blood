@@ -1,0 +1,685 @@
+namespace bloodykit.kit
+
+/// Supported `kit.json` schema version.
+pub const KIT_SCHEMA_VERSION: u64 = 1
+
+/// Valid bounds for per-piece `gain_db` in `kit.json` (prevents `db_to_lin` overflow to `+inf`).
+pub const MIN_GAIN_DB: f32 = -120.0
+pub const MAX_GAIN_DB: f32 = 24.0
+
+/// Parsed velocity layer entry from `kit.json` prior to loading audio files.
+@derive(Eq, Show)
+pub struct LayerManifest {
+    pub min_velocity: f32
+    pub max_velocity: f32
+    pub samples: Vec<str>
+}
+
+/// Parsed piece entry from `kit.json`.
+@derive(Eq, Show)
+pub struct PieceManifest {
+    pub piece: DrumPiece
+    pub gain_db: f32
+    pub pan: f32
+    pub choke_group: Option<str>
+    pub chokes: Vec<str>
+    pub has_choke_group_override: bool
+    pub has_chokes_override: bool
+    pub layers: Vec<LayerManifest>
+    pub patterns: Vec<str>
+    pub min_layer: Option<u64>
+    pub max_layer: Option<u64>
+}
+
+/// Parsed `kit.json` manifest before audio files are decoded.
+@derive(Eq, Show)
+pub struct KitManifest {
+    pub schema_version: u64
+    pub name: str
+    pub author: str
+    pub description: str
+    pub pieces: Vec<PieceManifest>
+}
+
+/// Validates a relative sample path inside a kit directory (rejects `..`, NUL, and absolute paths).
+priv fn validate_sample_rel_path(rel: str) -> () fails { KitError } {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") || rel.contains("\0") {
+        fail .InvalidSamplePath { path: rel.clone() }
+    }
+    for seg in rel.split("/") {
+        if seg == ".." || seg == "." || seg.is_empty() {
+            fail .InvalidSamplePath { path: rel.clone() }
+        }
+        if seg.contains("\\") {
+            fail .InvalidSamplePath { path: rel.clone() }
+        }
+    }
+}
+
+priv fn json_as_f32(v: view std.json.Value, field_name: str) -> f32 fails { KitError } {
+    match v {
+        .Number(num) => {
+            let parsed = try {
+                std.num.parse_f64(num.text)?
+            } catch {
+                _ => fail .InvalidJson { detail: "invalid number in field '$field_name'" }
+            }
+            let as_f32 = parsed.to_f32()
+            if !parsed.is_finite() || !as_f32.is_finite() {
+                fail .InvalidJson { detail: "non-finite or out-of-range f32 in field '$field_name'" }
+            }
+            as_f32
+        }
+        _ => fail .InvalidJson { detail: "expected number for field '$field_name'" }
+    }
+}
+
+priv fn json_as_u64(v: view std.json.Value, field_name: str) -> u64 fails { KitError } {
+    match v {
+        .Number(num) => {
+            try {
+                std.num.parse_u64(num.text)?
+            } catch {
+                _ => fail .InvalidJson { detail: "expected unsigned integer for field '$field_name'" }
+            }
+        }
+        _ => fail .InvalidJson { detail: "expected integer for field '$field_name'" }
+    }
+}
+
+priv fn json_as_str(v: view std.json.Value, field_name: str) -> str fails { KitError } {
+    match v {
+        .Str(s) => s.clone()
+        _ => fail .InvalidJson { detail: "expected string for field '$field_name'" }
+    }
+}
+
+priv fn parse_layer_manifest(piece_name: str, val: view std.json.Value) -> LayerManifest fails { KitError } {
+    if !(val is .Object { .. }) {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "layer entry must be a JSON object" }
+    }
+    let min_v: f32 = if val.get_view("min_velocity") is .Some(mv) {
+        json_as_f32(mv, "min_velocity")?
+    } else {
+        0.0
+    }
+    let max_v: f32 = if val.get_view("max_velocity") is .Some(xv) {
+        json_as_f32(xv, "max_velocity")?
+    } else {
+        1.0
+    }
+    if min_v < 0.0 || max_v > 1.0 || min_v > max_v {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "velocity bounds must satisfy 0.0 <= min_velocity <= max_velocity <= 1.0" }
+    }
+
+    let .Some(samples_val) = val.get_view("samples") else {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "layer missing 'samples' array" }
+    }
+    let samples: Vec<str> = []
+    match samples_val {
+        .List(items) => {
+            for i in 0..items.len() {
+                let s = json_as_str(items.get(i), "samples[]")?
+                validate_sample_rel_path(s)?
+                samples.push(s)
+            }
+        }
+        _ => fail .InvalidLayer { piece: piece_name.clone(), detail: "'samples' must be an array of paths" }
+    }
+    if samples.is_empty() {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "'samples' array must not be empty" }
+    }
+
+    LayerManifest { min_velocity: min_v, max_velocity: max_v, samples }
+}
+
+priv fn parse_piece_manifest(piece_name: str, val: view std.json.Value) -> PieceManifest fails { KitError } {
+    let .Some(piece) = DrumPiece.from_name(piece_name) else {
+        fail .UnknownPiece { name: piece_name.clone() }
+    }
+    if !(val is .Object { .. }) {
+        fail .InvalidJson { detail: "piece '$piece_name' must be a JSON object" }
+    }
+
+    let gain_db: f32 = if val.get_view("gain_db") is .Some(gv) {
+        let g = json_as_f32(gv, "gain_db")?
+        if g < MIN_GAIN_DB || g > MAX_GAIN_DB {
+            fail .InvalidJson { detail: "'gain_db' must be in [-120.0, 24.0]" }
+        }
+        g
+    } else {
+        0.0
+    }
+    let pan: f32 = if val.get_view("pan") is .Some(pv) {
+        audio.clamp_f32(json_as_f32(pv, "pan")?, -1.0, 1.0)
+    } else {
+        piece.default_pan()
+    }
+
+    let has_choke_group_override = false
+    let choke_group: Option<str> = .None
+    if val.get_view("choke_group") is .Some(cgv) {
+        has_choke_group_override = true
+        match cgv {
+            .Null => choke_group = .None
+            .Str(s) => {
+                if !s.is_empty() {
+                    choke_group = .Some(s.clone())
+                }
+            }
+            _ => fail .InvalidJson { detail: "'choke_group' must be a string or null" }
+        }
+    }
+
+    let has_chokes_override = false
+    let chokes: Vec<str> = []
+    if val.get_view("chokes") is .Some(cv) {
+        has_chokes_override = true
+        match cv {
+            .List(items) => {
+                for i in 0..items.len() {
+                    let g = json_as_str(items.get(i), "chokes[]")?
+                    if !g.is_empty() {
+                        chokes.push(g)
+                    }
+                }
+            }
+            _ => fail .InvalidJson { detail: "'chokes' must be an array of group names" }
+        }
+    }
+
+    let has_layers = val.get_view("layers").is_some()
+    let has_patterns = val.get_view("patterns").is_some()
+    if has_layers && has_patterns {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "piece cannot specify both 'layers' and 'patterns'" }
+    }
+
+    let layers: Vec<LayerManifest> = []
+    let patterns: Vec<str> = []
+    let min_layer: Option<u64> = .None
+    let max_layer: Option<u64> = .None
+
+    if val.get_view("layers") is .Some(layers_val) {
+        match layers_val {
+            .List(items) => {
+                for i in 0..items.len() {
+                    layers.push(parse_layer_manifest(piece_name, items.get(i))?)
+                }
+            }
+            _ => fail .InvalidLayer { piece: piece_name.clone(), detail: "'layers' must be an array" }
+        }
+        if layers.is_empty() {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "'layers' array must not be empty" }
+        }
+
+        // Sort layers ascending by min_velocity for deterministic selection.
+        layers.sort_by { a, b =>
+            if a.min_velocity < b.min_velocity {
+                .Less
+            } else if a.min_velocity > b.min_velocity {
+                .Greater
+            } else if a.max_velocity < b.max_velocity {
+                .Less
+            } else if a.max_velocity > b.max_velocity {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    } else if val.get_view("patterns") is .Some(patterns_val) {
+        match patterns_val {
+            .List(items) => {
+                for i in 0..items.len() {
+                    let pat = json_as_str(items.get(i), "patterns[]")?
+                    validate_pattern_rel_path(pat)?
+                    patterns.push(pat)
+                }
+            }
+            _ => fail .InvalidLayer { piece: piece_name.clone(), detail: "'patterns' must be an array of filename globs" }
+        }
+        if patterns.is_empty() {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "'patterns' array must not be empty" }
+        }
+
+        if val.get_view("min_layer") is .Some(mlv) {
+            let ml = json_as_u64(mlv, "min_layer")?
+            if ml == 0 {
+                fail .InvalidLayer { piece: piece_name.clone(), detail: "'min_layer' must be >= 1" }
+            }
+            min_layer = .Some(ml)
+        }
+        if val.get_view("max_layer") is .Some(xlv) {
+            let xl = json_as_u64(xlv, "max_layer")?
+            if xl == 0 {
+                fail .InvalidLayer { piece: piece_name.clone(), detail: "'max_layer' must be >= 1" }
+            }
+            max_layer = .Some(xl)
+        }
+        if min_layer is .Some(lo) && max_layer is .Some(hi) && lo > hi {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "'min_layer' must be <= 'max_layer'" }
+        }
+    } else {
+        fail .InvalidLayer { piece: piece_name.clone(), detail: "piece missing 'layers' or 'patterns' array" }
+    }
+
+    PieceManifest {
+        piece,
+        gain_db,
+        pan,
+        choke_group,
+        chokes,
+        has_choke_group_override,
+        has_chokes_override,
+        layers,
+        patterns,
+        min_layer,
+        max_layer,
+    }
+}
+
+/// Validates a relative glob pattern path inside a kit directory.
+/// Rejects path traversal and wildcards inside parent directory segments.
+priv fn validate_pattern_rel_path(pat: str) -> () fails { KitError } {
+    validate_sample_rel_path(pat)?
+    let segs = pat.split("/")
+    if segs.len() > 1 {
+        for i in 0..(segs.len() - 1) {
+            if segs[i].contains("*") || segs[i].contains("?") {
+                fail .InvalidSamplePath { path: pat.clone() }
+            }
+        }
+    }
+}
+
+/// Splits a validated relative glob path into `(rel_dir, leaf_glob)`.
+priv fn split_pattern_dir_leaf(pat: str) -> (str, str) {
+    let segs = pat.split("/")
+    if segs.len() <= 1 {
+        ("", pat.clone())
+    } else {
+        let dir_segs: Vec<str> = Vec.with_capacity(segs.len() - 1)
+        for i in 0..(segs.len() - 1) {
+            dir_segs.push(segs[i].clone())
+        }
+        (std.text.join(dir_segs, "/"), segs[segs.len() - 1].clone())
+    }
+}
+
+const BYTE_STAR: u8 = 42
+const BYTE_QMARK: u8 = 63
+const BYTE_ZERO: u8 = 48
+const BYTE_NINE: u8 = 57
+
+/// Glob matcher supporting `*` (zero or more bytes) and `?` (any single byte).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pn = pattern.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+
+    while ti < tn {
+        if pi < pn && (pattern.byte(pi) == BYTE_QMARK || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pattern.byte(pi) == BYTE_STAR {
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == BYTE_STAR {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= BYTE_ZERO && b <= BYTE_NINE
+}
+
+/// Natural filename comparison so `Dyn2.wav` orders before `Dyn10.wav` and `Dyn02.wav` before `Dyn09.wav`.
+priv fn compare_natural(a: str, b: str) -> Ordering {
+    let an = a.len()
+    let bn = b.len()
+    let ia: u64 = 0
+    let ib: u64 = 0
+
+    while ia < an && ib < bn {
+        let ca = a.byte(ia)
+        let cb = b.byte(ib)
+        if is_ascii_digit(ca) && is_ascii_digit(cb) {
+            let sa = ia
+            let sb = ib
+            while ia < an && is_ascii_digit(a.byte(ia)) {
+                ia += 1
+            }
+            while ib < bn && is_ascii_digit(b.byte(ib)) {
+                ib += 1
+            }
+            // Strip leading zeros for numeric value comparison.
+            let za = sa
+            while za < ia && a.byte(za) == BYTE_ZERO {
+                za += 1
+            }
+            let zb = sb
+            while zb < ib && b.byte(zb) == BYTE_ZERO {
+                zb += 1
+            }
+            let la = ia - za
+            let lb = ib - zb
+            if la != lb {
+                return if la < lb { .Less } else { .Greater }
+            }
+            for k in 0..la {
+                let da = a.byte(za + k)
+                let db = b.byte(zb + k)
+                if da != db {
+                    return if da < db { .Less } else { .Greater }
+                }
+            }
+            // Equal numeric values: tie-break by total digit run length so order is strict.
+            let ra = ia - sa
+            let rb = ib - sb
+            if ra != rb {
+                return if ra < rb { .Less } else { .Greater }
+            }
+        } else {
+            if ca != cb {
+                return if ca < cb { .Less } else { .Greater }
+            }
+            ia += 1
+            ib += 1
+        }
+    }
+
+    if an < bn {
+        .Less
+    } else if an > bn {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Lists regular files in `scan_dir` once and caches the leaf filenames.
+priv fn list_dir_files_cached(
+    mut dir_cache: Map<str, Vec<str>>,
+    scan_dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { KitError } {
+    if dir_cache.get_view(scan_dir) is .Some(existing) {
+        let copy: Vec<str> = Vec.with_capacity(existing.len())
+        for i in 0..existing.len() {
+            copy.push(existing[i].clone())
+        }
+        return copy
+    }
+    let entries = try {
+        std.sys.Fs.list(scan_dir)?
+    } catch {
+        _ => fail .IoFailed { path: scan_dir.clone() }
+    }
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File || entry.kind == .Symlink {
+            files.push(entry.name.clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        out.push(files[i].clone())
+    }
+    dir_cache.insert(scan_dir.clone(), move files)
+    out
+}
+
+/// Expands a pattern-based `PieceManifest` into evenly spaced `LayerManifest` entries.
+priv fn resolve_pattern_layers(
+    dir: str,
+    pm: PieceManifest,
+    mut dir_cache: Map<str, Vec<str>>,
+) -> Vec<LayerManifest> needs { std.sys.Fs } fails { KitError } {
+    let piece_name = pm.piece.canonical_name()
+    let per_pattern: Vec<Vec<str>> = Vec.with_capacity(pm.patterns.len())
+    let max_layers: u64 = 0
+
+    for pat in pm.patterns {
+        let (rel_dir, leaf_glob) = split_pattern_dir_leaf(pat)
+        let dir_files = if rel_dir.is_empty() {
+            list_dir_files_cached(mut dir_cache, dir)?
+        } else {
+            let scan_dir = std.path.join(dir, rel_dir)
+            list_dir_files_cached(mut dir_cache, scan_dir)?
+        }
+        let matched: Vec<str> = []
+        for fname in dir_files {
+            if glob_match(leaf_glob, fname) {
+                matched.push(fname.clone())
+            }
+        }
+        if matched.is_empty() {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "pattern '$pat' matched no files" }
+        }
+        matched.sort_by { a, b => compare_natural(a, b) }
+
+        let start_idx: u64 = match pm.min_layer {
+            .Some(lo) => lo - 1
+            .None => 0
+        }
+        let end_excl: u64 = match pm.max_layer {
+            .Some(hi) => if hi < matched.len() { hi } else { matched.len() }
+            .None => matched.len()
+        }
+        if start_idx >= matched.len() || start_idx >= end_excl {
+            fail .InvalidLayer { piece: piece_name.clone(), detail: "layer slice out of range for pattern '$pat'" }
+        }
+
+        let sliced: Vec<str> = Vec.with_capacity(end_excl - start_idx)
+        for i in start_idx..end_excl {
+            let rel_sample = if rel_dir.is_empty() {
+                matched[i].clone()
+            } else {
+                "$rel_dir/${matched[i]}"
+            }
+            sliced.push(rel_sample)
+        }
+        if sliced.len() > max_layers {
+            max_layers = sliced.len()
+        }
+        per_pattern.push(move sliced)
+    }
+
+    let resolved: Vec<LayerManifest> = Vec.with_capacity(max_layers)
+    let n_f = max_layers.to_f32()
+    for li in 0..max_layers {
+        let samples: Vec<str> = Vec.with_capacity(per_pattern.len())
+        for pi in 0..per_pattern.len() {
+            if li < per_pattern[pi].len() {
+                samples.push(per_pattern[pi][li].clone())
+            }
+        }
+        let min_velocity = li.to_f32() / n_f
+        let max_velocity = if li + 1 == max_layers { 1.0f32 } else { (li + 1).to_f32() / n_f }
+        resolved.push(LayerManifest { min_velocity, max_velocity, samples })
+    }
+    resolved
+}
+
+/// Parses and validates a `kit.json` string into a `KitManifest`.
+pub fn parse_kit_manifest(json_text: str) -> KitManifest fails { KitError } {
+    let root = try {
+        std.json.decode<std.json.Value>(json_text)?
+    } catch {
+        e => fail .InvalidJson { detail: "$e" }
+    }
+
+    if !(root is .Object { .. }) {
+        fail .InvalidJson { detail: "kit.json root must be a JSON object" }
+    }
+
+    let schema_version = if root.get_view("schema_version") is .Some(sv) {
+        json_as_u64(sv, "schema_version")?
+    } else {
+        KIT_SCHEMA_VERSION
+    }
+    if schema_version != KIT_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion { version: schema_version }
+    }
+
+    let name = if root.get_view("name") is .Some(nv) {
+        json_as_str(nv, "name")?
+    } else {
+        "Custom Kit"
+    }
+    let author = if root.get_view("author") is .Some(av) {
+        json_as_str(av, "author")?
+    } else {
+        ""
+    }
+    let description = if root.get_view("description") is .Some(dv) {
+        json_as_str(dv, "description")?
+    } else {
+        ""
+    }
+
+    let .Some(pieces_val) = root.get_view("pieces") else {
+        fail .InvalidJson { detail: "missing required 'pieces' object" }
+    }
+
+    let pieces: Vec<PieceManifest> = []
+    match pieces_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i).clone()
+                let v = values.get(i)
+                pieces.push(parse_piece_manifest(k, v)?)
+            }
+        }
+        _ => fail .InvalidJson { detail: "'pieces' must be a JSON object mapping canonical piece names" }
+    }
+
+    KitManifest { schema_version, name, author, description, pieces }
+}
+
+/// Resolves a choke group name to a deterministic bit ID (`1..31`).
+priv fn resolve_choke_group_id(mut table: Map<str, u32>, mut next_id: u32, name: str) -> u32 {
+    match name {
+        "hihat" | "hh" => return CHOKE_GROUP_HIHAT
+        "crash_1" | "crash1" => return CHOKE_GROUP_CRASH1
+        "crash_2" | "crash2" => return CHOKE_GROUP_CRASH2
+        "china" => return CHOKE_GROUP_CHINA
+        "splash" => return CHOKE_GROUP_SPLASH
+        _ => ()
+    }
+    if table.get_view(name) is .Some(existing) {
+        return existing
+    }
+    if next_id >= 32 {
+        return 0
+    }
+    let id = next_id
+    next_id += 1
+    table.insert(name.clone(), id)
+    id
+}
+
+/// Loads a `kit.json` drum kit directory, decoding all WAV and FLAC samples and resampling
+/// non-48 kHz audio to 48 kHz on load. Any of the 18 canonical pieces not declared in
+/// `kit.json` fall back automatically to the built-in synthesized kit.
+pub fn load_kit_dir(dir: str) -> DrumKit needs { std.sys.Fs } fails { KitError } {
+    let manifest_path = std.path.join(dir, "kit.json")
+    let json_text = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        _ => fail .IoFailed { path: manifest_path }
+    }
+
+    let manifest = parse_kit_manifest(json_text)?
+
+    // Start from the built-in 18-piece fallback so partial kits remain 100% playable.
+    let kit = DrumKit.builtin_synth()
+    kit.name = manifest.name
+    kit.author = manifest.author
+    kit.description = manifest.description
+
+    let group_ids: Map<str, u32> = Map.new()
+    let next_group_id: u32 = 6
+    let dir_cache: Map<str, Vec<str>> = Map.new()
+    let sample_cache: Map<str, StereoSample> = Map.new()
+
+    for pm in manifest.pieces {
+        let resolved_layers: Vec<LayerManifest> = if !pm.layers.is_empty() {
+            pm.layers.clone()
+        } else {
+            resolve_pattern_layers(dir, pm, mut dir_cache)?
+        }
+
+        let layers: Vec<VelocityLayer> = Vec.with_capacity(resolved_layers.len())
+        for lm in resolved_layers {
+            let decoded_samples: Vec<StereoSample> = Vec.with_capacity(lm.samples.len())
+            for rel_path in lm.samples {
+                let sample: StereoSample = if sample_cache.get_view(rel_path) is .Some(cached) {
+                    StereoSample { sample_rate: cached.sample_rate, samples: cached.samples.clone() }
+                } else {
+                    let full_path = std.path.join(dir, rel_path)
+                    let raw_bytes = try {
+                        std.sys.Fs.read(full_path)?
+                    } catch {
+                        _ => fail .IoFailed { path: full_path }
+                    }
+                    let decoded = decode_audio_bytes_48k(full_path, raw_bytes)?
+                    sample_cache.insert(rel_path.clone(), StereoSample { sample_rate: decoded.sample_rate, samples: decoded.samples.clone() })
+                    decoded
+                }
+                decoded_samples.push(sample)
+            }
+            layers.push(VelocityLayer {
+                min_velocity: lm.min_velocity,
+                max_velocity: lm.max_velocity,
+                samples: decoded_samples,
+            })
+        }
+
+        let choke_group = if pm.has_choke_group_override {
+            match pm.choke_group {
+                .Some(gn) => resolve_choke_group_id(mut group_ids, mut next_group_id, gn)
+                .None => CHOKE_GROUP_NONE
+            }
+        } else {
+            pm.piece.default_choke_group()
+        }
+
+        let chokes_mask: u32 = if pm.has_chokes_override {
+            let mask: u32 = 0
+            for target_name in pm.chokes {
+                let gid = resolve_choke_group_id(mut group_ids, mut next_group_id, target_name)
+                mask |= choke_bit(gid)
+            }
+            mask
+        } else {
+            pm.piece.default_chokes_mask()
+        }
+
+        let clamped_db = audio.clamp_f32(pm.gain_db, MIN_GAIN_DB, MAX_GAIN_DB)
+        let gain = audio.db_to_lin(clamped_db)
+        let piece_kit = PieceKit {
+            piece: pm.piece,
+            gain,
+            pan: pm.pan,
+            choke_group,
+            chokes_mask,
+            layers,
+        }
+        let idx = pm.piece.index()
+        let _ = std.mem.replace(mut kit.pieces[idx], move piece_kit)
+    }
+
+    kit
+}

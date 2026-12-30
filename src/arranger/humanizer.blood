@@ -1,0 +1,136 @@
+namespace bloodykit.arranger
+
+/// Default deterministic seed for the live groove humanizer.
+pub const DEFAULT_HUMANIZER_SEED: u64 = 0xB100_D717_4A55_EED1u64
+
+/// Bounded micro-timing envelopes (milliseconds) by musical role:
+/// - Tight: structural downbeats & backbeats (kick/snare accents) stay locked in the pocket.
+/// - Standard: hi-hat, ride, and tom phrases get natural human feel.
+/// - Loose: ghost notes and wash cymbals (crash/china/splash) breathe slightly wider.
+pub const MAX_TIMING_TIGHT_MS: f32 = 3.5
+pub const MAX_TIMING_STANDARD_MS: f32 = 7.0
+pub const MAX_TIMING_LOOSE_MS: f32 = 11.0
+
+/// Bounded velocity variation envelopes by musical role.
+pub const MAX_VEL_DELTA_TIGHT: f32 = 0.05
+pub const MAX_VEL_DELTA_STANDARD: f32 = 0.08
+pub const MAX_VEL_DELTA_LOOSE: f32 = 0.11
+
+/// Result of humanizing one `PatternHit`.
+@derive(Copy, Eq, Show)
+pub struct HumanizedHit {
+    pub timing_offset_samples: i64
+    pub velocity: f32
+}
+
+/// Deterministic, zero-allocation humanizer applying bounded micro-timing offsets and
+/// velocity variations tailored to each drum articulation's musical role.
+@derive(Copy, Eq, Show)
+pub struct Humanizer {
+    pub seed: u64 = DEFAULT_HUMANIZER_SEED
+    pub timing_amount: f32 = 1.0
+    pub velocity_amount: f32 = 1.0
+}
+
+pub fn Humanizer.new(seed: u64 = DEFAULT_HUMANIZER_SEED) -> Humanizer {
+    Humanizer { seed }
+}
+
+/// SplitMix64 hash step (pure deterministic bit-mixer, wrapping arithmetic).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15u64
+    let z1 = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31)
+}
+
+/// Converts a 64-bit hash into a deterministic triangular-distributed float in `[-1.0, 1.0]`.
+/// Triangular noise clusters naturally around 0.0 (like real human drumming) and is strictly bounded.
+@budget(max_heap_allocs: 0)
+priv fn hash_to_triangular(h: u64) -> f32 {
+    let a = ((h & 0x00ff_ffffu64).to_f32()) / 16777215.0f32
+    let b = (((h >> 24) & 0x00ff_ffffu64).to_f32()) / 16777215.0f32
+    audio.clamp_f32(a + b - 1.0f32, -1.0, 1.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_cymbal_wash(piece: bloodykit.kit.DrumPiece) -> bool {
+    match piece {
+        .Crash1 | .Crash2 | .China | .Splash | .HhOpen => true
+        _ => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_anchor_piece(piece: bloodykit.kit.DrumPiece) -> bool {
+    match piece {
+        .Kick | .SnareCenter | .SnareRimshot => true
+        _ => false
+    }
+}
+
+/// Returns `(max_timing_ms, max_vel_delta)` bounds for a given `PatternHit`.
+@budget(max_heap_allocs: 0)
+pub fn hit_humanize_bounds(hit: PatternHit) -> (f32, f32) {
+    if hit.ghost {
+        return (MAX_TIMING_LOOSE_MS, MAX_VEL_DELTA_LOOSE)
+    }
+    if hit.accent || (is_anchor_piece(hit.piece) && (hit.beat_pos - std.f32.floor(hit.beat_pos)) < 0.02) {
+        return (MAX_TIMING_TIGHT_MS, MAX_VEL_DELTA_TIGHT)
+    }
+    if is_cymbal_wash(hit.piece) {
+        return (MAX_TIMING_LOOSE_MS, MAX_VEL_DELTA_LOOSE)
+    }
+    (MAX_TIMING_STANDARD_MS, MAX_VEL_DELTA_STANDARD)
+}
+
+/// Computes deterministic micro-timing sample offset and bounded velocity in `[0.05, 1.0]`
+/// for `(bar_index, hit_index, hit)`.
+///
+/// Structural downbeats (`beat_pos < 0.02`) never pull earlier than `0` samples before the
+/// bar boundary so bar-start downbeats stay crisp and non-negative.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn Humanizer.apply(
+    h: Humanizer,
+    bar_index: u64,
+    hit_index: u64,
+    hit: PatternHit,
+    sample_rate: f64,
+) -> HumanizedHit {
+    let t_amt = audio.clamp_f32(h.timing_amount, 0.0, 1.0)
+    let v_amt = audio.clamp_f32(h.velocity_amount, 0.0, 1.0)
+    let (max_ms, max_dv) = hit_humanize_bounds(hit)
+
+    let key = h.seed
+        ^ (bar_index * 0xD1B5_4A32_D192_ED03u64)
+        ^ (hit_index * 0x94D0_49BB_1331_11EBu64)
+        ^ ((hit.piece.index() + 1) * 0x517C_C1B7_2722_0A95u64)
+
+    let h_time = splitmix64(key)
+    let h_vel = splitmix64(key ^ 0xA5A5_5A5A_F0F0_0F0Fu64)
+
+    let time_tri = hash_to_triangular(h_time)
+    let vel_tri = hash_to_triangular(h_vel)
+
+    let offset_ms = time_tri * max_ms * t_amt
+    let sr = if sample_rate > 0.0 { sample_rate } else { bloodykit.dsp.DSP_SAMPLE_RATE_F64 }
+    let offset_samples = std.f64.round((offset_ms.to_f64() * sr) / 1000.0).to_i64()
+
+    // Never drag a bar downbeat ahead of bar start (keeps downbeat alignment crisp & non-negative).
+    let clamped_offset = if hit.beat_pos < 0.02 && offset_samples < 0 {
+        0i64
+    } else {
+        offset_samples
+    }
+
+    let base_v = if hit.velocity.is_finite() { hit.velocity } else { 0.7 }
+    let velocity = audio.clamp_f32(base_v + vel_tri * max_dv * v_amt, MIN_HIT_VELOCITY, MAX_HIT_VELOCITY)
+
+    HumanizedHit {
+        timing_offset_samples: clamped_offset,
+        velocity,
+    }
+}

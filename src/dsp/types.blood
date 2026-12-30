@@ -1,0 +1,160 @@
+namespace bloodykit.dsp
+
+/// Canonical DSP sample rate (Hz), matching `bloodykit.audio_io.ENGINE_SAMPLE_RATE`.
+pub const DSP_SAMPLE_RATE: u32 = 48000
+pub const DSP_SAMPLE_RATE_F32: f32 = 48000.0
+pub const DSP_SAMPLE_RATE_F64: f64 = 48000.0
+
+/// STFT analysis window and hop sizes (48 kHz -> 10.67 ms window, 2.67 ms hop).
+pub const FFT_SIZE: u64 = 512
+pub const FFT_HALF_BINS: u64 = 256
+pub const HOP_SIZE: u64 = 128
+
+/// Minimum refractory spacing between consecutive detected onsets (~55 ms at 48 kHz).
+pub const REFRACTORY_SAMPLES: u64 = 2640
+
+/// Detected transient onset event produced by the spectral-flux onset detector.
+@derive(Copy, Eq, Show)
+pub struct OnsetEvent {
+    pub sample_time: u64
+    pub strength: f32
+    pub energy: f32
+    pub brightness: f32
+}
+
+// ============================================================================
+// ADR 0002 Phase 2: Fixed Grid, Click, and Two-Bar Capture Types
+// ============================================================================
+
+/// Reason a riff-lock Listen / Capture attempt failed and requires a retry.
+@derive(Copy, Eq, Show)
+pub enum RiffFailure {
+    TimedOut
+    Dropout
+    InvalidSchedule
+    StreamReset
+}
+
+pub fn RiffFailure.label(f: RiffFailure) -> str {
+    match f {
+        .TimedOut => "Couldn't lock tempo"
+        .Dropout => "Capture dropout — retry Listen"
+        .InvalidSchedule => "Audio stream unavailable"
+        .StreamReset => "Audio stream reset — retry Listen"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffFailure.to_code(f: RiffFailure) -> u32 {
+    match f {
+        .TimedOut => 1
+        .Dropout => 2
+        .InvalidSchedule => 3
+        .StreamReset => 4
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffFailure.from_code(code: u32) -> RiffFailure {
+    match code {
+        2 => .Dropout
+        3 => .InvalidSchedule
+        4 => .StreamReset
+        _ => .TimedOut
+    }
+}
+
+/// Lifecycle stage of a Phase 2 riff-lock Listen & 2-bar capture session.
+@derive(Copy, Eq, Show)
+pub enum RiffStage {
+    Idle
+    Acquiring
+    Armed
+    RecordingBar1
+    RecordingBar2
+    Captured
+    Failed(RiffFailure)
+}
+
+pub fn RiffStage.label(st: RiffStage) -> str {
+    match st {
+        .Idle => "Idle"
+        .Acquiring => "Listen (Acquiring)"
+        .Armed => "Listen (Armed)"
+        .RecordingBar1 => "Listen (Bar 1)"
+        .RecordingBar2 => "Listen (Bar 2)"
+        .Captured => "Captured"
+        .Failed(reason) => reason.label()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffStage.to_code(st: RiffStage) -> u32 {
+    match st {
+        .Idle => 0
+        .Acquiring => 1
+        .Armed => 2
+        .RecordingBar1 => 3
+        .RecordingBar2 => 4
+        .Captured => 5
+        .Failed(reason) => 6 + reason.to_code()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffStage.from_code(code: u32) -> RiffStage {
+    match code {
+        1 => .Acquiring
+        2 => .Armed
+        3 => .RecordingBar1
+        4 => .RecordingBar2
+        5 => .Captured
+        c if c >= 7 => .Failed(RiffFailure.from_code(c - 6))
+        _ => .Idle
+    }
+}
+
+/// Completed 2-bar click-aligned guitar take produced by Phase 2 for Phase 3's composer.
+/// Contains exactly the half-open interval `[bar1_capture_sample, bar3_capture_sample)`
+/// mapped to the click's presentation time, with zero dropouts.
+@derive(Eq, Show)
+pub struct RiffTake {
+    pub request_id: u64
+    pub arm_revision: u64 = 0
+    pub meter: bloodykit.music.TimeSignature
+    /// Locked BPM (quarter notes in 4/4 & 3/4, dotted quarters in 6/8).
+    pub bpm: f32
+    pub beat_period_samples: f64
+    /// Frozen render-clock sample of Bar 1 downbeat (retained for Phase 4 drum entry).
+    pub fixed_grid_origin: u64
+    pub bar1_capture_sample: u64
+    pub bar3_capture_sample: u64
+    pub bar1_len: u64
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+}
+
+/// Snapshot of a Phase 2 riff-lock session for UI/worker observation.
+@derive(Eq, Show)
+pub struct RiffSessionSnapshot {
+    pub request_id: u64 = 0
+    pub arm_revision: u64 = 0
+    pub stage: RiffStage = .Idle
+    pub meter: bloodykit.music.TimeSignature = .FourFour
+    pub bpm: Option<f32> = .None
+    pub can_half_time: bool = false
+    pub can_double_time: bool = false
+    pub fixed_grid_origin: u64 = 0
+    pub bar1_capture_sample: u64 = 0
+    pub bar3_capture_sample: u64 = 0
+    pub captured_samples: u64 = 0
+    pub target_samples: u64 = 0
+}
+
+/// Result of advancing `RiffCaptureSession` by one timestamped capture chunk.
+@derive(Copy, Eq, Show)
+pub struct RiffStepResult {
+    pub command: bloodykit.audio_io.RiffRenderCommand = .None
+    pub take_ready: bool = false
+    pub failed: Option<RiffFailure> = .None
+}

@@ -1,0 +1,336 @@
+namespace bloodykit
+
+/// Loads a custom `kit.json` directory if `--kit <dir>` was passed on the command line,
+/// otherwise falls back to the built-in 18-piece 48 kHz synthesized drum kit.
+priv fn load_startup_kit(args: [str]) -> (bloodykit.kit.DrumKit, str, str) needs { std.sys.Fs } {
+    for i in 0..args.len() {
+        if args[i] == "--kit" && (i + 1) < args.len() {
+            let dir = args[i + 1]
+            let loaded = try {
+                bloodykit.kit.load_kit_dir(dir)?
+            } catch {
+                e => return (bloodykit.kit.DrumKit.builtin_synth(), "", bloodykit.ui.format_kit_error(e))
+            }
+            return (loaded, dir.clone(), "")
+        }
+    }
+    (bloodykit.kit.DrumKit.builtin_synth(), "", "")
+}
+
+/// Applies a requested `StreamConfig` to `AudioBackend`, resets the live input level meter,
+/// updates the dynamic playback target buffer size and lock-free `RiffRenderLink` stream timing,
+/// signals a stream reset to the riff DSP worker, and rolls back to `s.active_config` if
+/// reconfiguration fails.
+priv fn apply_stream_config(
+    mut s: bloodykit.ui.UiState,
+    config: bloodykit.audio_io.StreamConfig,
+    target_buffer_frames: Atomic<u64>,
+    riff_link: bloodykit.audio_io.RiffRenderLink,
+    dsp_control: bloodykit.dsp.RiffControl,
+) needs { bloodykit.audio_io.AudioBackend } {
+    let prev_cfg = s.active_config
+    s.meter.reset()
+    try {
+        bloodykit.audio_io.AudioBackend.start(config)?
+        s.active_config = config
+        s.status = bloodykit.audio_io.AudioBackend.status()
+        target_buffer_frames.store(
+            bloodykit.audio_io.target_playback_buffer_frames(s.status),
+            .Release,
+        )
+        riff_link.set_stream_timing(s.status)
+        dsp_control.request_stream_reset()
+        s.last_error = ""
+    } catch {
+        e => {
+            let rollback_err = if prev_cfg != config {
+                try {
+                    bloodykit.audio_io.AudioBackend.start(prev_cfg)?
+                    ""
+                } catch {
+                    re => "$re"
+                }
+            } else {
+                "no previous config"
+            }
+            s.status = bloodykit.audio_io.AudioBackend.status()
+            riff_link.set_stream_timing(s.status)
+            dsp_control.request_stream_reset()
+            if rollback_err.is_empty() {
+                target_buffer_frames.store(
+                    bloodykit.audio_io.target_playback_buffer_frames(s.status),
+                    .Release,
+                )
+                s.last_error = "Reconfigure failed ($e); restored previous audio device"
+            } else {
+                s.last_error = "Reconfigure failed ($e); rollback: $rollback_err"
+            }
+        }
+    }
+}
+
+/// Runs the BloodyKit ADR 0002 riff-lock audio engine, DSP capture worker, background phrase
+/// composer worker, fixed-playback arranger worker, kit loader, and 60fps desktop UI.
+priv fn run_app(move kit: bloodykit.kit.DrumKit, move startup_dir: str, move startup_note: str) -> u8
+    needs {
+        bloodykit.audio_io.AudioBackend,
+        std.sys.Fs,
+        std.tasks.Tasks,
+        std.sys.Clock,
+        ui.WindowHost,
+        ui.desktop.Host,
+    }
+{
+    let kit_name = kit.name.clone()
+    let sampler = bloodykit.kit.Sampler.new(move kit)
+
+    let ui_events = bloodykit.audio_io.HitEventRing.new(256)
+    let arranger_events = bloodykit.audio_io.HitEventRing.new(256)
+    let telemetry = bloodykit.audio_io.TelemetryRing.new(256)
+    let riff_link = bloodykit.audio_io.RiffRenderLink.new(16384)
+    let target_buffer_frames = Atomic.new(bloodykit.audio_io.MIN_TARGET_PLAYBACK_BUFFER_FRAMES)
+    let render_sample_clock = Atomic.new(0u64)
+    let stop_flag = Atomic.new(false)
+
+    // Lock-free channel handoffs: Sampler launch, runtime DrumKit hot-swap/retire,
+    // async kit loader, 2-bar RiffTake delivery, and off-thread phrase composition.
+    let sampler_handoff: std.sync.Channel<bloodykit.kit.Sampler> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move sampler_handoff)
+    let _ = sampler_handoff.try_send(move sampler)
+
+    let kit_swap: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_swap)
+
+    let kit_retire: std.sync.Channel<bloodykit.kit.DrumKit> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_retire)
+
+    let kit_load_req: std.sync.Channel<bloodykit.ui.KitLoadRequest> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_load_req)
+
+    let kit_load_res: std.sync.Channel<bloodykit.ui.KitLoadResult> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move kit_load_res)
+
+    let takes_ch: std.sync.Channel<bloodykit.dsp.RiffTake> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move takes_ch)
+
+    let compose_jobs: std.sync.Channel<bloodykit.arranger.ComposeJob> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move compose_jobs)
+
+    let compose_results: std.sync.Channel<bloodykit.arranger.ComposeResult> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move compose_results)
+
+    let devices = bloodykit.audio_io.AudioBackend.list_devices()
+    let initial_status = bloodykit.audio_io.AudioBackend.status()
+    let state = bloodykit.ui.UiState.from_devices(devices, move initial_status, kit_name)
+    state.kit_dir = startup_dir
+    state.kit_is_custom = !state.kit_dir.is_empty()
+    state.kit_load_error = startup_note
+    riff_link.set_metronome(state.metronome)
+
+    // Lock-free ADR 0002 DSP & Arranger controls and snapshot mailboxes.
+    let dsp_mailbox = bloodykit.dsp.RiffSnapshotMailbox.new()
+    let dsp_control = bloodykit.dsp.RiffControl.new(state.time_sig)
+    let arranger_mailbox = bloodykit.arranger.RiffArrangerSnapshotMailbox.new()
+    let arranger_control = bloodykit.arranger.RiffArrangerControl.new(state.style_override)
+
+    let initial_cfg = state.current_config()
+    try {
+        bloodykit.audio_io.AudioBackend.start(initial_cfg)?
+        state.active_config = initial_cfg
+        state.status = bloodykit.audio_io.AudioBackend.status()
+        target_buffer_frames.store(
+            bloodykit.audio_io.target_playback_buffer_frames(state.status),
+            .Release,
+        )
+        riff_link.set_stream_timing(state.status)
+    } catch {
+        e => {
+            state.status = bloodykit.audio_io.AudioBackend.status()
+            riff_link.set_stream_timing(state.status)
+            state.last_error = "Audio start warning: $e"
+        }
+    }
+    defer bloodykit.audio_io.AudioBackend.stop()
+
+    let exit_code: u8 = 0
+    scope {
+        let audio_task = fork {
+            if sampler_handoff.try_recv() is .Ok(worker_sampler) {
+                bloodykit.audio_io.run_audio_render_loop_with_riff(
+                    move worker_sampler,
+                    ui_events,
+                    arranger_events,
+                    telemetry,
+                    riff_link,
+                    kit_swap,
+                    kit_retire,
+                    target_buffer_frames,
+                    render_sample_clock,
+                    stop_flag,
+                )
+            }
+        }
+
+        let dsp_task = fork {
+            bloodykit.dsp.run_riff_dsp_worker(
+                riff_link,
+                dsp_control,
+                dsp_mailbox,
+                takes_ch,
+                stop_flag,
+            )
+        }
+
+        let composer_task = fork {
+            bloodykit.arranger.run_phrase_composer_worker(
+                compose_jobs,
+                compose_results,
+                stop_flag,
+            )
+        }
+
+        let arranger_task = fork {
+            bloodykit.arranger.run_riff_arranger_worker(
+                dsp_mailbox,
+                takes_ch,
+                compose_jobs,
+                compose_results,
+                arranger_events,
+                arranger_control,
+                arranger_mailbox,
+                render_sample_clock,
+                target_buffer_frames,
+                stop_flag,
+            )
+        }
+
+        let kit_loader_task = fork {
+            bloodykit.ui.run_kit_loader_worker(kit_load_req, kit_load_res)
+        }
+
+        let runner = ui.app.Runner.open<ui.app.Main, bloodykit.ui.UiMsg>()
+        defer runner.close()
+        let opened = false
+
+        while runner.next(
+            mut state,
+            { _s, mut sh =>
+                let win_spec = ui.app.WindowSpec.standard(1080.0, 710.0)
+                win_spec.capacity = 512
+                sh.window_with(ui.app.MAIN, "BloodyKit", win_spec)
+                sh.every("frame_tick", std.time.millis(16), .FrameTick)
+            },
+            { _wid, s, mut v => bloodykit.ui.draw_view(s, mut v) },
+            { mut s, move msg, mut cmds =>
+                let action = bloodykit.ui.update_state(mut s, move msg, mut cmds)
+                match move action {
+                    .None => ()
+                    .TriggerHit { piece, velocity } => {
+                        let ev = bloodykit.audio_io.DrumHitEvent {
+                            piece,
+                            velocity,
+                            sample_offset: 0,
+                        }
+                        let _ = ui_events.try_push(ev)
+                    }
+                    .Reconfigure { config } => {
+                        apply_stream_config(mut s, config, target_buffer_frames, riff_link, dsp_control)
+                    }
+                    .StartListen { meter, length, style } => {
+                        let req_id = dsp_control.request_listen(meter)
+                        arranger_control.request_listen(req_id, meter, length, style)
+                        s.on_listen_dispatched(req_id)
+                    }
+                    .StopTransport => {
+                        dsp_control.request_stop()
+                        arranger_control.request_stop()
+                    }
+                    .ApplyOctave { octave } => {
+                        dsp_control.request_octave(octave)
+                    }
+                    .SetMetronome { settings } => {
+                        riff_link.set_metronome(settings)
+                    }
+                    .SetStyleOverride { style } => {
+                        arranger_control.set_style_override(style)
+                    }
+                    .RefreshDevices => {
+                        let fresh = bloodykit.audio_io.AudioBackend.list_devices()
+                        let changed = s.sync_devices(fresh)
+                        if changed {
+                            let next_cfg = s.current_config()
+                            apply_stream_config(mut s, next_cfg, target_buffer_frames, riff_link, dsp_control)
+                        }
+                    }
+                    .BrowseKitFolder => {
+                        let _ = bloodykit.ui.browse_and_request_kit(mut s, kit_load_req)
+                    }
+                    .LoadKitDir { path } => {
+                        let _ = bloodykit.ui.request_load_kit_dir(mut s, path, kit_load_req)
+                    }
+                    .ResetBuiltinKit => {
+                        let _ = bloodykit.ui.request_reset_builtin_kit(mut s, kit_load_req)
+                    }
+                    .FrameTick | .PollStatus => {
+                        s.status = bloodykit.audio_io.AudioBackend.status()
+                        riff_link.set_stream_timing(s.status)
+                        if dsp_mailbox.try_read() is .Some(dsp_snap) {
+                            s.apply_riff_dsp_snapshot(move dsp_snap)
+                        }
+                        if arranger_mailbox.try_read() is .Some(arr_snap) {
+                            s.apply_riff_arranger_snapshot(move arr_snap)
+                        }
+                        while telemetry.try_pop() is .Some(tel) {
+                            s.record_telemetry(tel)
+                        }
+                        let _ = bloodykit.ui.poll_kit_load_results(mut s, kit_load_res, kit_swap, kit_retire)
+                        s.step_frame(bloodykit.ui.FRAME_DT_S)
+                    }
+                }
+            },
+        ) {
+            if !opened {
+                if !runner.is_open(ui.app.MAIN) {
+                    exit_code = 2
+                    break
+                }
+                opened = true
+            }
+        }
+        if !opened && runner.has_open_error(ui.app.MAIN) {
+            exit_code = 2
+        }
+
+        // Clean shutdown of all background workers.
+        let _ = kit_load_req.try_send(.Shutdown)
+        kit_load_req.close()
+        kit_load_res.close()
+        takes_ch.close()
+        compose_jobs.close()
+        compose_results.close()
+        stop_flag.store(true, .Release)
+        std.tasks.Task.join_ok(move audio_task)
+        std.tasks.Task.join_ok(move dsp_task)
+        std.tasks.Task.join_ok(move composer_task)
+        std.tasks.Task.join_ok(move arranger_task)
+        std.tasks.Task.join_ok(move kit_loader_task)
+    }
+
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        bloodykit.audio_io.CoreAudioShim,
+        bloodykit.audio_io.AudioBackend.CoreAudio,
+    } {
+        let args = std.os.args()
+        let (kit, dir, note) = load_startup_kit(args)
+        run_app(move kit, move dir, move note)
+    }
+}

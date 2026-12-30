@@ -1,0 +1,305 @@
+namespace bloodykit.ui
+
+@budget(max_heap_allocs: 0)
+priv fn run_60_frames_zero_alloc(mut anim: KitAnimationState, mut meter: InputMeterState) needs { std.r#test.Asserts } {
+    let bounds = ui.Rect.new(0.0, 0.0, KIT_CANVAS_W, KIT_CANVAS_H)
+    let mbounds = ui.Rect.new(0.0, 0.0, METER_CANVAS_W, METER_CANVAS_H)
+    let c0 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c1 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c2 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c3 = ui.canvas.Ctx.new(bounds, 0u64)
+    let cm = ui.canvas.Ctx.new(mbounds, 0u64)
+
+    for f in 0u64..60 {
+        let _ = anim.step(FRAME_DT_S)
+        meter.update(0.45f32, 0.22f32, true, FRAME_DT_S)
+
+        c0.begin()
+        paint_kit_shells_and_stands(anim, mut c0)
+        assert c0.dropped() == 0
+
+        c1.begin()
+        paint_kit_drum_heads(anim, mut c1)
+        assert c1.dropped() == 0
+
+        c2.begin()
+        paint_kit_cymbals(anim, mut c2)
+        assert c2.dropped() == 0
+
+        c3.begin()
+        paint_kit_fx_overlay(anim, .Some(.SnareRimshot), mut c3)
+        assert c3.dropped() == 0
+
+        cm.begin()
+        paint_input_meter(meter, mut cm)
+        assert cm.dropped() == 0
+        let _ = f
+    }
+}
+
+test "2.5D drumkit hit-testing maps all 18 canonical DrumPiece articulations accurately" {
+    for i in 0u64..bloodykit.kit.PIECE_COUNT {
+        let piece = bloodykit.kit.ALL_PIECES[i]
+        let pt = piece_canvas_target(piece)
+        assert pt.x > 0.0 && pt.x < KIT_CANVAS_W
+        assert pt.y > 0.0 && pt.y < KIT_CANVAS_H
+
+        let .Some(hit) = hit_test_drumkit(pt.x, pt.y) else {
+            assert false
+            return
+        }
+        assert hit.piece == piece
+        assert hit.velocity >= 0.25f32 && hit.velocity <= 1.0f32
+    }
+
+    // Empty stage corners and non-finite coordinates must return .None
+    assert hit_test_drumkit(4.0, 4.0) is .None
+    assert hit_test_drumkit(876.0, 276.0) is .None
+    assert hit_test_drumkit(0.0 / 0.0, 100.0) is .None
+}
+
+test "all 4 procedural 2.5D canvas layers and input meter paint with zero drops and zero heap allocs" {
+    let anim = KitAnimationState.new()
+    // Excite every drum & cymbal simultaneously (worst-case stroke/triangle load)
+    for i in 0u64..bloodykit.kit.PIECE_COUNT {
+        anim.on_hit(bloodykit.audio_io.HitTelemetry {
+            piece: bloodykit.kit.ALL_PIECES[i],
+            velocity: 0.92f32,
+            sample_time: i * 128,
+        })
+    }
+    // Keep hi-hat lifted so pull rod is also drawn
+    anim.on_hit(bloodykit.audio_io.HitTelemetry {
+        piece: .HhOpen,
+        velocity: 0.95f32,
+        sample_time: 4096,
+    })
+    let _ = anim.step(FRAME_DT_S)
+    let _ = anim.step(FRAME_DT_S)
+
+    let meter = InputMeterState.new()
+    meter.update(0.99f32, 0.72f32, true, FRAME_DT_S)
+
+    let bounds = ui.Rect.new(0.0, 0.0, KIT_CANVAS_W, KIT_CANVAS_H)
+    let c_shells = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_kit_shells_and_stands(anim, mut c_shells)
+    assert c_shells.tri_len() > 20 && c_shells.len() > 20 && c_shells.dropped() == 0
+
+    let c_heads = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_kit_drum_heads(anim, mut c_heads)
+    assert c_heads.tri_len() == 80 && c_heads.len() > 40 && c_heads.dropped() == 0
+
+    let c_cymbals = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_kit_cymbals(anim, mut c_cymbals)
+    assert c_cymbals.tri_len() > 80 && c_cymbals.len() > 60 && c_cymbals.dropped() == 0
+
+    let c_fx = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_kit_fx_overlay(anim, .Some(.RideBell), mut c_fx)
+    assert c_fx.len() > 40 && c_fx.dropped() == 0
+
+    let c_meter = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, METER_CANVAS_W, METER_CANVAS_H), 0u64)
+    paint_input_meter(meter, mut c_meter)
+    assert c_meter.tri_len() >= 8 && c_meter.len() >= 6 && c_meter.dropped() == 0
+
+    run_60_frames_zero_alloc(mut anim, mut meter)
+}
+
+test "telemetry-driven motion spring animations handle drum recoil, cymbal wobble, hi-hat states, and decay to rest" {
+    let anim = KitAnimationState.new()
+    assert anim.hh_state == .Closed
+    assert anim.hh_lift.x == 0.0f32
+
+    // 1. Drum hit (Kick & SnareRimshot): recoil displaces, ripple starts at 0 and expands, settles back to 0
+    anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .Kick, velocity: 0.95f32, sample_time: 100 })
+    anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .SnareRimshot, velocity: 0.90f32, sample_time: 120 })
+    assert anim.drums[DRUM_KICK].recoil.x > 0.2f32
+    assert anim.drums[DRUM_KICK].ripple_progress == 0.0f32
+    assert anim.drums[DRUM_KICK].ripple_intensity > 0.7f32
+    assert anim.drums[DRUM_SNARE].hit_zone == SNARE_ZONE_RIMSHOT
+
+    let _ = anim.step(FRAME_DT_S)
+    assert anim.drums[DRUM_KICK].ripple_progress > 0.0f32 && anim.drums[DRUM_KICK].ripple_progress < 0.5f32
+
+    // 2. Cymbal hit (Crash1 & RideBell): wobble spring oscillates and shimmer/bell_flash activate
+    anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .Crash1, velocity: 1.0f32, sample_time: 200 })
+    anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .RideBell, velocity: 0.85f32, sample_time: 210 })
+    assert anim.cymbals[CYM_CRASH1].shimmer > 0.8f32
+    assert anim.cymbals[CYM_RIDE].bell_flash > 0.7f32
+
+    let saw_pos_wobble = false
+    let saw_neg_wobble = false
+    for _ in 0u64..45 {
+        let _ = anim.step(FRAME_DT_S)
+        let wx = anim.cymbals[CYM_CRASH1].wobble.x
+        if wx > 0.05f32 { saw_pos_wobble = true }
+        if wx < -0.05f32 { saw_neg_wobble = true }
+    }
+    // Underdamped cymbal wobble spring must oscillate across both signs!
+    assert saw_pos_wobble && saw_neg_wobble
+
+    // 3. Hi-hat open -> half-open -> pedal snap-shut transitions
+    anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .HhOpen, velocity: 0.90f32, sample_time: 1000 })
+    assert anim.hh_state == .Open
+    assert anim.hh_lift.to == 1.0f32
+    for _ in 0u64..20 {
+        let _ = anim.step(FRAME_DT_S)
+    }
+    assert anim.hh_lift.x > 0.85f32
+    assert anim.hh_pedal.x < 0.15f32
+
+    anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .HhHalfOpen, velocity: 0.80f32, sample_time: 2000 })
+    assert anim.hh_state == .HalfOpen
+    for _ in 0u64..24 {
+        let _ = anim.step(FRAME_DT_S)
+    }
+    assert (anim.hh_lift.x - 0.50f32).abs() < 0.08f32
+
+    anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .HhPedal, velocity: 0.95f32, sample_time: 3000 })
+    assert anim.hh_state == .Closed
+    assert anim.hh_pedal.x >= 0.95f32
+    for _ in 0u64..30 {
+        let _ = anim.step(FRAME_DT_S)
+    }
+    assert anim.hh_lift.x.abs() < 0.05f32
+    assert anim.hh_pedal.x > 0.65f32
+
+    // 4. Advance 4 seconds with no hits: all drum recoils, cymbal wobbles, ripples, and glows settle to rest
+    for _ in 0u64..240 {
+        let _ = anim.step(FRAME_DT_S)
+    }
+    assert anim.drums[DRUM_KICK].recoil.x == 0.0f32 && anim.drums[DRUM_KICK].recoil.v == 0.0f32
+    assert anim.drums[DRUM_KICK].ripple_progress == 1.0f32
+    assert anim.cymbals[CYM_CRASH1].wobble.x == 0.0f32 && anim.cymbals[CYM_CRASH1].shimmer == 0.0f32
+    assert anim.piece_glow[bloodykit.kit.DrumPiece.Kick.index()] == 0.0f32
+}
+
+test "input level meter tracks RMS, holds peak before decaying, and latches clip indicator" {
+    let m = InputMeterState.new()
+    assert m.rms_norm == 0.0f32 && m.peak_hold_norm == 0.0f32 && !m.clipping
+
+    // Active non-clipping guitar signal
+    m.update(0.75f32, 0.35f32, true, FRAME_DT_S)
+    assert m.signal_present
+    assert !m.clipping
+    assert m.rms_norm > 0.70f32
+    let latched_peak = m.peak_hold_norm
+    assert latched_peak > 0.90f32
+
+    // Drop to silence: during hold window (< 0.65s), peak_hold stays latched while RMS decays
+    for _ in 0u64..20 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+    }
+    assert (m.peak_hold_norm - latched_peak).abs() < 0.001f32
+    assert m.rms_norm < 0.25f32
+
+    // Continue silence past hold window: peak_hold decays cleanly to 0
+    for _ in 0u64..120 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+    }
+    assert m.peak_hold_norm == 0.0f32
+    assert m.rms_norm < 0.01f32
+
+    // Clipping transient latches clip LED and holds for CLIP_HOLD_DURATION_S
+    m.update(0.995f32, 0.70f32, true, FRAME_DT_S)
+    assert m.clipping
+    for _ in 0u64..30 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+    }
+    assert m.clipping
+    for _ in 0u64..80 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+    }
+    assert !m.clipping
+}
+
+test "B3: 256-hit telemetry burst keeps all springs finite and bounded and canvases zero-drop" {
+    let anim = KitAnimationState.new()
+    for i in 0u64..256 {
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .Kick, velocity: 1.0f32, sample_time: i })
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .TomHigh, velocity: 1.0f32, sample_time: i })
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .Crash1, velocity: 1.0f32, sample_time: i })
+        anim.on_hit(bloodykit.audio_io.HitTelemetry { piece: .HhPedal, velocity: 1.0f32, sample_time: i })
+    }
+
+    assert anim.drums[DRUM_KICK].recoil.v.abs() <= MAX_DRUM_RECOIL_VEL + 0.001f32
+    assert anim.drums[DRUM_TOM_HIGH].recoil.v.abs() <= MAX_DRUM_RECOIL_VEL + 0.001f32
+    assert anim.cymbals[CYM_CRASH1].wobble.v.abs() <= MAX_CYMBAL_WOBBLE_VEL + 0.001f32
+    assert anim.hh_lift.v.abs() <= MAX_HIHAT_LIFT_VEL + 0.001f32
+    assert anim.hh_pedal.v.abs() <= MAX_HIHAT_PEDAL_VEL + 0.001f32
+
+    let bounds = ui.Rect.new(0.0, 0.0, KIT_CANVAS_W, KIT_CANVAS_H)
+    let c0 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c1 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c2 = ui.canvas.Ctx.new(bounds, 0u64)
+    let c3 = ui.canvas.Ctx.new(bounds, 0u64)
+
+    for _ in 0u64..120 {
+        let _ = anim.step(FRAME_DT_S)
+        for d in 0u64..DRUM_BODY_COUNT {
+            assert anim.drums[d].recoil.x.is_finite()
+            assert anim.drums[d].recoil.x >= -0.5f32 && anim.drums[d].recoil.x <= 1.5f32
+        }
+        for ci in 0u64..CYMBAL_BODY_COUNT {
+            assert anim.cymbals[ci].wobble.x.is_finite()
+            assert anim.cymbals[ci].wobble.x >= -1.5f32 && anim.cymbals[ci].wobble.x <= 1.5f32
+        }
+        assert anim.hh_lift.x.is_finite() && anim.hh_lift.x >= -0.2f32 && anim.hh_lift.x <= 1.25f32
+
+        c0.begin()
+        paint_kit_shells_and_stands(anim, mut c0)
+        assert c0.dropped() == 0
+        c1.begin()
+        paint_kit_drum_heads(anim, mut c1)
+        assert c1.dropped() == 0
+        c2.begin()
+        paint_kit_cymbals(anim, mut c2)
+        assert c2.dropped() == 0
+        c3.begin()
+        paint_kit_fx_overlay(anim, .Some(.SnareRimshot), mut c3)
+        assert c3.dropped() == 0
+    }
+}
+
+test "S2: input meter holds signal presence across >16 ms buffer gaps and resets on stop or reconfigure" {
+    let m = InputMeterState.new()
+    m.update(0.60f32, 0.30f32, true, FRAME_DT_S)
+    assert m.signal_present
+
+    // 4 silent 16.7 ms ticks (~66.7 ms < 100 ms hold) simulate >16 ms hardware buffer reads: no flicker!
+    for _ in 0u64..4 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+        assert m.signal_present
+    }
+    // 4 more silent ticks (> 100 ms hold) expire signal_present cleanly
+    for _ in 0u64..4 {
+        m.update(0.0f32, 0.0f32, false, FRAME_DT_S)
+    }
+    assert !m.signal_present
+
+    // Clip latch clears immediately on reset()
+    m.update(0.995f32, 0.70f32, true, FRAME_DT_S)
+    assert m.clipping && m.peak_hold_norm > 0.9f32
+    m.reset()
+    assert !m.clipping && !m.signal_present && m.rms_norm == 0.0f32 && m.peak_hold_norm == 0.0f32
+}
+
+test "S3: open hi-hat hit-testing tracks visual lift and snare rimshot upper rim aligns with hover" {
+    // At rest (lift 0), top of lifted hi-hat at y = 117.0 is above the closed hi-hat (cy=154, ry=27 -> top 127)
+    assert hit_test_drumkit_with_lift(158.0, 117.0, 0.0) is .None
+    // When open (lift 13.0 -> cy=141, top 114), the exact same point hits HhOpen / HhHalfOpen!
+    let .Some(lifted_hit) = hit_test_drumkit_with_lift(158.0, 117.0, 13.0) else {
+        assert false
+        return
+    }
+    assert lifted_hit.piece == .HhOpen || lifted_hit.piece == .HhHalfOpen
+
+    // Upper snare rim hits SnareRimshot and hover overlay paints with zero drops
+    let .Some(upper_rim) = hit_test_drumkit_with_lift(292.0, 166.0, 0.0) else {
+        assert false
+        return
+    }
+    assert upper_rim.piece == .SnareRimshot
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, KIT_CANVAS_W, KIT_CANVAS_H), 0u64)
+    paint_kit_fx_overlay(KitAnimationState.new(), .Some(.SnareRimshot), mut c)
+    assert c.len() > 0 && c.dropped() == 0
+}

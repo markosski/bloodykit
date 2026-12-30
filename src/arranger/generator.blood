@@ -1,0 +1,979 @@
+namespace bloodykit.arranger
+
+/// Parameters describing one bar to synthesize in the DSP groove & fill generator.
+@derive(Copy, Eq, Show)
+pub struct BarGenSpec {
+    pub style: GenreStyle = .Rock
+    pub time_sig: bloodykit.music.TimeSignature = .FourFour
+    pub feel: bloodykit.music.FeelKind = .Straight
+    pub swing_ratio: f32 = 0.50
+    pub intensity: SectionIntensity = .Medium
+    pub bar_index: u64 = 0
+    pub is_fill: bool = false
+    pub is_section_lift: bool = false
+    pub after_fill: bool = false
+}
+
+/// Returns whether `bar_index` should automatically play a periodic musical fill
+/// (bar 4 short turnaround fill, bar 8 fuller phrase fill, using 0-indexed `bar_index`).
+@budget(max_heap_allocs: 0)
+pub fn is_periodic_fill_bar(bar_index: u64) -> bool {
+    ((bar_index + 1) % 4) == 0
+}
+
+/// Returns whether `bar_index` is the larger 8-bar phrase climax fill.
+@budget(max_heap_allocs: 0)
+pub fn is_major_fill_bar(bar_index: u64) -> bool {
+    ((bar_index + 1) % 8) == 0
+}
+
+/// Computes the off-beat subdivision offset inside one beat based on `feel` & `swing_ratio`.
+@budget(max_heap_allocs: 0)
+priv fn offbeat_sub(feel: bloodykit.music.FeelKind, swing_ratio: f32) -> f32 {
+    match feel {
+        .Straight => 0.50
+        .Shuffle => audio.clamp_f32(if swing_ratio.is_finite() { swing_ratio } else { 0.667 }, 0.58, 0.68)
+    }
+}
+
+priv fn push_hit_ex(
+    mut hits: Vec<PatternHit>,
+    bar_beats: f32,
+    beat_pos: f32,
+    piece: bloodykit.kit.DrumPiece,
+    raw_vel: f32,
+    scale: f32,
+    accent: bool,
+    ghost: bool,
+) {
+    if !beat_pos.is_finite() || beat_pos < 0.0 || beat_pos >= bar_beats {
+        return
+    }
+    let vel = audio.clamp_f32(raw_vel * scale, MIN_HIT_VELOCITY, MAX_HIT_VELOCITY)
+    hits.push(PatternHit { beat_pos, piece, velocity: vel, accent, ghost })
+}
+
+priv fn push_hit(
+    mut hits: Vec<PatternHit>,
+    bar_beats: f32,
+    beat_pos: f32,
+    piece: bloodykit.kit.DrumPiece,
+    raw_vel: f32,
+    scale: f32,
+) {
+    push_hit_ex(mut hits, bar_beats, beat_pos, piece, raw_vel, scale, false, false)
+}
+
+priv fn push_accent(
+    mut hits: Vec<PatternHit>,
+    bar_beats: f32,
+    beat_pos: f32,
+    piece: bloodykit.kit.DrumPiece,
+    raw_vel: f32,
+    scale: f32,
+) {
+    push_hit_ex(mut hits, bar_beats, beat_pos, piece, raw_vel, scale, true, false)
+}
+
+priv fn push_ghost(
+    mut hits: Vec<PatternHit>,
+    bar_beats: f32,
+    beat_pos: f32,
+    piece: bloodykit.kit.DrumPiece,
+    raw_vel: f32,
+    scale: f32,
+) {
+    push_hit_ex(mut hits, bar_beats, beat_pos, piece, raw_vel, scale, false, true)
+}
+
+/// Chooses the primary cymbal/hat timekeeper piece for `(style, intensity, bar_index)`.
+priv fn timekeeper_piece(
+    style: GenreStyle,
+    intensity: SectionIntensity,
+    bar_index: u64,
+) -> bloodykit.kit.DrumPiece {
+    match style {
+        .Rock => match intensity {
+            .Low => .HhClosed
+            .Medium => if (bar_index % 8) >= 4 { .HhHalfOpen } else { .HhClosed }
+            .High => if (bar_index % 4) < 2 { .RideBow } else { .HhOpen }
+        }
+        .Metal => match intensity {
+            .Low => .HhClosed
+            .Medium => .HhHalfOpen
+            .High => if (bar_index % 2) == 0 { .RideBell } else { .China }
+        }
+        .Blues => match intensity {
+            .Low => .HhClosed
+            .Medium => .RideBow
+            .High => .RideBell
+        }
+        .Funk => match intensity {
+            .Low => .HhClosed
+            .Medium => .HhClosed
+            .High => .HhHalfOpen
+        }
+        .Jazz => match intensity {
+            .Low => .RideBow
+            .Medium => .RideBow
+            .High => if (bar_index % 4) == 3 { .RideBell } else { .RideBow }
+        }
+        .Pop => match intensity {
+            .Low => .HhClosed
+            .Medium => .HhClosed
+            .High => if (bar_index % 2) == 0 { .RideBow } else { .HhHalfOpen }
+        }
+    }
+}
+
+/// Chooses the downbeat crash/accent cymbal on section lifts, bar-1 phrase starts, or post-fill resolutions.
+priv fn downbeat_crash_piece(style: GenreStyle, intensity: SectionIntensity, bar_index: u64) -> bloodykit.kit.DrumPiece {
+    match style {
+        .Metal => {
+            if intensity == .High && (bar_index % 2) == 1 {
+                .China
+            } else if (bar_index % 4) == 0 {
+                .Crash1
+            } else {
+                .Crash2
+            }
+        }
+        .Jazz => if intensity == .Low { .Splash } else { .Crash1 }
+        .Funk => if intensity == .High { .Crash2 } else { .Splash }
+        _ => if (bar_index % 8) == 0 { .Crash1 } else { .Crash2 }
+    }
+}
+
+/// Adds downbeat crash resolution when starting a phrase, lifting section intensity, or resolving a fill.
+priv fn maybe_add_downbeat_crash(
+    mut hits: Vec<PatternHit>,
+    spec: BarGenSpec,
+    bar_beats: f32,
+    scale: f32,
+) {
+    let phrase_start = (spec.bar_index % 8) == 0 && spec.intensity != .Low
+    if spec.is_section_lift || spec.after_fill || phrase_start {
+        let cym = downbeat_crash_piece(spec.style, spec.intensity, spec.bar_index)
+        let base_v: f32 = if spec.is_section_lift { 0.90 } else if spec.after_fill { 0.86 } else { 0.78 }
+        push_accent(mut hits, bar_beats, 0.0, cym, base_v, scale)
+    }
+}
+
+// ============================================================================
+// Genre Groove Builders (4/4, 3/4, and 6/8 — Straight & Shuffle)
+// ============================================================================
+
+priv fn build_rock_groove(mut hits: Vec<PatternHit>, spec: BarGenSpec, bar_beats: f32, scale: f32, sub: f32) {
+    let hat = timekeeper_piece(.Rock, spec.intensity, spec.bar_index)
+    let snare_main: bloodykit.kit.DrumPiece = if spec.intensity == .High { .SnareRimshot } else { .SnareCenter }
+    let var_b = (spec.bar_index % 2) == 1
+
+    match spec.time_sig {
+        .FourFour => {
+            // 8th-note timekeeper (straight or shuffle) with open-hat bark -> closed choke on lift bars
+            for b in 0u32..4 {
+                let bf = b.to_f32()
+                let on_hat: bloodykit.kit.DrumPiece = if spec.intensity == .High && b == 3 { .HhOpen } else { hat }
+                push_hit(mut hits, bar_beats, bf, on_hat, if b % 2 == 0 { 0.76 } else { 0.68 }, scale)
+                let off_hat: bloodykit.kit.DrumPiece = if b == 3 && spec.intensity == .Medium && var_b { .HhOpen } else { hat }
+                push_hit(mut hits, bar_beats, bf + sub, off_hat, 0.60, scale)
+            }
+            // Kick & backbeat snare
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.92, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare_main, 0.90, scale)
+            push_accent(mut hits, bar_beats, 2.0, .Kick, 0.86, scale)
+            if var_b || spec.intensity != .Low {
+                push_hit(mut hits, bar_beats, 2.0 + sub, .Kick, 0.78, scale)
+            }
+            push_accent(mut hits, bar_beats, 3.0, snare_main, 0.92, scale)
+            if spec.intensity == .High {
+                push_hit(mut hits, bar_beats, 0.0 + sub, .Kick, 0.74, scale)
+                push_ghost(mut hits, bar_beats, 1.75, .SnareGhost, 0.34, scale)
+                push_hit(mut hits, bar_beats, 3.0 + sub, .Kick, 0.76, scale)
+            } else if spec.intensity == .Medium && var_b {
+                push_ghost(mut hits, bar_beats, 1.75, .SnareGhost, 0.30, scale)
+            }
+        }
+        .ThreeFour => {
+            for b in 0u32..3 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, if b == 0 { 0.78 } else { 0.66 }, scale)
+                push_hit(mut hits, bar_beats, bf + sub, hat, 0.56, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.92, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare_main, 0.84, scale)
+            if spec.intensity != .Low {
+                push_hit(mut hits, bar_beats, 1.0 + sub, .Kick, 0.74, scale)
+            }
+            push_accent(mut hits, bar_beats, 2.0, snare_main, 0.88, scale)
+            if spec.intensity == .High {
+                push_hit(mut hits, bar_beats, 2.0 + sub, .Kick, 0.78, scale)
+            }
+        }
+        .SixEight => {
+            // Compound 6/8 rock ballad/anthem: pulse on 1 (0.0) & backbeat on 4 (3.0)
+            for b in 0u32..6 {
+                let bf = b.to_f32()
+                let v: f32 = if b == 0 || b == 3 { 0.76 } else { 0.58 }
+                let p: bloodykit.kit.DrumPiece = if b == 5 && spec.intensity == .High { .HhOpen } else { hat }
+                push_hit(mut hits, bar_beats, bf, p, v, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.92, scale)
+            if spec.intensity != .Low {
+                push_hit(mut hits, bar_beats, 2.0, .Kick, 0.78, scale)
+            }
+            push_accent(mut hits, bar_beats, 3.0, snare_main, 0.90, scale)
+            if var_b || spec.intensity == .High {
+                push_hit(mut hits, bar_beats, 4.0, .Kick, 0.76, scale)
+                push_hit(mut hits, bar_beats, 5.0, .Kick, 0.80, scale)
+            }
+        }
+    }
+}
+
+priv fn build_metal_groove(mut hits: Vec<PatternHit>, spec: BarGenSpec, bar_beats: f32, scale: f32, sub: f32) {
+    let hat = timekeeper_piece(.Metal, spec.intensity, spec.bar_index)
+    let snare: bloodykit.kit.DrumPiece = if spec.intensity == .Low { .SnareCenter } else { .SnareRimshot }
+    let fast_kick = spec.intensity == .High
+
+    match spec.time_sig {
+        .FourFour => {
+            for b in 0u32..4 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, 0.84, scale)
+                push_hit(mut hits, bar_beats, bf + sub, hat, 0.74, scale)
+            }
+            // Driving double-kick / gallop patterns
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.96, scale)
+            push_hit(mut hits, bar_beats, 0.25, .Kick, 0.84, scale)
+            push_hit(mut hits, bar_beats, 0.50, .Kick, 0.88, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare, 0.95, scale)
+            push_hit(mut hits, bar_beats, 1.50, .Kick, 0.86, scale)
+            push_accent(mut hits, bar_beats, 2.0, .Kick, 0.94, scale)
+            push_hit(mut hits, bar_beats, 2.25, .Kick, 0.84, scale)
+            push_hit(mut hits, bar_beats, 2.50, .Kick, 0.88, scale)
+            push_accent(mut hits, bar_beats, 3.0, snare, 0.96, scale)
+            if fast_kick {
+                push_hit(mut hits, bar_beats, 0.75, .Kick, 0.82, scale)
+                push_hit(mut hits, bar_beats, 1.75, .Kick, 0.84, scale)
+                push_hit(mut hits, bar_beats, 2.75, .Kick, 0.82, scale)
+                push_hit(mut hits, bar_beats, 3.50, .Kick, 0.88, scale)
+                push_hit(mut hits, bar_beats, 3.75, .Kick, 0.84, scale)
+                push_accent(mut hits, bar_beats, 2.0, .China, 0.86, scale)
+            } else {
+                push_hit(mut hits, bar_beats, 3.50, .Kick, 0.84, scale)
+            }
+        }
+        .ThreeFour => {
+            for b in 0u32..3 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, 0.84, scale)
+                push_hit(mut hits, bar_beats, bf + sub, hat, 0.74, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.96, scale)
+            push_hit(mut hits, bar_beats, 0.25, .Kick, 0.84, scale)
+            push_hit(mut hits, bar_beats, 0.50, .Kick, 0.86, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare, 0.94, scale)
+            push_hit(mut hits, bar_beats, 1.50, .Kick, 0.88, scale)
+            push_accent(mut hits, bar_beats, 2.0, snare, 0.92, scale)
+            if fast_kick {
+                push_hit(mut hits, bar_beats, 2.25, .Kick, 0.84, scale)
+                push_hit(mut hits, bar_beats, 2.50, .Kick, 0.86, scale)
+            }
+        }
+        .SixEight => {
+            for b in 0u32..6 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, if b % 3 == 0 { 0.86 } else { 0.72 }, scale)
+                if fast_kick && (b == 0 || b == 1 || b == 4 || b == 5) {
+                    push_hit(mut hits, bar_beats, bf + 0.5, .Kick, 0.82, scale)
+                }
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.96, scale)
+            push_hit(mut hits, bar_beats, 1.0, .Kick, 0.86, scale)
+            push_hit(mut hits, bar_beats, 2.0, .Kick, 0.88, scale)
+            push_accent(mut hits, bar_beats, 3.0, snare, 0.95, scale)
+            push_hit(mut hits, bar_beats, 4.0, .Kick, 0.86, scale)
+            push_hit(mut hits, bar_beats, 5.0, .Kick, 0.90, scale)
+        }
+    }
+}
+
+priv fn build_blues_groove(mut hits: Vec<PatternHit>, spec: BarGenSpec, bar_beats: f32, scale: f32, sub: f32) {
+    // Blues naturally uses triplet shuffle when feel is Shuffle
+    let shuf = if spec.feel == .Shuffle { sub } else { 0.50 }
+    let hat = timekeeper_piece(.Blues, spec.intensity, spec.bar_index)
+    let snare: bloodykit.kit.DrumPiece = match spec.intensity {
+        .Low => .SnareSidestick
+        .Medium => .SnareCenter
+        .High => .SnareRimshot
+    }
+
+    match spec.time_sig {
+        .FourFour => {
+            for b in 0u32..4 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, if b % 2 == 0 { 0.74 } else { 0.64 }, scale)
+                push_hit(mut hits, bar_beats, bf + shuf, hat, 0.58, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.88, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare, 0.84, scale)
+            push_hit(mut hits, bar_beats, 1.0, .HhPedal, 0.52, scale)
+            push_accent(mut hits, bar_beats, 2.0, .Kick, 0.84, scale)
+            push_accent(mut hits, bar_beats, 3.0, snare, 0.86, scale)
+            push_hit(mut hits, bar_beats, 3.0, .HhPedal, 0.52, scale)
+            if spec.intensity != .Low {
+                push_ghost(mut hits, bar_beats, 1.0 + shuf, .SnareGhost, 0.30, scale)
+                push_hit(mut hits, bar_beats, 2.0 + shuf, .Kick, 0.70, scale)
+            }
+            if spec.intensity == .High {
+                push_ghost(mut hits, bar_beats, 3.0 + shuf, .SnareGhost, 0.36, scale)
+            }
+        }
+        .ThreeFour => {
+            for b in 0u32..3 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, if b == 0 { 0.74 } else { 0.62 }, scale)
+                push_hit(mut hits, bar_beats, bf + shuf, hat, 0.55, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.88, scale)
+            push_hit(mut hits, bar_beats, 1.0, .HhPedal, 0.50, scale)
+            push_accent(mut hits, bar_beats, 2.0, snare, 0.84, scale)
+            if spec.intensity != .Low {
+                push_ghost(mut hits, bar_beats, 2.0 + shuf, .SnareGhost, 0.32, scale)
+            }
+        }
+        .SixEight => {
+            // Classic slow 6/8 blues (6 eighth pulses: strong 1, juicy backbeat on 4)
+            for b in 0u32..6 {
+                let bf = b.to_f32()
+                let v: f32 = if b == 0 || b == 3 { 0.76 } else { 0.54 }
+                push_hit(mut hits, bar_beats, bf, hat, v, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.90, scale)
+            push_hit(mut hits, bar_beats, 2.0, .Kick, 0.72, scale)
+            push_accent(mut hits, bar_beats, 3.0, snare, 0.86, scale)
+            push_hit(mut hits, bar_beats, 3.0, .HhPedal, 0.50, scale)
+            if spec.intensity != .Low {
+                push_ghost(mut hits, bar_beats, 4.0, .SnareGhost, 0.28, scale)
+                push_hit(mut hits, bar_beats, 5.0, .Kick, 0.76, scale)
+            }
+            if spec.intensity == .High {
+                push_ghost(mut hits, bar_beats, 5.5, .SnareGhost, 0.32, scale)
+            }
+        }
+    }
+}
+
+priv fn build_funk_groove(mut hits: Vec<PatternHit>, spec: BarGenSpec, bar_beats: f32, scale: f32, sub: f32) {
+    let hat = timekeeper_piece(.Funk, spec.intensity, spec.bar_index)
+    let snare: bloodykit.kit.DrumPiece = if spec.intensity == .High { .SnareRimshot } else { .SnareCenter }
+    let var_b = (spec.bar_index % 2) == 1
+
+    match spec.time_sig {
+        .FourFour => {
+            // Crisp 16th-note hi-hat pocket with syncopated open-hat bark & immediate closed choke
+            for b in 0u32..4 {
+                let bf = b.to_f32()
+                let h0: bloodykit.kit.DrumPiece = if b == 0 { .HhClosed } else { hat }
+                push_hit(mut hits, bar_beats, bf, h0, 0.76, scale)
+                push_hit(mut hits, bar_beats, bf + 0.25, .HhClosed, 0.44, scale)
+                let h_and: bloodykit.kit.DrumPiece = if b == 1 && spec.intensity != .Low { .HhOpen } else { hat }
+                push_hit(mut hits, bar_beats, bf + sub, h_and, 0.64, scale)
+                push_hit(mut hits, bar_beats, bf + 0.75, .HhClosed, 0.48, scale)
+            }
+            // Syncopated funk kick + crisp backbeat + signature ghost notes
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.92, scale)
+            push_hit(mut hits, bar_beats, 0.75, .Kick, 0.78, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare, 0.90, scale)
+            push_ghost(mut hits, bar_beats, 1.75, .SnareGhost, 0.34, scale)
+            push_ghost(mut hits, bar_beats, 2.25, .SnareGhost, 0.30, scale)
+            push_hit(mut hits, bar_beats, 2.50, .Kick, 0.84, scale)
+            push_accent(mut hits, bar_beats, 3.0, snare, 0.92, scale)
+            push_ghost(mut hits, bar_beats, 3.75, .SnareGhost, 0.34, scale)
+            if var_b && spec.intensity != .Low {
+                push_hit(mut hits, bar_beats, 1.50, .Splash, 0.68, scale)
+                push_hit(mut hits, bar_beats, 3.25, .Kick, 0.76, scale)
+            }
+        }
+        .ThreeFour => {
+            for b in 0u32..3 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, 0.74, scale)
+                push_hit(mut hits, bar_beats, bf + 0.25, .HhClosed, 0.44, scale)
+                let h_and: bloodykit.kit.DrumPiece = if b == 2 && spec.intensity == .High { .HhOpen } else { hat }
+                push_hit(mut hits, bar_beats, bf + sub, h_and, 0.62, scale)
+                push_hit(mut hits, bar_beats, bf + 0.75, .HhClosed, 0.46, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.90, scale)
+            push_hit(mut hits, bar_beats, 0.75, .Kick, 0.76, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare, 0.88, scale)
+            push_ghost(mut hits, bar_beats, 1.75, .SnareGhost, 0.32, scale)
+            push_hit(mut hits, bar_beats, 2.25, .Kick, 0.78, scale)
+            push_hit(mut hits, bar_beats, 2.50, snare, 0.82, scale)
+        }
+        .SixEight => {
+            for b in 0u32..6 {
+                let bf = b.to_f32()
+                let p: bloodykit.kit.DrumPiece = if b == 4 && spec.intensity != .Low { .HhOpen } else { hat }
+                push_hit(mut hits, bar_beats, bf, p, if b % 3 == 0 { 0.76 } else { 0.56 }, scale)
+                push_hit(mut hits, bar_beats, bf + 0.5, .HhClosed, 0.44, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.90, scale)
+            push_hit(mut hits, bar_beats, 1.5, .Kick, 0.76, scale)
+            push_ghost(mut hits, bar_beats, 2.5, .SnareGhost, 0.32, scale)
+            push_accent(mut hits, bar_beats, 3.0, snare, 0.90, scale)
+            push_hit(mut hits, bar_beats, 4.5, .Kick, 0.78, scale)
+            push_ghost(mut hits, bar_beats, 5.5, .SnareGhost, 0.34, scale)
+        }
+    }
+}
+
+priv fn build_jazz_groove(mut hits: Vec<PatternHit>, spec: BarGenSpec, bar_beats: f32, scale: f32, sub: f32) {
+    let ride = timekeeper_piece(.Jazz, spec.intensity, spec.bar_index)
+    let skip = if spec.feel == .Shuffle { sub } else { 0.667 }
+    let comp_snare: bloodykit.kit.DrumPiece = if spec.intensity == .Low { .SnareSidestick } else { .SnareGhost }
+    let var_b = (spec.bar_index % 2) == 1
+
+    match spec.time_sig {
+        .FourFour => {
+            // Classic spang-a-lang ride cymbal + crisp hi-hat pedal on 2 & 4
+            push_accent(mut hits, bar_beats, 0.0, ride, 0.72, scale)
+            push_hit(mut hits, bar_beats, 1.0, ride, 0.66, scale)
+            push_hit(mut hits, bar_beats, 1.0 + skip, ride, 0.56, scale)
+            push_accent(mut hits, bar_beats, 2.0, ride, 0.72, scale)
+            push_hit(mut hits, bar_beats, 3.0, ride, 0.66, scale)
+            push_hit(mut hits, bar_beats, 3.0 + skip, ride, 0.58, scale)
+
+            push_accent(mut hits, bar_beats, 1.0, .HhPedal, 0.62, scale)
+            push_accent(mut hits, bar_beats, 3.0, .HhPedal, 0.64, scale)
+
+            // Feathered kick & interactive comping
+            push_hit(mut hits, bar_beats, 0.0, .Kick, 0.44, scale)
+            push_hit(mut hits, bar_beats, 2.0, .Kick, 0.40, scale)
+            if var_b {
+                push_ghost(mut hits, bar_beats, 0.0 + skip, comp_snare, 0.42, scale)
+                push_hit(mut hits, bar_beats, 2.0 + skip, .SnareCenter, 0.58, scale)
+            } else {
+                push_ghost(mut hits, bar_beats, 1.0 + skip, comp_snare, 0.38, scale)
+                push_hit(mut hits, bar_beats, 3.0 + skip, .Kick, 0.52, scale)
+            }
+            if spec.intensity == .High {
+                push_hit(mut hits, bar_beats, 2.0 + skip, .Splash, 0.62, scale)
+            }
+        }
+        .ThreeFour => {
+            // Jazz waltz: ride skip on beat 2 & 3, hi-hat pedal on beat 2
+            push_accent(mut hits, bar_beats, 0.0, ride, 0.72, scale)
+            push_hit(mut hits, bar_beats, 1.0, ride, 0.64, scale)
+            push_hit(mut hits, bar_beats, 1.0 + skip, ride, 0.54, scale)
+            push_hit(mut hits, bar_beats, 2.0, ride, 0.66, scale)
+            push_hit(mut hits, bar_beats, 2.0 + skip, ride, 0.54, scale)
+
+            push_accent(mut hits, bar_beats, 1.0, .HhPedal, 0.60, scale)
+            push_hit(mut hits, bar_beats, 0.0, .Kick, 0.46, scale)
+            push_ghost(mut hits, bar_beats, 2.0, comp_snare, 0.44, scale)
+        }
+        .SixEight => {
+            // Afro-jazz 6/8 ride bell/bow groove
+            push_accent(mut hits, bar_beats, 0.0, ride, 0.74, scale)
+            push_hit(mut hits, bar_beats, 2.0, ride, 0.62, scale)
+            push_hit(mut hits, bar_beats, 3.0, ride, 0.70, scale)
+            push_hit(mut hits, bar_beats, 4.0, ride, 0.58, scale)
+            push_hit(mut hits, bar_beats, 5.0, ride, 0.64, scale)
+
+            push_hit(mut hits, bar_beats, 0.0, .Kick, 0.52, scale)
+            push_accent(mut hits, bar_beats, 3.0, .HhPedal, 0.60, scale)
+            push_ghost(mut hits, bar_beats, 2.0, comp_snare, 0.42, scale)
+            push_hit(mut hits, bar_beats, 5.0, .Kick, 0.50, scale)
+        }
+    }
+}
+
+priv fn build_pop_groove(mut hits: Vec<PatternHit>, spec: BarGenSpec, bar_beats: f32, scale: f32, sub: f32) {
+    let hat = timekeeper_piece(.Pop, spec.intensity, spec.bar_index)
+    let snare: bloodykit.kit.DrumPiece = match spec.intensity {
+        .Low => .SnareSidestick
+        .Medium => .SnareCenter
+        .High => .SnareRimshot
+    }
+    let var_b = (spec.bar_index % 2) == 1
+
+    match spec.time_sig {
+        .FourFour => {
+            for b in 0u32..4 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, if b % 2 == 0 { 0.70 } else { 0.58 }, scale)
+                let off_p: bloodykit.kit.DrumPiece = if b == 3 && spec.intensity == .High { .HhOpen } else { hat }
+                push_hit(mut hits, bar_beats, bf + sub, off_p, 0.54, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.88, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare, 0.84, scale)
+            if spec.intensity == .High {
+                // Four-on-the-floor / energetic chorus drive
+                push_hit(mut hits, bar_beats, 1.0, .Kick, 0.78, scale)
+                push_accent(mut hits, bar_beats, 2.0, .Kick, 0.86, scale)
+                push_hit(mut hits, bar_beats, 3.0, .Kick, 0.78, scale)
+                push_accent(mut hits, bar_beats, 3.0, snare, 0.88, scale)
+            } else {
+                push_accent(mut hits, bar_beats, 2.0, .Kick, 0.82, scale)
+                if var_b {
+                    push_hit(mut hits, bar_beats, 2.0 + sub, .Kick, 0.74, scale)
+                }
+                push_accent(mut hits, bar_beats, 3.0, snare, 0.86, scale)
+            }
+        }
+        .ThreeFour => {
+            for b in 0u32..3 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, if b == 0 { 0.72 } else { 0.58 }, scale)
+                push_hit(mut hits, bar_beats, bf + sub, hat, 0.50, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.86, scale)
+            push_accent(mut hits, bar_beats, 1.0, snare, 0.78, scale)
+            push_accent(mut hits, bar_beats, 2.0, snare, 0.82, scale)
+            if spec.intensity == .High {
+                push_hit(mut hits, bar_beats, 1.0 + sub, .Kick, 0.74, scale)
+            }
+        }
+        .SixEight => {
+            for b in 0u32..6 {
+                let bf = b.to_f32()
+                push_hit(mut hits, bar_beats, bf, hat, if b % 3 == 0 { 0.72 } else { 0.52 }, scale)
+            }
+            push_accent(mut hits, bar_beats, 0.0, .Kick, 0.88, scale)
+            push_hit(mut hits, bar_beats, 2.0, .Kick, 0.74, scale)
+            push_accent(mut hits, bar_beats, 3.0, snare, 0.84, scale)
+            if var_b || spec.intensity == .High {
+                push_hit(mut hits, bar_beats, 5.0, .Kick, 0.76, scale)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Musical Fill Overlays (Bar 4 Turnaround, Bar 8 Phrase Climax, Lift Transitions)
+// ============================================================================
+
+/// Appends a genre- and meter-idiomatic fill over the tail of the bar (after trimming
+/// overlapping groove hits from `fill_start..bar_beats`).
+priv fn apply_musical_fill(mut hits: Vec<PatternHit>, spec: BarGenSpec, bar_beats: f32, scale: f32) {
+    let major = is_major_fill_bar(spec.bar_index)
+    let fill_start: f32 = match spec.time_sig {
+        .FourFour => if major { 2.0 } else { 3.0 }
+        .ThreeFour => if major { 1.0 } else { 2.0 }
+        .SixEight => if major { 3.0 } else { 4.0 }
+    }
+
+    // Keep groove hits strictly before `fill_start` so the fill speaks cleanly.
+    let kept: Vec<PatternHit> = Vec.with_capacity(hits.len() + 16)
+    for h in hits {
+        if h.beat_pos < fill_start - 0.001 {
+            kept.push(h)
+        }
+    }
+    hits.clear()
+    for h in kept {
+        hits.push(h)
+    }
+
+    let span = bar_beats - fill_start
+    match spec.style {
+        .Metal => {
+            // Fast 16th-note snare + tom cascade with double-kick underneath
+            let steps: u32 = if major { 8 } else { 4 }
+            let step_len = span / steps.to_f32()
+            for i in 0u32..steps {
+                let pos = fill_start + i.to_f32() * step_len
+                let piece: bloodykit.kit.DrumPiece = if i < steps / 4 {
+                    .SnareRimshot
+                } else if i < steps / 2 {
+                    .TomHigh
+                } else if i < (steps * 3) / 4 {
+                    .TomMid
+                } else {
+                    .TomFloor
+                }
+                let v = 0.80 + 0.14 * (i.to_f32() / steps.to_f32())
+                push_hit_ex(mut hits, bar_beats, pos, piece, v, scale, i == 0 || i == steps - 1, false)
+                if i % 2 == 0 {
+                    push_hit(mut hits, bar_beats, pos, .Kick, 0.86, scale)
+                }
+            }
+        }
+        .Jazz => {
+            // Interactive snare/high-tom/kick triplet turnaround
+            let steps: u32 = if major { 6 } else { 3 }
+            let step_len = span / steps.to_f32()
+            for i in 0u32..steps {
+                let pos = fill_start + i.to_f32() * step_len
+                let piece: bloodykit.kit.DrumPiece = match i % 3 {
+                    0 => .SnareCenter
+                    1 => .TomHigh
+                    _ => .Kick
+                }
+                let v: f32 = if i == steps - 1 { 0.78 } else { 0.62 }
+                push_hit_ex(mut hits, bar_beats, pos, piece, v, scale, i == steps - 1, false)
+            }
+            push_hit(mut hits, bar_beats, fill_start, .HhPedal, 0.56, scale)
+        }
+        .Funk => {
+            // Syncopated 16th-note ghost-to-rimshot + tom + splash turnaround
+            let steps: u32 = if major { 8 } else { 4 }
+            let step_len = span / steps.to_f32()
+            for i in 0u32..steps {
+                let pos = fill_start + i.to_f32() * step_len
+                if i == steps - 1 {
+                    push_accent(mut hits, bar_beats, pos, .SnareRimshot, 0.92, scale)
+                    push_hit(mut hits, bar_beats, pos, .Splash, 0.72, scale)
+                } else if i % 2 == 1 {
+                    push_ghost(mut hits, bar_beats, pos, .SnareGhost, 0.36, scale)
+                } else if i == 0 {
+                    push_hit(mut hits, bar_beats, pos, .SnareCenter, 0.82, scale)
+                } else {
+                    push_hit(mut hits, bar_beats, pos, .TomHigh, 0.78, scale)
+                }
+            }
+        }
+        .Blues => {
+            // Triplet snare -> mid tom -> floor tom blues turnaround
+            let steps: u32 = if major { 6 } else { 3 }
+            let step_len = span / steps.to_f32()
+            for i in 0u32..steps {
+                let pos = fill_start + i.to_f32() * step_len
+                let piece: bloodykit.kit.DrumPiece = if i < steps / 3 {
+                    .SnareCenter
+                } else if i < (steps * 2) / 3 {
+                    .TomMid
+                } else {
+                    .TomFloor
+                }
+                push_hit(mut hits, bar_beats, pos, piece, 0.76 + 0.10 * (i.to_f32() / steps.to_f32()), scale)
+            }
+            push_hit(mut hits, bar_beats, fill_start, .Kick, 0.84, scale)
+        }
+        .Rock | .Pop => {
+            // Classic descending snare -> high tom -> mid tom -> floor tom crescendo
+            let steps: u32 = if major { 8 } else { 4 }
+            let step_len = span / steps.to_f32()
+            for i in 0u32..steps {
+                let pos = fill_start + i.to_f32() * step_len
+                let piece: bloodykit.kit.DrumPiece = if i < steps / 4 {
+                    .SnareCenter
+                } else if i < steps / 2 {
+                    .TomHigh
+                } else if i < (steps * 3) / 4 {
+                    .TomMid
+                } else {
+                    .TomFloor
+                }
+                let v = 0.74 + 0.18 * (i.to_f32() / steps.to_f32())
+                push_hit_ex(mut hits, bar_beats, pos, piece, v, scale, i == steps - 1, false)
+            }
+            push_hit(mut hits, bar_beats, fill_start, .Kick, 0.82, scale)
+            if major {
+                push_hit(mut hits, bar_beats, bar_beats - step_len, .Kick, 0.86, scale)
+            }
+        }
+    }
+}
+
+/// Generates a complete, sorted, validated 1-bar `BarPattern` for any of the 6 genres,
+/// 3 v1 time signatures (`4/4`, `3/4`, `6/8`), straight/shuffle feels, dynamic section
+/// intensity levels, and optional musical fills.
+pub fn generate_bar_pattern(spec: BarGenSpec) -> BarPattern {
+    let bar_beats = spec.time_sig.beats_per_bar().to_f32()
+    let scale = spec.intensity.velocity_scale()
+    let sub = offbeat_sub(spec.feel, spec.swing_ratio)
+    let hits: Vec<PatternHit> = Vec.with_capacity(32)
+
+    maybe_add_downbeat_crash(mut hits, spec, bar_beats, scale)
+
+    match spec.style {
+        .Rock => build_rock_groove(mut hits, spec, bar_beats, scale, sub)
+        .Metal => build_metal_groove(mut hits, spec, bar_beats, scale, sub)
+        .Blues => build_blues_groove(mut hits, spec, bar_beats, scale, sub)
+        .Funk => build_funk_groove(mut hits, spec, bar_beats, scale, sub)
+        .Jazz => build_jazz_groove(mut hits, spec, bar_beats, scale, sub)
+        .Pop => build_pop_groove(mut hits, spec, bar_beats, scale, sub)
+    }
+
+    if spec.is_fill {
+        apply_musical_fill(mut hits, spec, bar_beats, scale)
+    }
+
+    let pat = BarPattern {
+        style: spec.style,
+        time_sig: spec.time_sig,
+        feel: spec.feel,
+        intensity: spec.intensity,
+        is_fill: spec.is_fill,
+        hits,
+    }
+    pat.sort_hits()
+    pat
+}
+
+// ============================================================================
+// ADR 0002 Phase 3: Immutable Phrase Composer (4 or 8 Bars)
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn riff_base_intensity(energy: f32, brightness: f32) -> SectionIntensity {
+    let e = audio.clamp_f32(if energy.is_finite() { energy } else { 0.5 }, 0.0, 1.0)
+    let br = audio.clamp_f32(if brightness.is_finite() { brightness } else { 0.5 }, 0.0, 1.0)
+    if e >= 0.70 || (e >= 0.62 && br >= 0.68) {
+        .High
+    } else if e < 0.36 {
+        .Low
+    } else {
+        .Medium
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lift_intensity(lvl: SectionIntensity) -> SectionIntensity {
+    match lvl {
+        .Low => .Medium
+        .Medium => .High
+        .High => .High
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_tail_start(time_sig: bloodykit.music.TimeSignature, major: bool) -> f32 {
+    match time_sig {
+        .FourFour => if major { 2.0 } else { 3.0 }
+        .ThreeFour => if major { 1.0 } else { 2.0 }
+        .SixEight => if major { 3.0 } else { 4.0 }
+    }
+}
+
+/// Shapes cymbal choice from riff spectral brightness so bright takes favor open/bell/bright
+/// cymbals and dark/warm takes favor tighter closed hats and warmer ride bow.
+priv fn apply_brightness_cymbals(
+    mut hits: Vec<PatternHit>,
+    brightness: f32,
+    is_lift_bar: bool,
+) {
+    let br = audio.clamp_f32(if brightness.is_finite() { brightness } else { 0.5 }, 0.0, 1.0)
+    for i in 0u64..hits.len() {
+        let h = hits[i]
+        let next_piece: bloodykit.kit.DrumPiece = if br >= 0.65 {
+            match h.piece {
+                .HhClosed => if is_lift_bar { .HhOpen } else { .HhHalfOpen }
+                .RideBow => .RideBell
+                .Crash1 => .Crash2
+                _ => h.piece
+            }
+        } else if br <= 0.35 {
+            match h.piece {
+                .HhOpen => .HhHalfOpen
+                .HhHalfOpen => .HhClosed
+                .RideBell => .RideBow
+                .China => .Crash1
+                _ => h.piece
+            }
+        } else {
+            h.piece
+        }
+        if next_piece != h.piece {
+            h.piece = next_piece
+            hits[i] = h
+        }
+    }
+}
+
+/// Aligns kick accents toward strong riff accent slots from Bar 1 / Bar 2 and uses
+/// `palm_mute_density` to shape kick density without crowding primary snare backbeats
+/// or intruding into fill tails.
+priv fn apply_riff_kick_shaping(
+    mut hits: Vec<PatternHit>,
+    accents: [f32],
+    bar_beats: f32,
+    palm_mute_density: f32,
+    energy_scale: f32,
+    fill_limit: f32,
+) {
+    let slots = accents.len()
+    if slots == 0 {
+        return
+    }
+    let pm = audio.clamp_f32(if palm_mute_density.is_finite() { palm_mute_density } else { 0.0 }, 0.0, 1.0)
+    // Higher palm-mute density lowers the accent threshold and increases the extra kick budget.
+    let threshold = 0.62 - 0.24 * pm
+    let max_added: u64 = 2 + (pm * 4.0).round().to_u64()
+    let added: u64 = 0
+    let slot_beats = bar_beats / slots.to_f32()
+
+    for s in 0u64..slots {
+        let strength = accents[s]
+        if strength < threshold {
+            continue
+        }
+        let pos = s.to_f32() * slot_beats
+        if pos >= fill_limit - 0.01 {
+            continue
+        }
+
+        // Check whether a kick or primary snare already sits near this slot.
+        let kick_idx: Option<u64> = .None
+        let has_snare = false
+        for i in 0u64..hits.len() {
+            let h = hits[i]
+            if (h.beat_pos - pos).abs() <= 0.09 {
+                if h.piece == .Kick {
+                    kick_idx = .Some(i)
+                } else if h.piece == .SnareCenter || h.piece == .SnareRimshot {
+                    has_snare = true
+                }
+            }
+        }
+
+        if kick_idx is .Some(ki) {
+            let h = hits[ki]
+            h.velocity = audio.clamp_f32(h.velocity + 0.08 * strength, MIN_HIT_VELOCITY, MAX_HIT_VELOCITY)
+            h.accent = true
+            hits[ki] = h
+        } else if !has_snare && added < max_added {
+            let raw_v = 0.72 + 0.24 * strength
+            push_hit_ex(mut hits, bar_beats, pos, .Kick, raw_v, energy_scale, strength >= 0.72, false)
+            added += 1
+        }
+    }
+}
+
+/// Composes a complete, immutable 4- or 8-bar `ComposedPhrase` from a completed 2-bar `RiffTake`
+/// and its `RiffAnalysis` summary, reusing genre scoring, pattern generation, and deterministic
+/// pre-baked humanization so every loop iteration repeats identically.
+pub fn compose_phrase(
+    take: bloodykit.dsp.RiffTake,
+    analysis: bloodykit.dsp.RiffAnalysis,
+    length: PhraseLength,
+    override_style: bloodykit.music.StyleOverride,
+    humanizer: Humanizer,
+) -> ComposedPhrase {
+    let bar_count = length.bars()
+    let style = classify_riff_style(analysis, override_style)
+    let base_intensity = riff_base_intensity(analysis.energy, analysis.brightness)
+    let bar_pulses = take.meter.beats_per_bar().to_f64()
+    let bar_beats = take.meter.beats_per_bar().to_f32()
+    let pulse_period = if take.meter == .SixEight {
+        take.beat_period_samples / 3.0
+    } else {
+        take.beat_period_samples
+    }
+    let total_samples = (bar_count.to_f64() * bar_pulses * pulse_period).round().to_i64()
+    let safe_energy = audio.clamp_f32(
+        if analysis.energy.is_finite() { analysis.energy } else { 0.5 },
+        0.0,
+        1.0,
+    )
+    let energy_scale = 0.78 + 0.30 * safe_energy
+    let sr = if take.sample_rate > 0 { take.sample_rate.to_f64() } else { bloodykit.dsp.DSP_SAMPLE_RATE_F64 }
+
+    let phrase_hits: Vec<PhraseHit> = Vec.with_capacity(bar_count * 24)
+
+    for b in 0u64..bar_count {
+        let is_last_bar = b + 1 == bar_count
+        let is_lift_start = (bar_count == 4 && b == 2) || (bar_count == 8 && b == 4)
+        let is_lift_section = (bar_count == 4 && b >= 2) || (bar_count == 8 && b >= 4)
+        let bar_intensity = if is_lift_section { lift_intensity(base_intensity) } else { base_intensity }
+        let is_fill = is_last_bar
+        let major_fill = is_fill && is_major_fill_bar(b)
+        let fill_start = if is_fill { fill_tail_start(take.meter, major_fill) } else { bar_beats }
+
+        let spec = BarGenSpec {
+            style,
+            time_sig: take.meter,
+            feel: analysis.feel,
+            swing_ratio: analysis.swing_ratio,
+            intensity: bar_intensity,
+            bar_index: b,
+            is_fill,
+            is_section_lift: is_lift_start,
+            after_fill: false,
+        }
+        let pat = generate_bar_pattern(spec)
+
+        // Shape cymbals from brightness and kicks from alternating Bar 1 / Bar 2 riff accents + palm-mute density.
+        apply_brightness_cymbals(mut pat.hits, analysis.brightness, is_lift_section)
+        let accents = if b % 2 == 0 {
+            analysis.bar1_accents.view_of()
+        } else {
+            analysis.bar2_accents.view_of()
+        }
+        apply_riff_kick_shaping(
+            mut pat.hits,
+            accents,
+            bar_beats,
+            analysis.palm_mute_density,
+            bar_intensity.velocity_scale(),
+            fill_start,
+        )
+
+        // Apply continuous energy dynamic contour across all hits in the bar.
+        for i in 0u64..pat.hits.len() {
+            let h = pat.hits[i]
+            h.velocity = audio.clamp_f32(h.velocity * energy_scale, MIN_HIT_VELOCITY, MAX_HIT_VELOCITY)
+            pat.hits[i] = h
+        }
+        pat.sort_hits()
+
+        // Pre-bake deterministic humanization per hit so every loop wrap repeats identically,
+        // clamping against phrase-relative bar bounds consistent with `ComposedPhrase.validate`.
+        let bar_start_sample = (b.to_f64() * bar_pulses * pulse_period).round().to_i64()
+        let bar_end_sample = std.num.min(
+            ((b + 1).to_f64() * bar_pulses * pulse_period).round().to_i64(),
+            total_samples,
+        )
+        for hit_idx in 0u64..pat.hits.len() {
+            let h = pat.hits[hit_idx]
+            let hum = humanizer.apply(b, hit_idx, h, sr)
+            let nominal_phrase = ((b.to_f64() * bar_pulses + h.beat_pos.to_f64()) * pulse_period).round().to_i64()
+            let off = hum.timing_offset_samples
+            if nominal_phrase + off < bar_start_sample {
+                off = bar_start_sample - nominal_phrase
+            }
+            if bar_end_sample > bar_start_sample && nominal_phrase + off >= bar_end_sample {
+                off = (bar_end_sample - 1) - nominal_phrase
+            }
+            let hit_is_fill = is_fill && h.beat_pos >= fill_start - 0.001
+            phrase_hits.push(PhraseHit {
+                bar_index: b,
+                beat_pos: h.beat_pos,
+                timing_offset_samples: off,
+                piece: h.piece,
+                velocity: hum.velocity,
+                accent: h.accent,
+                ghost: h.ghost,
+                is_fill: hit_is_fill,
+            })
+        }
+    }
+
+    ComposedPhrase {
+        request_id: take.request_id,
+        meter: take.meter,
+        bpm: take.bpm,
+        beat_period_samples: take.beat_period_samples,
+        fixed_grid_origin: take.fixed_grid_origin,
+        bar_count,
+        style,
+        feel: analysis.feel,
+        swing_ratio: analysis.swing_ratio,
+        base_intensity,
+        hits: phrase_hits,
+    }
+}
+
+/// Convenience entry point: analyzes `take` with `analyze_riff_take` and composes an immutable
+/// 4- or 8-bar `ComposedPhrase` with the default deterministic humanizer.
+pub fn compose_phrase_from_take(
+    take: bloodykit.dsp.RiffTake,
+    length: PhraseLength,
+    override_style: bloodykit.music.StyleOverride,
+) -> ComposedPhrase {
+    let analysis = bloodykit.dsp.analyze_riff_take(take)
+    compose_phrase(take, analysis, length, override_style, Humanizer.new())
+}

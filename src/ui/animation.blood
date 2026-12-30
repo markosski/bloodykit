@@ -1,0 +1,410 @@
+namespace bloodykit.ui
+
+/// Nominal 60 Hz UI animation frame step (seconds).
+pub const FRAME_DT_S: f32 = 0.016666668
+
+/// Physical body indices for the 5 drum shells/heads.
+pub const DRUM_BODY_COUNT: u64 = 5
+pub const DRUM_KICK: u64 = 0
+pub const DRUM_SNARE: u64 = 1
+pub const DRUM_TOM_HIGH: u64 = 2
+pub const DRUM_TOM_MID: u64 = 3
+pub const DRUM_TOM_FLOOR: u64 = 4
+
+/// Physical body indices for the 6 cymbals.
+pub const CYMBAL_BODY_COUNT: u64 = 6
+pub const CYM_HIHAT: u64 = 0
+pub const CYM_CRASH1: u64 = 1
+pub const CYM_SPLASH: u64 = 2
+pub const CYM_RIDE: u64 = 3
+pub const CYM_CRASH2: u64 = 4
+pub const CYM_CHINA: u64 = 5
+
+/// Snare sub-zone visual tags used to render distinct center/rimshot/ghost/sidestick flashes.
+pub const SNARE_ZONE_CENTER: u8 = 0
+pub const SNARE_ZONE_RIMSHOT: u8 = 1
+pub const SNARE_ZONE_GHOST: u8 = 2
+pub const SNARE_ZONE_SIDESTICK: u8 = 3
+
+/// Spring presets using Blood's first-party `motion` package.
+pub const DRUM_RECOIL_SPRING: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.30 }
+pub const CYMBAL_WOBBLE_SPRING: motion.Spring = motion.Spring { duration: 0.56, bounce: 0.72 }
+pub const HIHAT_LIFT_SPRING: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.12 }
+pub const HIHAT_PEDAL_SPRING: motion.Spring = motion.Spring { duration: 0.15, bounce: 0.08 }
+pub const METER_RMS_SPRING: motion.Spring = motion.Spring { duration: 0.08, bounce: 0.0 }
+
+/// Velocity burst clamping limits so telemetry bursts never explode spring positions.
+pub const MAX_DRUM_RECOIL_VEL: f32 = 16.0
+pub const MAX_CYMBAL_WOBBLE_VEL: f32 = 14.0
+pub const MAX_HIHAT_LIFT_VEL: f32 = 12.0
+pub const MAX_HIHAT_PEDAL_VEL: f32 = 12.0
+
+/// Input level meter tuning constants.
+pub const METER_FLOOR_DB: f32 = -60.0
+pub const CLIP_THRESHOLD: f32 = 0.98
+pub const PEAK_HOLD_DURATION_S: f32 = 0.65
+pub const PEAK_DECAY_PER_S: f32 = 0.85
+pub const CLIP_HOLD_DURATION_S: f32 = 1.40
+pub const SIGNAL_HOLD_DURATION_S: f32 = 0.10
+
+/// Visible physical state of the hi-hat top cymbal assembly.
+@derive(Copy, Eq, Show)
+pub enum HiHatState {
+    Closed
+    HalfOpen
+    Open
+}
+
+/// Real-time animation state for a single drum body (kick, snare, or tom).
+@derive(Copy)
+pub struct DrumBodyAnim {
+    pub recoil: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    pub ripple_progress: f32 = 1.0
+    pub ripple_intensity: f32 = 0.0
+    pub flash: f32 = 0.0
+    pub hit_zone: u8 = 0
+}
+
+/// Real-time animation state for a single cymbal (hi-hat, crash, splash, ride, china).
+@derive(Copy)
+pub struct CymbalAnim {
+    pub wobble: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    pub shimmer: f32 = 0.0
+    pub shimmer_phase: f32 = 0.0
+    pub bell_flash: f32 = 0.0
+    pub wobble_dir: f32 = 1.0
+}
+
+/// Full 60fps animation state for the 2.5D procedural drumkit (borrowed by default, zero-alloc).
+pub struct KitAnimationState {
+    pub drums: [DrumBodyAnim; 5] = [DrumBodyAnim {}; 5]
+    pub cymbals: [CymbalAnim; 6] = [CymbalAnim {}; 6]
+    pub hh_state: HiHatState = .Closed
+    pub hh_lift: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    pub hh_pedal: motion.Value = motion.Value { x: 0.70, v: 0.0, to: 0.70 }
+    pub piece_glow: [f32; 18] = [0.0; 18]
+    pub elapsed_s: f32 = 0.0
+}
+
+/// Creates a resting `KitAnimationState` with hi-hat closed and all springs settled at zero.
+pub fn KitAnimationState.new() -> KitAnimationState {
+    KitAnimationState {}
+}
+
+/// Applies a single `HitTelemetry` event from the audio thread to the relevant drum/cymbal
+/// `motion` springs, ripple emitters, shimmer highlights, and hi-hat lift/pedal targets.
+@budget(max_heap_allocs: 0)
+pub fn KitAnimationState.on_hit(mut a: KitAnimationState, tel: bloodykit.audio_io.HitTelemetry) {
+    let vel = if tel.velocity.is_finite() {
+        audio.clamp_f32(tel.velocity, 0.05, 1.0)
+    } else {
+        0.75
+    }
+    let idx = tel.piece.index()
+    if idx < bloodykit.kit.PIECE_COUNT {
+        let g = 0.35 + 0.65 * vel
+        if g > a.piece_glow[idx] {
+            a.piece_glow[idx] = g
+        }
+    }
+
+    match tel.piece {
+        .Kick => trigger_drum_body(mut a.drums[DRUM_KICK], vel, 0, 1.15)
+        .SnareCenter => trigger_drum_body(mut a.drums[DRUM_SNARE], vel, SNARE_ZONE_CENTER, 1.0)
+        .SnareRimshot => trigger_drum_body(mut a.drums[DRUM_SNARE], vel, SNARE_ZONE_RIMSHOT, 1.2)
+        .SnareGhost => trigger_drum_body(mut a.drums[DRUM_SNARE], vel * 0.55, SNARE_ZONE_GHOST, 0.75)
+        .SnareSidestick => trigger_drum_body(mut a.drums[DRUM_SNARE], vel * 0.8, SNARE_ZONE_SIDESTICK, 0.85)
+        .TomHigh => trigger_drum_body(mut a.drums[DRUM_TOM_HIGH], vel, 0, 1.0)
+        .TomMid => trigger_drum_body(mut a.drums[DRUM_TOM_MID], vel, 0, 1.0)
+        .TomFloor => trigger_drum_body(mut a.drums[DRUM_TOM_FLOOR], vel, 0, 1.08)
+        .HhClosed => {
+            a.hh_state = .Closed
+            motion.retarget(mut a.hh_lift, 0.0)
+            motion.retarget(mut a.hh_pedal, 0.72)
+            trigger_cymbal_body(mut a.cymbals[CYM_HIHAT], vel * 0.55, false)
+        }
+        .HhHalfOpen => {
+            a.hh_state = .HalfOpen
+            motion.retarget(mut a.hh_lift, 0.50)
+            motion.retarget(mut a.hh_pedal, 0.32)
+            trigger_cymbal_body(mut a.cymbals[CYM_HIHAT], vel * 0.85, false)
+        }
+        .HhOpen => {
+            a.hh_state = .Open
+            motion.retarget(mut a.hh_lift, 1.0)
+            motion.retarget(mut a.hh_pedal, 0.0)
+            trigger_cymbal_body(mut a.cymbals[CYM_HIHAT], vel * 1.05, false)
+        }
+        .HhPedal => {
+            a.hh_state = .Closed
+            motion.retarget(mut a.hh_lift, 0.0)
+            a.hh_lift.v = audio.clamp_f32(a.hh_lift.v - 7.5 * vel, -MAX_HIHAT_LIFT_VEL, MAX_HIHAT_LIFT_VEL)
+            a.hh_pedal.x = 1.0
+            a.hh_pedal.v = audio.clamp_f32(a.hh_pedal.v + 5.5 * vel, -MAX_HIHAT_PEDAL_VEL, MAX_HIHAT_PEDAL_VEL)
+            motion.retarget(mut a.hh_pedal, 0.72)
+            trigger_cymbal_body(mut a.cymbals[CYM_HIHAT], vel * 0.45, false)
+        }
+        .RideBow => trigger_cymbal_body(mut a.cymbals[CYM_RIDE], vel * 0.85, false)
+        .RideBell => trigger_cymbal_body(mut a.cymbals[CYM_RIDE], vel * 0.70, true)
+        .Crash1 => trigger_cymbal_body(mut a.cymbals[CYM_CRASH1], vel * 1.15, false)
+        .Crash2 => trigger_cymbal_body(mut a.cymbals[CYM_CRASH2], vel * 1.15, false)
+        .China => trigger_cymbal_body(mut a.cymbals[CYM_CHINA], vel * 1.10, false)
+        .Splash => trigger_cymbal_body(mut a.cymbals[CYM_SPLASH], vel * 0.95, false)
+    }
+}
+
+priv fn trigger_drum_body(mut d: DrumBodyAnim, vel: f32, zone: u8, scale: f32) {
+    let impulse = audio.clamp_f32(vel * scale, 0.1, 1.25)
+    d.recoil.x = audio.clamp_f32(d.recoil.x + 0.42 * impulse, 0.0, 1.25)
+    d.recoil.v = audio.clamp_f32(d.recoil.v + 11.0 * impulse, -MAX_DRUM_RECOIL_VEL, MAX_DRUM_RECOIL_VEL)
+    motion.retarget(mut d.recoil, 0.0)
+    d.ripple_progress = 0.0
+    d.ripple_intensity = audio.clamp_f32(0.35 + 0.65 * impulse, 0.2, 1.0)
+    d.flash = audio.clamp_f32(0.45 + 0.55 * impulse, 0.25, 1.0)
+    d.hit_zone = zone
+}
+
+priv fn trigger_cymbal_body(mut c: CymbalAnim, vel: f32, is_bell: bool) {
+    let impulse = audio.clamp_f32(vel, 0.1, 1.25)
+    c.wobble_dir = -c.wobble_dir
+    c.wobble.x = audio.clamp_f32(c.wobble.x + 0.28 * impulse * c.wobble_dir, -1.2, 1.2)
+    c.wobble.v = audio.clamp_f32(c.wobble.v + 9.5 * impulse * c.wobble_dir, -MAX_CYMBAL_WOBBLE_VEL, MAX_CYMBAL_WOBBLE_VEL)
+    motion.retarget(mut c.wobble, 0.0)
+    let next_shimmer = audio.clamp_f32(0.40 + 0.60 * impulse, 0.2, 1.0)
+    if next_shimmer > c.shimmer {
+        c.shimmer = next_shimmer
+    }
+    if is_bell {
+        c.bell_flash = audio.clamp_f32(0.55 + 0.45 * impulse, 0.4, 1.0)
+    }
+}
+
+/// Advances all drum recoil springs, cymbal wobble springs, hi-hat lift/pedal springs, ripples,
+/// shimmers, and per-piece glow values by `dt_s` seconds. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn KitAnimationState.step(mut a: KitAnimationState, dt_s: f32) -> bool {
+    let dt = if dt_s.is_finite() && dt_s > 0.0 {
+        audio.clamp_f32(dt_s, 0.001, 0.05)
+    } else {
+        FRAME_DT_S
+    }
+    a.elapsed_s += dt
+    let active = false
+
+    for i in 0u64..DRUM_BODY_COUNT {
+        let moving = motion.advance(mut a.drums[i].recoil, DRUM_RECOIL_SPRING, dt, 0.002)
+        a.drums[i].recoil.x = audio.clamp_f32(a.drums[i].recoil.x, -0.5, 1.5)
+        a.drums[i].recoil.v = audio.clamp_f32(a.drums[i].recoil.v, -MAX_DRUM_RECOIL_VEL, MAX_DRUM_RECOIL_VEL)
+        if moving {
+            active = true
+        }
+        if a.drums[i].ripple_progress < 1.0 {
+            a.drums[i].ripple_progress += dt * 2.85
+            if a.drums[i].ripple_progress >= 1.0 {
+                a.drums[i].ripple_progress = 1.0
+                a.drums[i].ripple_intensity = 0.0
+            } else {
+                active = true
+            }
+        }
+        if a.drums[i].flash > 0.0 {
+            a.drums[i].flash -= dt * 4.5
+            if a.drums[i].flash <= 0.005 {
+                a.drums[i].flash = 0.0
+            } else {
+                active = true
+            }
+        }
+    }
+
+    for i in 0u64..CYMBAL_BODY_COUNT {
+        let moving = motion.advance(mut a.cymbals[i].wobble, CYMBAL_WOBBLE_SPRING, dt, 0.002)
+        a.cymbals[i].wobble.x = audio.clamp_f32(a.cymbals[i].wobble.x, -1.5, 1.5)
+        a.cymbals[i].wobble.v = audio.clamp_f32(a.cymbals[i].wobble.v, -MAX_CYMBAL_WOBBLE_VEL, MAX_CYMBAL_WOBBLE_VEL)
+        if moving {
+            active = true
+        }
+        if a.cymbals[i].shimmer > 0.0 {
+            a.cymbals[i].shimmer_phase += dt * 7.5
+            a.cymbals[i].shimmer -= dt * 1.55
+            if a.cymbals[i].shimmer <= 0.005 {
+                a.cymbals[i].shimmer = 0.0
+            } else {
+                active = true
+            }
+        }
+        if a.cymbals[i].bell_flash > 0.0 {
+            a.cymbals[i].bell_flash -= dt * 3.8
+            if a.cymbals[i].bell_flash <= 0.005 {
+                a.cymbals[i].bell_flash = 0.0
+            } else {
+                active = true
+            }
+        }
+    }
+
+    if motion.advance(mut a.hh_lift, HIHAT_LIFT_SPRING, dt, 0.002) {
+        active = true
+    }
+    a.hh_lift.x = audio.clamp_f32(a.hh_lift.x, -0.2, 1.25)
+    a.hh_lift.v = audio.clamp_f32(a.hh_lift.v, -MAX_HIHAT_LIFT_VEL, MAX_HIHAT_LIFT_VEL)
+    if motion.advance(mut a.hh_pedal, HIHAT_PEDAL_SPRING, dt, 0.002) {
+        active = true
+    }
+    a.hh_pedal.x = audio.clamp_f32(a.hh_pedal.x, -0.2, 1.25)
+    a.hh_pedal.v = audio.clamp_f32(a.hh_pedal.v, -MAX_HIHAT_PEDAL_VEL, MAX_HIHAT_PEDAL_VEL)
+
+    for i in 0u64..bloodykit.kit.PIECE_COUNT {
+        if a.piece_glow[i] > 0.0 {
+            a.piece_glow[i] -= dt * 3.2
+            if a.piece_glow[i] <= 0.005 {
+                a.piece_glow[i] = 0.0
+            } else {
+                active = true
+            }
+        }
+    }
+
+    active
+}
+
+// ============================================================================
+// Live Input Level Meter State (RMS bar + Decaying Peak-Hold + Clip LED)
+// ============================================================================
+
+/// Maps linear audio amplitude in `[0.0, 1.0+]` to a perceptual meter fraction in `[0.0, 1.0]`
+/// covering `[-60 dBFS, 0 dBFS]`.
+@budget(max_heap_allocs: 0)
+pub fn linear_to_meter_norm(linear: f32) -> f32 {
+    if !linear.is_finite() || linear <= 0.001 {
+        return 0.0
+    }
+    if linear >= 1.0 {
+        return 1.0
+    }
+    let db = 20.0 * std.f32.log10(linear)
+    audio.clamp_f32((db - METER_FLOOR_DB) / (-METER_FLOOR_DB), 0.0, 1.0)
+}
+
+/// Live input level meter state fed from `StreamStatus` on each 60 Hz UI frame.
+@derive(Copy)
+pub struct InputMeterState {
+    pub rms_spring: motion.Value = motion.Value { x: 0.0, v: 0.0, to: 0.0 }
+    pub rms_norm: f32 = 0.0
+    pub peak_norm: f32 = 0.0
+    pub peak_hold_norm: f32 = 0.0
+    pub peak_hold_timer: f32 = 0.0
+    pub clip_hold_timer: f32 = 0.0
+    pub clipping: bool = false
+    pub signal_hold_timer: f32 = 0.0
+    pub signal_present: bool = false
+    pub raw_peak: f32 = 0.0
+    pub raw_rms: f32 = 0.0
+}
+
+pub fn InputMeterState.new() -> InputMeterState {
+    InputMeterState {}
+}
+
+/// Immediately clears all meter bars, peak-hold, clip latch, and signal-presence hold
+/// (called on device/channel reconfiguration or when audio input stops).
+@budget(max_heap_allocs: 0)
+pub fn InputMeterState.reset(mut m: InputMeterState) {
+    m.rms_spring = motion.rest(0.0)
+    m.rms_norm = 0.0
+    m.peak_norm = 0.0
+    m.peak_hold_norm = 0.0
+    m.peak_hold_timer = 0.0
+    m.clip_hold_timer = 0.0
+    m.clipping = false
+    m.signal_hold_timer = 0.0
+    m.signal_present = false
+    m.raw_peak = 0.0
+    m.raw_rms = 0.0
+}
+
+/// Updates the RMS bar, decaying peak-hold marker, signal hold (~100 ms anti-flicker for >16 ms
+/// hardware buffers), and clipping indicator from live `StreamStatus` readings over `dt_s`.
+/// Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn InputMeterState.update(
+    mut m: InputMeterState,
+    input_peak: f32,
+    input_rms: f32,
+    signal_present: bool,
+    dt_s: f32,
+) {
+    let dt = if dt_s.is_finite() && dt_s > 0.0 {
+        audio.clamp_f32(dt_s, 0.001, 0.05)
+    } else {
+        FRAME_DT_S
+    }
+    let peak = if input_peak.is_finite() && input_peak > 0.0 { input_peak } else { 0.0 }
+    let rms = if input_rms.is_finite() && input_rms > 0.0 { input_rms } else { 0.0 }
+
+    m.raw_peak = peak
+    m.raw_rms = rms
+
+    // Hold signal_present for ~100 ms so >16 ms hardware buffers (e.g. 1024-frame USB/BT)
+    // do not flicker between IN and QUIET on ticks between audio callbacks.
+    if signal_present {
+        m.signal_present = true
+        m.signal_hold_timer = SIGNAL_HOLD_DURATION_S
+    } else if m.signal_hold_timer > 0.0 {
+        m.signal_hold_timer -= dt
+        if m.signal_hold_timer <= 0.0 {
+            m.signal_hold_timer = 0.0
+            m.signal_present = false
+        } else {
+            m.signal_present = true
+        }
+    } else {
+        m.signal_present = false
+    }
+
+    let target_rms = linear_to_meter_norm(rms)
+    let target_peak = linear_to_meter_norm(peak)
+    m.peak_norm = target_peak
+
+    // Fast attack, smooth spring release on RMS level.
+    if target_rms > m.rms_spring.x {
+        m.rms_spring.x = target_rms
+        m.rms_spring.v = 0.0
+    }
+    motion.retarget(mut m.rms_spring, target_rms)
+    let _ = motion.advance(mut m.rms_spring, METER_RMS_SPRING, dt, 0.001)
+    m.rms_norm = audio.clamp_f32(m.rms_spring.x, 0.0, 1.0)
+
+    // Peak-hold marker: latches upward immediately, holds for PEAK_HOLD_DURATION_S, then decays.
+    if target_peak >= m.peak_hold_norm {
+        m.peak_hold_norm = target_peak
+        m.peak_hold_timer = PEAK_HOLD_DURATION_S
+    } else if m.peak_hold_timer > 0.0 {
+        m.peak_hold_timer -= dt
+        if m.peak_hold_timer < 0.0 {
+            m.peak_hold_timer = 0.0
+        }
+    } else {
+        m.peak_hold_norm -= PEAK_DECAY_PER_S * dt
+        if m.peak_hold_norm < target_peak {
+            m.peak_hold_norm = target_peak
+        }
+        if m.peak_hold_norm < 0.002 {
+            m.peak_hold_norm = 0.0
+        }
+    }
+
+    // Clipping LED latches for CLIP_HOLD_DURATION_S whenever raw peak hits >= CLIP_THRESHOLD.
+    if peak >= CLIP_THRESHOLD {
+        m.clipping = true
+        m.clip_hold_timer = CLIP_HOLD_DURATION_S
+    } else if m.clip_hold_timer > 0.0 {
+        m.clip_hold_timer -= dt
+        if m.clip_hold_timer <= 0.0 {
+            m.clip_hold_timer = 0.0
+            m.clipping = false
+        }
+    } else {
+        m.clipping = false
+    }
+}

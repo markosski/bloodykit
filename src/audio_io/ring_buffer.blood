@@ -1,0 +1,712 @@
+namespace bloodykit.audio_io
+
+/// Rounds `min_cap` up to the next power of two (minimum 2) for bitmask indexing.
+priv fn next_pow2(min_cap: u64) -> u64 {
+    let target = if min_cap < 2 { 2 } else { min_cap }
+    loop (p: u64 = 2) {
+        if p >= target || p >= (1u64 << 30) { break p }
+        continue(p << 1)
+    }
+}
+
+/// Packs `(piece_index: u8, velocity: f32)` into a single `u64` for lock-free atomic storage.
+priv fn pack_piece_velocity(piece: bloodykit.kit.DrumPiece, velocity: f32) -> u64 {
+    let idx = piece.index() & 0xffu64
+    let vel_bits = velocity.to_bits().to_u64()
+    idx | (vel_bits << 32)
+}
+
+/// Unpacks `(piece, velocity)` from a packed `u64`.
+priv fn unpack_piece_velocity(word: u64) -> (bloodykit.kit.DrumPiece, f32) {
+    let idx = word & 0xffu64
+    let piece = bloodykit.kit.DrumPiece.from_index(idx) ?? bloodykit.kit.DrumPiece.Kick
+    let vel_bits = ((word >> 32) & 0xffff_ffffu64).to_u32()
+    (piece, std.f32.from_bits(vel_bits))
+}
+
+// ============================================================================
+// Lock-Free SPSC Ring Buffer for Mono f32 Audio Frames
+// ============================================================================
+
+/// Pre-allocated, lock-free single-producer single-consumer ring buffer for `f32` audio samples.
+/// Uses cache-line-padded monotonic `u64` write/read cursors with Acquire/Release ordering
+/// and zero heap allocations after construction.
+pub struct SpscF32Ring {
+    priv capacity: u64
+    priv mask: u64
+    priv write_pos: std.sync.CachePadded<Atomic<u64>>
+    priv read_pos: std.sync.CachePadded<Atomic<u64>>
+    priv slots: Vec<Atomic<u32>>
+}
+
+pub fn SpscF32Ring.new(min_capacity: u64) -> SpscF32Ring {
+    let cap = next_pow2(min_capacity)
+    let slots: Vec<Atomic<u32>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        slots.push(Atomic.new(0u32))
+    }
+    SpscF32Ring {
+        capacity: cap,
+        mask: cap - 1,
+        write_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        slots,
+    }
+}
+
+pub fn SpscF32Ring.capacity(r: SpscF32Ring) -> u64 {
+    r.capacity
+}
+
+@overflow(wrap)
+pub fn SpscF32Ring.len(r: SpscF32Ring) -> u64 {
+    // Load read_pos before write_pos so observer threads never see a negative delta.
+    let rd = r.read_pos.value.load(.Acquire)
+    let w = r.write_pos.value.load(.Acquire)
+    let diff = w - rd
+    if diff > r.capacity { 0 } else { diff }
+}
+
+pub fn SpscF32Ring.available_space(r: SpscF32Ring) -> u64 {
+    let used = r.len()
+    if used >= r.capacity { 0 } else { r.capacity - used }
+}
+
+pub fn SpscF32Ring.is_empty(r: SpscF32Ring) -> bool {
+    r.len() == 0
+}
+
+pub fn SpscF32Ring.is_full(r: SpscF32Ring) -> bool {
+    r.len() >= r.capacity
+}
+
+/// Attempts to push one sample without blocking or allocating. Returns `false` if full.
+@overflow(wrap)
+pub fn SpscF32Ring.try_push(r: SpscF32Ring, sample: f32) -> bool {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    if (w - rd) >= r.capacity {
+        return false
+    }
+    r.slots[w & r.mask].store(sample.to_bits(), .Relaxed)
+    r.write_pos.value.store(w + 1, .Release)
+    true
+}
+
+/// Attempts to pop one sample without blocking or allocating. Returns `.None` if empty.
+@overflow(wrap)
+pub fn SpscF32Ring.try_pop(r: SpscF32Ring) -> Option<f32> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let bits = r.slots[rd & r.mask].load(.Relaxed)
+    r.read_pos.value.store(rd + 1, .Release)
+    .Some(std.f32.from_bits(bits))
+}
+
+/// Pushes as many samples from `src` as fit without blocking. Returns count pushed.
+@overflow(wrap)
+pub fn SpscF32Ring.push_slice(r: SpscF32Ring, src: [f32]) -> u64 {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    let free = r.capacity - (w - rd)
+    let count = if src.len() < free { src.len() } else { free }
+    for i in 0..count {
+        r.slots[(w + i) & r.mask].store(src[i].to_bits(), .Relaxed)
+    }
+    if count > 0 {
+        r.write_pos.value.store(w + count, .Release)
+    }
+    count
+}
+
+/// Pops up to `dst.len()` samples without blocking. Returns count popped.
+@overflow(wrap)
+pub fn SpscF32Ring.pop_slice(r: SpscF32Ring, mut dst: [f32]) -> u64 {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    let avail = w - rd
+    let count = if dst.len() < avail { dst.len() } else { avail }
+    for i in 0..count {
+        let bits = r.slots[(rd + i) & r.mask].load(.Relaxed)
+        dst[i] = std.f32.from_bits(bits)
+    }
+    if count > 0 {
+        r.read_pos.value.store(rd + count, .Release)
+    }
+    count
+}
+
+// ============================================================================
+// Lock-Free SPSC Ring Buffer for Scheduled Drum Hit Events
+// ============================================================================
+
+// Phrase cut history uses monotonic generation watermarks. Reusing a bucket
+// retires older generations in that bucket, including ones from a stalled renderer.
+priv const PHRASE_CUT_BUCKETS: u64 = 256
+priv const METER_EPOCH_BITS: u64 = 24
+priv const METER_EPOCH_MASK: u64 = (1u64 << METER_EPOCH_BITS) - 1
+
+/// Pre-allocated, lock-free SPSC ring buffer for `(piece, velocity, sample_offset)` events.
+pub struct HitEventRing {
+    priv capacity: u64
+    priv mask: u64
+    priv write_pos: std.sync.CachePadded<Atomic<u64>>
+    priv read_pos: std.sync.CachePadded<Atomic<u64>>
+    priv meta_slots: Vec<Atomic<u64>>
+    priv offset_slots: Vec<Atomic<u64>>
+    priv generation_slots: Vec<Atomic<u64>>
+    priv bar_revision_slots: Vec<Atomic<u64>>
+    priv phrase_cut_epochs: Vec<Atomic<u64>>
+    priv phrase_cut_samples: Vec<Atomic<u64>>
+    priv render_cursor: Atomic<u64>
+    priv generation: Atomic<u64>
+}
+
+pub fn HitEventRing.new(min_capacity: u64) -> HitEventRing {
+    let cap = next_pow2(min_capacity)
+    let meta_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let offset_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let generation_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let bar_revision_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let phrase_cut_epochs: Vec<Atomic<u64>> = Vec.with_capacity(PHRASE_CUT_BUCKETS)
+    let phrase_cut_samples: Vec<Atomic<u64>> = Vec.with_capacity(PHRASE_CUT_BUCKETS)
+    for _ in 0u64..PHRASE_CUT_BUCKETS {
+        phrase_cut_epochs.push(Atomic.new(0u64))
+        phrase_cut_samples.push(Atomic.new(0u64))
+    }
+    for _ in 0..cap {
+        meta_slots.push(Atomic.new(0u64))
+        offset_slots.push(Atomic.new(0u64))
+        generation_slots.push(Atomic.new(0u64))
+        bar_revision_slots.push(Atomic.new(0u64))
+    }
+    HitEventRing {
+        capacity: cap,
+        mask: cap - 1,
+        write_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        meta_slots,
+        offset_slots,
+        generation_slots,
+        bar_revision_slots,
+        phrase_cut_epochs,
+        phrase_cut_samples,
+        render_cursor: Atomic.new(0u64),
+        generation: Atomic.new(0u64),
+    }
+}
+
+pub fn HitEventRing.capacity(r: HitEventRing) -> u64 {
+    r.capacity
+}
+
+@overflow(wrap)
+pub fn HitEventRing.len(r: HitEventRing) -> u64 {
+    let rd = r.read_pos.value.load(.Acquire)
+    let w = r.write_pos.value.load(.Acquire)
+    let diff = w - rd
+    if diff > r.capacity { 0 } else { diff }
+}
+
+pub fn HitEventRing.is_empty(r: HitEventRing) -> bool {
+    r.len() == 0
+}
+
+pub fn HitEventRing.is_full(r: HitEventRing) -> bool {
+    r.len() >= r.capacity
+}
+
+/// Invalidates queued events from a stopped or reset transport without moving the consumer cursor.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.invalidate(r: HitEventRing) {
+    let _ = r.generation.fetch_add(1, .AcqRel)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.generation(r: HitEventRing) -> u64 {
+    r.generation.load(.Acquire)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn next_render_epoch(cursor: u64) -> u64 {
+    (cursor & ~METER_EPOCH_MASK) | ((cursor + 1) & METER_EPOCH_MASK)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_epoch_visible(publication: u64, observed: u64) -> bool {
+    let range = METER_EPOCH_MASK + 1
+    ((observed + range - publication) & METER_EPOCH_MASK) < (range / 2)
+}
+
+/// Exclusive end of the most recently reserved render block.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.render_frontier(r: HitEventRing) -> u64 {
+    r.render_cursor.load(.SeqCst) >> METER_EPOCH_BITS
+}
+
+/// Reserve a block and simultaneously snapshot its meter cancellation epoch.
+/// Only the consumer advances the frontier; only the producer advances the epoch.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.reserve_render_block(r: HitEventRing, end: u64) -> u64 {
+    let previous_end = r.render_cursor.load(.SeqCst) >> METER_EPOCH_BITS
+    let delta = end - std.num.min(end, previous_end)
+    let cursor = r.render_cursor.fetch_add(delta << METER_EPOCH_BITS, .SeqCst)
+    cursor & METER_EPOCH_MASK
+}
+
+/// Atomically retires all hits belonging to `outgoing_phrase_gen` (carried in `bar_revision`)
+/// at or after `cut_sample`, while leaving hits strictly before `cut_sample` playable.
+/// Succeeds only if the renderer's reservation frontier has not already passed `cut_sample`;
+/// returns `.None` if `frontier > cut_sample` so the arranger defers cleanly to the next bar end.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.try_commit_phrase_cut(
+    r: HitEventRing,
+    outgoing_phrase_gen: u64,
+    cut_sample: u64,
+) -> Option<u64> {
+    if outgoing_phrase_gen == 0 {
+        return .None
+    }
+    let bucket = outgoing_phrase_gen % PHRASE_CUT_BUCKETS
+    let prev_epoch_word = r.phrase_cut_epochs[bucket].load(.SeqCst)
+    let prev_sample = r.phrase_cut_samples[bucket].load(.SeqCst)
+    while true {
+        let cursor = r.render_cursor.load(.SeqCst)
+        let frontier = cursor >> METER_EPOCH_BITS
+        if frontier > cut_sample {
+            return .None
+        }
+        let epoch = next_render_epoch(cursor) & METER_EPOCH_MASK
+        r.phrase_cut_samples[bucket].store(cut_sample, .SeqCst)
+        r.phrase_cut_epochs[bucket].store((outgoing_phrase_gen << METER_EPOCH_BITS) | epoch, .SeqCst)
+        let (_, published) = r.render_cursor.compare_exchange(cursor, next_render_epoch(cursor), .SeqCst, .SeqCst)
+        if published {
+            return .Some(frontier)
+        }
+        r.phrase_cut_epochs[bucket].store(prev_epoch_word, .SeqCst)
+        r.phrase_cut_samples[bucket].store(prev_sample, .SeqCst)
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.is_current(r: HitEventRing, ev: DrumHitEvent, epoch: u64) -> bool {
+    if ev.generation != r.generation() {
+        return false
+    }
+    if ev.bar_revision == 0 {
+        return true
+    }
+    let bucket = ev.bar_revision % PHRASE_CUT_BUCKETS
+    let cut_word = r.phrase_cut_epochs[bucket].load(.SeqCst)
+    let cut_gen = cut_word >> METER_EPOCH_BITS
+    if cut_gen != 0 && render_epoch_visible(cut_word & METER_EPOCH_MASK, epoch) {
+        if ev.bar_revision < cut_gen {
+            return false
+        }
+        if ev.bar_revision == cut_gen {
+            let cut_sample = r.phrase_cut_samples[bucket].load(.SeqCst)
+            let cut_word2 = r.phrase_cut_epochs[bucket].load(.SeqCst)
+            if cut_word2 != cut_word {
+                let gen2 = cut_word2 >> METER_EPOCH_BITS
+                if gen2 > ev.bar_revision && render_epoch_visible(cut_word2 & METER_EPOCH_MASK, epoch) {
+                    return false
+                }
+            } else if ev.sample_offset >= cut_sample {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn HitEventRing.try_push(r: HitEventRing, ev: DrumHitEvent) -> bool {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    if (w - rd) >= r.capacity {
+        return false
+    }
+    let idx = w & r.mask
+    r.meta_slots[idx].store(pack_piece_velocity(ev.piece, ev.velocity), .Relaxed)
+    r.offset_slots[idx].store(ev.sample_offset, .Relaxed)
+    r.generation_slots[idx].store(ev.generation, .Relaxed)
+    r.bar_revision_slots[idx].store(ev.bar_revision, .Relaxed)
+    r.write_pos.value.store(w + 1, .Release)
+    true
+}
+
+/// Non-destructively peeks the next event at the consumer read cursor without popping it.
+/// Safe for the sole SPSC consumer thread; performs ZERO heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.try_peek(r: HitEventRing) -> Option<DrumHitEvent> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let idx = rd & r.mask
+    let meta = r.meta_slots[idx].load(.Relaxed)
+    let sample_offset = r.offset_slots[idx].load(.Relaxed)
+    let generation = r.generation_slots[idx].load(.Relaxed)
+    let bar_revision = r.bar_revision_slots[idx].load(.Relaxed)
+    let (piece, velocity) = unpack_piece_velocity(meta)
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision })
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn HitEventRing.try_pop_pending(r: HitEventRing) -> Option<DrumHitEvent> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let idx = rd & r.mask
+    let meta = r.meta_slots[idx].load(.Relaxed)
+    let sample_offset = r.offset_slots[idx].load(.Relaxed)
+    let generation = r.generation_slots[idx].load(.Relaxed)
+    let bar_revision = r.bar_revision_slots[idx].load(.Relaxed)
+    r.read_pos.value.store(rd + 1, .Release)
+    let (piece, velocity) = unpack_piece_velocity(meta)
+    .Some(DrumHitEvent { piece, velocity, sample_offset, generation, bar_revision })
+}
+
+/// Removes and returns the next scheduled event from the ring.
+@budget(max_heap_allocs: 0)
+pub fn HitEventRing.try_pop(r: HitEventRing) -> Option<DrumHitEvent> {
+    r.try_pop_pending()
+}
+
+// ============================================================================
+// Lock-Free SPSC Ring Buffer for Hit Telemetry (Audio Thread -> UI Thread)
+// ============================================================================
+
+/// Pre-allocated, lock-free SPSC ring buffer for `(piece, velocity, sample_time)` telemetry.
+pub struct TelemetryRing {
+    priv capacity: u64
+    priv mask: u64
+    priv write_pos: std.sync.CachePadded<Atomic<u64>>
+    priv read_pos: std.sync.CachePadded<Atomic<u64>>
+    priv meta_slots: Vec<Atomic<u64>>
+    priv time_slots: Vec<Atomic<u64>>
+}
+
+pub fn TelemetryRing.new(min_capacity: u64) -> TelemetryRing {
+    let cap = next_pow2(min_capacity)
+    let meta_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    let time_slots: Vec<Atomic<u64>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        meta_slots.push(Atomic.new(0u64))
+        time_slots.push(Atomic.new(0u64))
+    }
+    TelemetryRing {
+        capacity: cap,
+        mask: cap - 1,
+        write_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        read_pos: std.sync.CachePadded.new(Atomic.new(0u64)),
+        meta_slots,
+        time_slots,
+    }
+}
+
+pub fn TelemetryRing.capacity(r: TelemetryRing) -> u64 {
+    r.capacity
+}
+
+@overflow(wrap)
+pub fn TelemetryRing.len(r: TelemetryRing) -> u64 {
+    let rd = r.read_pos.value.load(.Acquire)
+    let w = r.write_pos.value.load(.Acquire)
+    let diff = w - rd
+    if diff > r.capacity { 0 } else { diff }
+}
+
+pub fn TelemetryRing.is_empty(r: TelemetryRing) -> bool {
+    r.len() == 0
+}
+
+pub fn TelemetryRing.is_full(r: TelemetryRing) -> bool {
+    r.len() >= r.capacity
+}
+
+@overflow(wrap)
+pub fn TelemetryRing.try_push(r: TelemetryRing, ev: HitTelemetry) -> bool {
+    let w = r.write_pos.value.load(.Relaxed)
+    let rd = r.read_pos.value.load(.Acquire)
+    if (w - rd) >= r.capacity {
+        return false
+    }
+    let idx = w & r.mask
+    r.meta_slots[idx].store(pack_piece_velocity(ev.piece, ev.velocity), .Relaxed)
+    r.time_slots[idx].store(ev.sample_time, .Relaxed)
+    r.write_pos.value.store(w + 1, .Release)
+    true
+}
+
+@overflow(wrap)
+pub fn TelemetryRing.try_pop(r: TelemetryRing) -> Option<HitTelemetry> {
+    let rd = r.read_pos.value.load(.Relaxed)
+    let w = r.write_pos.value.load(.Acquire)
+    if rd == w {
+        return .None
+    }
+    let idx = rd & r.mask
+    let meta = r.meta_slots[idx].load(.Relaxed)
+    let sample_time = r.time_slots[idx].load(.Relaxed)
+    r.read_pos.value.store(rd + 1, .Release)
+    let (piece, velocity) = unpack_piece_velocity(meta)
+    .Some(HitTelemetry { piece, velocity, sample_time })
+}
+
+/// One writer and one reader per mailbox. Readers make one bounded attempt;
+/// a busy writer is observed as an empty read and retried on the next tick.
+pub struct RiffMailbox {
+    priv sequence: Atomic<u64>
+    priv words: Vec<Atomic<u64>>
+}
+
+pub fn RiffMailbox.new() -> RiffMailbox {
+    let words: Vec<Atomic<u64>> = Vec.with_capacity(6)
+    for _ in 0u64..6 { words.push(Atomic.new(0u64)) }
+    RiffMailbox { sequence: Atomic.new(0u64), words }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RiffMailbox.publish(box: RiffMailbox, words: [u64; 6]) {
+    let seq = box.sequence.load(.Relaxed)
+    box.sequence.store(seq + 1, .Relaxed)
+    std.sync.fence(.Release)
+    for i in 0u64..6 { box.words[i].store(words[i], .Relaxed) }
+    box.sequence.store(seq + 2, .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffMailbox.read(box: RiffMailbox) -> Option<[u64; 6]> {
+    let seq = box.sequence.load(.Acquire)
+    if seq == 0 || (seq & 1u64) != 0 { return .None }
+    let words: [u64; 6] = [0; 6]
+    for i in 0u64..6 { words[i] = box.words[i].load(.Relaxed) }
+    std.sync.fence(.Acquire)
+    if seq != box.sequence.load(.Acquire) { return .None }
+    .Some(words)
+}
+
+/// Phase 2 lock-free transport shared by DSP and render workers, independent of the live hit queue.
+pub struct RiffRenderLink {
+    pub request: RiffMailbox
+    pub schedule: RiffMailbox
+    pub level: Atomic<u32>
+    pub duplex_latency_frames: Atomic<u64>
+    pub stream_active: Atomic<bool>
+    pub capture: RiffCaptureRing
+}
+
+pub fn RiffRenderLink.new(capacity: u64) -> RiffRenderLink {
+    RiffRenderLink {
+        request: RiffMailbox.new(),
+        schedule: RiffMailbox.new(),
+        level: Atomic.new(MetronomeSettings {}.effective_gain().to_bits()),
+        duplex_latency_frames: Atomic.new(0u64),
+        stream_active: Atomic.new(false),
+        capture: RiffCaptureRing.new(capacity),
+    }
+}
+
+/// Control-thread helper: publishes stream active state (`running && input_active`) and
+/// duplex hardware latency frames lock-free for the audio render thread so the render
+/// thread never calls `AudioBackend.status()`.
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.set_stream_timing(link: RiffRenderLink, status: StreamStatus) {
+    link.duplex_latency_frames.store(status.duplex_latency_frames(), .Release)
+    link.stream_active.store(status.running && status.input_active, .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.set_stream_state(link: RiffRenderLink, active: bool, duplex_latency_frames: u64) {
+    link.duplex_latency_frames.store(duplex_latency_frames, .Release)
+    link.stream_active.store(active, .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.set_metronome(link: RiffRenderLink, settings: MetronomeSettings) {
+    link.level.store(settings.effective_gain().to_bits(), .Release)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.metronome_gain(link: RiffRenderLink) -> f32 {
+    std.f32.from_bits(link.level.load(.Acquire))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.publish_command(link: RiffRenderLink, cmd: RiffRenderCommand) {
+    let words: [u64; 6] = match cmd {
+        .None => [0u64; 6]
+        .Cancel { request_id, arm_revision } => [
+            arm_revision,
+            request_id,
+            1u64 << 32,
+            0,
+            0,
+            0,
+        ]
+        .Arm(arm) => {
+            let meta = 2u32 | ((arm.meter.to_code() & 0x3u32) << 2)
+            let word2 = arm.bpm.to_bits().to_u64() | (meta.to_u64() << 32)
+            [
+                arm.arm_revision,
+                arm.request_id,
+                word2,
+                arm.period.to_bits(),
+                arm.downbeat_capture,
+                0,
+            ]
+        }
+    }
+    link.request.publish(words)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.read_command(link: RiffRenderLink) -> Option<RiffRenderCommand> {
+    let .Some(words) = link.request.read() else { return .None }
+    let arm_revision = words[0]
+    let request_id = words[1]
+    let bpm = std.f32.from_bits((words[2] & 0xffff_ffffu64).to_u32())
+    let meta = ((words[2] >> 32) & 0xffff_ffffu64).to_u32()
+    let kind = meta & 0x3u32
+    match kind {
+        1 => .Some(.Cancel { request_id, arm_revision })
+        2 => {
+            let meter = bloodykit.music.TimeSignature.from_code((meta >> 2) & 0x3u32)
+            let period = std.f64.from_bits(words[3])
+            .Some(.Arm(RiffArm {
+                request_id,
+                arm_revision,
+                meter,
+                bpm,
+                period,
+                downbeat_capture: words[4],
+            }))
+        }
+        _ => .Some(.None)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.publish_schedule(link: RiffRenderLink, status: RiffScheduleStatus) {
+    let words: [u64; 6] = match status {
+        .Idle => [0u64; 6]
+        .Scheduled(grid) => {
+            let meta = 1u32 | ((grid.meter.to_code() & 0x3u32) << 2)
+            let word2 = grid.bpm.to_bits().to_u64() | (meta.to_u64() << 32)
+            [
+                grid.arm_revision,
+                grid.request_id,
+                word2,
+                grid.period.to_bits(),
+                grid.origin,
+                grid.capture_start,
+            ]
+        }
+        .Rejected { request_id, arm_revision } => [
+            arm_revision,
+            request_id,
+            2u64 << 32,
+            0,
+            0,
+            0,
+        ]
+    }
+    link.schedule.publish(words)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RiffRenderLink.read_schedule(link: RiffRenderLink) -> Option<RiffScheduleStatus> {
+    let .Some(words) = link.schedule.read() else { return .None }
+    let arm_revision = words[0]
+    let request_id = words[1]
+    let bpm = std.f32.from_bits((words[2] & 0xffff_ffffu64).to_u32())
+    let meta = ((words[2] >> 32) & 0xffff_ffffu64).to_u32()
+    let kind = meta & 0x3u32
+    match kind {
+        1 => {
+            let meter = bloodykit.music.TimeSignature.from_code((meta >> 2) & 0x3u32)
+            let period = std.f64.from_bits(words[3])
+            .Some(.Scheduled(RiffGrid {
+                request_id,
+                arm_revision,
+                meter,
+                bpm,
+                period,
+                origin: words[4],
+                capture_start: words[5],
+            }))
+        }
+        2 => .Some(.Rejected { request_id, arm_revision })
+        _ => .Some(.Idle)
+    }
+}
+
+/// Preallocated mono samples paired with their backend capture positions.
+/// Publish the two words together with the SPSC write cursor.
+pub struct RiffCaptureRing {
+    priv values: SpscF32Ring
+    priv stamps: Vec<Atomic<u64>>
+}
+
+pub fn RiffCaptureRing.new(capacity: u64) -> RiffCaptureRing {
+    let values = SpscF32Ring.new(capacity)
+    let stamps: Vec<Atomic<u64>> = Vec.with_capacity(values.capacity)
+    for _ in 0..values.capacity { stamps.push(Atomic.new(0u64)) }
+    RiffCaptureRing { values, stamps }
+}
+
+pub fn RiffCaptureRing.capacity(ring: RiffCaptureRing) -> u64 {
+    ring.values.capacity()
+}
+
+pub fn RiffCaptureRing.len(ring: RiffCaptureRing) -> u64 {
+    ring.values.len()
+}
+
+pub fn RiffCaptureRing.available_space(ring: RiffCaptureRing) -> u64 {
+    ring.values.available_space()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RiffCaptureRing.push(ring: RiffCaptureRing, start: u64, samples: [f32]) -> bool {
+    let w = ring.values.write_pos.value.load(.Relaxed)
+    let rd = ring.values.read_pos.value.load(.Acquire)
+    if samples.len() > ring.values.capacity - (w - rd) { return false }
+    for i in 0u64..samples.len() {
+        let slot = (w + i) & ring.values.mask
+        ring.stamps[slot].store(start + i, .Relaxed)
+        ring.values.slots[slot].store(samples[i].to_bits(), .Relaxed)
+    }
+    ring.values.write_pos.value.store(w + samples.len(), .Release)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RiffCaptureRing.pop(ring: RiffCaptureRing, mut dst: [f32]) -> (u64, u64) {
+    let rd = ring.values.read_pos.value.load(.Relaxed)
+    let w = ring.values.write_pos.value.load(.Acquire)
+    let count = std.num.min(w - rd, dst.len())
+    if count == 0 { return (0, 0) }
+    let start = ring.stamps[rd & ring.values.mask].load(.Relaxed)
+    let size: u64 = 0
+    for i in 0u64..count {
+        let slot = (rd + i) & ring.values.mask
+        if ring.stamps[slot].load(.Relaxed) != start + i { break }
+        dst[i] = std.f32.from_bits(ring.values.slots[slot].load(.Relaxed))
+        size += 1
+    }
+    ring.values.read_pos.value.store(rd + size, .Release)
+    (start, size)
+}

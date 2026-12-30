@@ -1,0 +1,1292 @@
+namespace bloodykit.dsp
+
+/// Synthesizes a realistic guitar-like damped-sine pluck (fundamental + 2nd/3rd harmonics +
+/// short pick attack) added into `buf` starting at `start_sample`.
+priv fn add_guitar_pluck(
+    mut buf: Vec<f32>,
+    start_sample: u64,
+    freq_hz: f32,
+    amp: f32,
+    decay_s: f32,
+    brightness: f32,
+) {
+    let sr = DSP_SAMPLE_RATE_F32
+    let dur = (decay_s * 5.0 * sr).to_u64()
+    let max_n = if start_sample < buf.len() {
+        let rem = buf.len() - start_sample
+        if dur < rem { dur } else { rem }
+    } else {
+        0u64
+    }
+    let rng: u64 = 0x517cc1b727220a95u64 ^ (start_sample * 2654435761u64)
+    let h2_gain = 0.20 + 0.45 * brightness
+    let h3_gain = 0.08 + 0.35 * brightness
+    let h5_gain = 0.25 * brightness
+    let pick_gain = 0.12 + 0.30 * brightness
+
+    for i in 0u64..max_n {
+        let t = i.to_f32() / sr
+        let env = std.f32.exp(-t / decay_s)
+        let attack = if i < 24 { i.to_f32() / 24.0 } else { 1.0 }
+        let w = std.f32.TAU * freq_hz * t
+        let tone = std.f32.sin(w)
+            + h2_gain * std.f32.sin(2.0 * w) * std.f32.exp(-t / (decay_s * 0.7))
+            + h3_gain * std.f32.sin(3.0 * w) * std.f32.exp(-t / (decay_s * 0.5))
+            + h5_gain * std.f32.sin(5.0 * w) * std.f32.exp(-t / (decay_s * 0.35))
+        let pick = audio.rng_bipolar(mut rng) * pick_gain * std.f32.exp(-t / 0.004)
+        buf[start_sample + i] += amp * attack * (tone * env + pick) * 0.65
+    }
+}
+
+/// Synthesizes a pure single-tone damped-sine pluck (for sharp narrowband tests).
+priv fn add_damped_sine_pluck(
+    mut buf: Vec<f32>,
+    start_sample: u64,
+    freq_hz: f32,
+    amp: f32,
+    decay_s: f32,
+) {
+    let sr = DSP_SAMPLE_RATE_F32
+    let dur = (decay_s * 4.0 * sr).to_u64()
+    let max_n = if start_sample < buf.len() {
+        let rem = buf.len() - start_sample
+        if dur < rem { dur } else { rem }
+    } else {
+        0u64
+    }
+    for i in 0u64..max_n {
+        let t = i.to_f32() / sr
+        let env = std.f32.exp(-t / decay_s)
+        buf[start_sample + i] += amp * env * std.f32.sin(std.f32.TAU * freq_hz * t)
+    }
+}
+
+// ============================================================================
+// 1. Spectral-Flux Onset Detector Tests
+// ============================================================================
+
+test "onset detector locates synthetic impulses and guitar plucks within <= 1 hop with zero false positives" {
+    // A. Pure impulses at known sample offsets
+    let imp_offsets: [u64; 5] = [4800, 19200, 33600, 48000, 62400]
+    let imp_buf: Vec<f32> = Vec.filled(72000, 0.0f32)
+    for t in imp_offsets {
+        imp_buf[t] = 0.85
+    }
+
+    let det = OnsetDetector.new()
+    let found_imp: Vec<u64> = []
+    let out_slot: [OnsetEvent; 4] = [OnsetEvent { sample_time: 0, strength: 0.0, energy: 0.0, brightness: 0.0 }; 4]
+    let pos: u64 = 0
+    while pos < imp_buf.len() {
+        let end = if (pos + HOP_SIZE) < imp_buf.len() { pos + HOP_SIZE } else { imp_buf.len() }
+        let n = det.process_block(imp_buf.view_of()[pos..end], mut out_slot)
+        for k in 0u64..n {
+            found_imp.push(out_slot[k].sample_time)
+        }
+        pos = end
+    }
+    assert found_imp.len() == imp_offsets.len()
+    for i in 0u64..imp_offsets.len() {
+        let err = if found_imp[i] >= imp_offsets[i] {
+            found_imp[i] - imp_offsets[i]
+        } else {
+            imp_offsets[i] - found_imp[i]
+        }
+        assert err <= HOP_SIZE
+    }
+
+    // B. Guitar-like damped-sine plucks (both rich harmonic plucks and pure damped sines)
+    let pluck_offsets: [u64; 5] = [5000, 22000, 39000, 56000, 73000]
+    let pluck_buf: Vec<f32> = Vec.filled(86000, 0.0f32)
+    add_guitar_pluck(mut pluck_buf, pluck_offsets[0], 110.0, 0.70, 0.12, 0.50)
+    add_damped_sine_pluck(mut pluck_buf, pluck_offsets[1], 220.0, 0.55, 0.10)
+    add_guitar_pluck(mut pluck_buf, pluck_offsets[2], 330.0, 0.65, 0.11, 0.65)
+    add_damped_sine_pluck(mut pluck_buf, pluck_offsets[3], 440.0, 0.50, 0.09)
+    add_guitar_pluck(mut pluck_buf, pluck_offsets[4], 164.8, 0.75, 0.12, 0.40)
+
+    det.reset()
+    let found_plucks: Vec<u64> = []
+    pos = 0
+    while pos < pluck_buf.len() {
+        let end = if (pos + HOP_SIZE) < pluck_buf.len() { pos + HOP_SIZE } else { pluck_buf.len() }
+        let n = det.process_block(pluck_buf.view_of()[pos..end], mut out_slot)
+        for k in 0u64..n {
+            found_plucks.push(out_slot[k].sample_time)
+        }
+        pos = end
+    }
+    assert found_plucks.len() == pluck_offsets.len()
+    for i in 0u64..pluck_offsets.len() {
+        let err = if found_plucks[i] >= pluck_offsets[i] {
+            found_plucks[i] - pluck_offsets[i]
+        } else {
+            pluck_offsets[i] - found_plucks[i]
+        }
+        assert err <= HOP_SIZE
+    }
+
+    // C. Refractory period (~55 ms = 2640 samples) prevents double-triggering on string buzz
+    let buzz_buf: Vec<f32> = Vec.filled(24000, 0.0f32)
+    add_guitar_pluck(mut buzz_buf, 4800, 146.8, 0.75, 0.04, 0.60)
+    // Secondary fret-buzz transient only 22 ms (1056 samples) later -> must be suppressed
+    add_guitar_pluck(mut buzz_buf, 5856, 293.6, 0.60, 0.03, 0.70)
+    det.reset()
+    let buzz_onsets: u64 = 0
+    pos = 0
+    while pos < buzz_buf.len() {
+        let end = if (pos + HOP_SIZE) < buzz_buf.len() { pos + HOP_SIZE } else { buzz_buf.len() }
+        buzz_onsets += det.process_block(buzz_buf.view_of()[pos..end], mut out_slot)
+        pos = end
+    }
+    assert buzz_onsets == 1
+
+    // D. Zero false positives on silence and steady low-level noise floor
+    let silent_buf: Vec<f32> = Vec.filled(48000, 0.0f32)
+    det.reset()
+    let silent_onsets: u64 = 0
+    pos = 0
+    while pos < silent_buf.len() {
+        let end = if (pos + HOP_SIZE) < silent_buf.len() { pos + HOP_SIZE } else { silent_buf.len() }
+        silent_onsets += det.process_block(silent_buf.view_of()[pos..end], mut out_slot)
+        pos = end
+    }
+    assert silent_onsets == 0
+
+    let noise_buf: Vec<f32> = Vec.filled(96000, 0.0f32)
+    let rng: u64 = 0xdead_beef_cafe_1234u64
+    for i in 0u64..noise_buf.len() {
+        noise_buf[i] = audio.rng_bipolar(mut rng) * 0.008
+    }
+    det.reset()
+    let noise_onsets: u64 = 0
+    pos = 0
+    while pos < noise_buf.len() {
+        let end = if (pos + HOP_SIZE) < noise_buf.len() { pos + HOP_SIZE } else { noise_buf.len() }
+        noise_onsets += det.process_block(noise_buf.view_of()[pos..end], mut out_slot)
+        pos = end
+    }
+    assert noise_onsets == 0
+}
+
+
+// ============================================================================
+// Riff Tempo Acquisition (ADR 0002)
+// ============================================================================
+
+/// A continuously ringing clipped chord with gradual reattacks and shorter
+/// palm-muted subdivisions. The meter controls both subdivision and bar accents.
+priv fn render_distorted_riff(bpm: f32, meter: bloodykit.music.TimeSignature, skip_accent: bool = false) -> Vec<f32> {
+    let beats = if meter == .SixEight { 2u64 } else { meter.beats_per_bar().to_u64() }
+    let pulses = if meter == .SixEight { 3u64 } else { 2u64 }
+    let pulse_samples = 60.0 * DSP_SAMPLE_RATE_F64 / (bpm.to_f64() * pulses.to_f64())
+    let start: u64 = 6000
+    let buf: Vec<f32> = Vec.filled(480000, 0.0f32)
+    for i in start..buf.len() {
+        let n = i - start
+        let pulse = (n.to_f64() / pulse_samples).to_u64()
+        let pulse_age = (n.to_f64() - pulse.to_f64() * pulse_samples).to_f32() / DSP_SAMPLE_RATE_F32
+        let t = n.to_f32() / DSP_SAMPLE_RATE_F32
+        let beat = (pulse / pulses) % beats
+        let main_pulse = pulse % pulses == 0
+        let downbeat = main_pulse && beat == 0
+        let amp: f32 = if skip_accent && pulse / pulses % 7 == 2 && main_pulse { 0.0 } else if downbeat { 1.45 } else if main_pulse { 0.92 } else { 0.48 }
+        let attack: f32 = if main_pulse { 0.038 } else { 0.012 }
+        let decay: f32 = if main_pulse { 0.16 } else { 0.033 }
+        let swell = (1.0 - std.f32.exp(-pulse_age / attack)) * std.f32.exp(-pulse_age / decay)
+        let low = std.f32.sin(std.f32.TAU * 82.4 * t) + 0.62 * std.f32.sin(std.f32.TAU * 123.6 * t)
+        let color: f32 = if downbeat { 277.0 } else if main_pulse { 247.0 } else { 165.0 }
+        let chord = 0.48 * low + amp * swell * (low + 0.85 * std.f32.sin(std.f32.TAU * color * t))
+        buf[i] = audio.clamp_f32(chord, -0.72, 0.72)
+    }
+    buf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn feed_riff_chunks(mut estimator: RiffTempoEstimator, samples: [f32], chunk: u64) -> RiffTempoStatus {
+    let pos: u64 = 0
+    while pos < samples.len() {
+        let end = std.num.min(pos + chunk, samples.len())
+        let status = estimator.process_block(samples[pos..end])
+        if !(status is .Acquiring) {
+            return status
+        }
+        pos = end
+    }
+    .Acquiring
+}
+
+priv fn assert_distorted_riff_lock(bpm: f32, meter: bloodykit.music.TimeSignature, chunk: u64) {
+    let fixture = render_distorted_riff(bpm, meter)
+    let estimator = RiffTempoEstimator.new(meter)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), chunk) else {
+        assert false
+        return
+    }
+    assert (lock.bpm - bpm).abs() < 2.0
+    assert lock.locked_at_sample >= 4 * DSP_SAMPLE_RATE.to_u64()
+    assert lock.locked_at_sample <= 8 * DSP_SAMPLE_RATE.to_u64()
+
+    // Meter phase is an estimate. It must point near the recurring downbeat,
+    // allowing for the soft attack and quantization of the novelty curve.
+    let beats = if meter == .SixEight { 2.0f64 } else { meter.beats_per_bar().to_f64() }
+    let bar_samples = beats * 60.0 * DSP_SAMPLE_RATE_F64 / bpm.to_f64()
+    let phase = (lock.downbeat_sample.to_f64() - 6000.0) / bar_samples
+    assert ((phase - phase.round()) * bar_samples).abs() < 7200.0
+
+    let silence: [f32; 1024] = [0.0; 1024]
+    let .Locked(unchanged) = estimator.process_block(silence[0..1024]) else {
+        assert false
+        return
+    }
+    assert unchanged.bpm == lock.bpm
+    assert unchanged.locked_at_sample == lock.locked_at_sample
+}
+
+test "riff tempo locks a clipped 4/4 riff against half and double-time candidates" {
+    assert_distorted_riff_lock(104.0, .FourFour, 128)
+}
+
+test "riff tempo locks a clipped 3/4 riff against half and double-time candidates" {
+    assert_distorted_riff_lock(112.0, .ThreeFour, 251)
+}
+
+test "riff tempo locks 6/8 in dotted quarters against octave and eighth-pulse candidates" {
+    assert_distorted_riff_lock(77.0, .SixEight, 113)
+    assert_distorted_riff_lock(94.0, .SixEight, 197)
+}
+
+test "riff tempo can lock outside the preferred BPM range" {
+    assert_distorted_riff_lock(173.0, .ThreeFour, 384)
+}
+
+test "riff tempo times out at ten seconds on silence and can reset into an independent attempt" {
+    let silence: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let estimator = RiffTempoEstimator.new(.ThreeFour)
+    assert feed_riff_chunks(mut estimator, silence.view_of()[0..479999], 513) is .Acquiring
+    assert estimator.process_block(silence.view_of()[479999..480000]) is .TimedOut
+
+    let fixture = render_distorted_riff(104.0, .FourFour)
+    assert estimator.process_block(fixture.view_of()) is .TimedOut
+    estimator.reset(.FourFour)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 513) else {
+        assert false
+        return
+    }
+    assert (lock.bpm - 104.0).abs() < 2.0
+    assert lock.locked_at_sample <= 8 * DSP_SAMPLE_RATE.to_u64()
+}
+
+test "riff tempo rejects audible noise and nonperiodic saturated bursts" {
+    let noise: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let seed = 0x517cc1b727220a95u64
+    for i in 0u64..noise.len() {
+        noise[i] = 0.65 * audio.rng_bipolar(mut seed)
+    }
+    let estimator = RiffTempoEstimator.new(.FourFour)
+    assert feed_riff_chunks(mut estimator, noise.view_of(), 256) is .TimedOut
+
+    let bursts: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let gaps_ms: [u64; 19] = [
+        173, 712, 268, 314, 112, 623, 437, 284, 531, 1097,
+        312, 471, 162, 620, 830, 271, 430, 183, 722,
+    ]
+    let at: u64 = 6000
+    for j in 0u64..gaps_ms.len() {
+        add_guitar_pluck(mut bursts, at, 82.4 + 24.3 * (j % 4).to_f32(), 1.6, 0.05, 0.6)
+        at += gaps_ms[j] * 48
+    }
+    for i in 0u64..bursts.len() {
+        bursts[i] = audio.clamp_f32(bursts[i], -0.50, 0.50)
+    }
+    estimator.reset(.FourFour)
+    assert feed_riff_chunks(mut estimator, bursts.view_of(), 256) is .TimedOut
+}
+
+priv fn clipped_review_chord(t: f32) -> f32 {
+    std.f32.sin(517.7 * t) + 0.62 * std.f32.sin(776.5 * t) + 0.30 * std.f32.sin(1552.3 * t)
+}
+
+test "riff tempo times out after two to five clipped bursts followed by silence" {
+    for count in 2u64..=5 {
+        let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+        let first = if count == 5 { 0u64 } else { 4800u64 }
+        for hit in 0u64..count {
+            let start = first + 27000 * hit
+            for i in 0u64..3840 {
+                let t = i.to_f32() / DSP_SAMPLE_RATE_F32
+                let envelope = std.f32.exp(-t / 0.020) * (1.0 - std.f32.exp(-t / 0.004))
+                fixture[start + i] = audio.clamp_f32(2.0 * envelope * clipped_review_chord(t), -0.65, 0.65)
+            }
+        }
+        for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+            let estimator = RiffTempoEstimator.new(meter)
+            assert feed_riff_chunks(mut estimator, fixture.view_of(), 128) is .TimedOut
+        }
+    }
+}
+
+test "riff tempo times out on a held hard-clipped chord in all meters" {
+    let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+    for i in 4800u64..fixture.len() {
+        let t = (i - 4800).to_f32() / DSP_SAMPLE_RATE_F32
+        fixture[i] = audio.clamp_f32(1.5 * clipped_review_chord(t), -0.65, 0.65)
+    }
+    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+        let estimator = RiffTempoEstimator.new(meter)
+        assert feed_riff_chunks(mut estimator, fixture.view_of(), 251) is .TimedOut
+    }
+}
+
+test "riff tempo locks a distorted riff with missing main-beat attacks" {
+    let fixture = render_distorted_riff(104.0, .FourFour, true)
+    let estimator = RiffTempoEstimator.new(.FourFour)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 197) else {
+        assert false
+        return
+    }
+    assert (lock.bpm - 104.0).abs() < 2.0
+    assert lock.locked_at_sample <= 8 * DSP_SAMPLE_RATE.to_u64()
+}
+
+test "riff recurrence needs a common phase across distinct cycles" {
+    let two: [u64; 2] = [20, 70]
+    assert !riff_has_recurrence(two[0..2], 50.0)
+    let drifting: [u64; 8] = [20, 70, 132, 193, 243, 306, 367, 429]
+    assert !riff_has_recurrence(drifting[0..8], 50.0)
+    let gaps: [u64; 6] = [20, 71, 119, 320, 371, 419]
+    assert riff_has_recurrence(gaps[0..6], 50.0)
+}
+
+test "riff tempo meter scoring selects competing octaves from identical novelty" {
+    let curve: [f32; 563] = [0.0; 563]
+    // Alternate weak and strong pulses, with a stronger accent every eight.
+    // This supports both 216 BPM and 108 BPM given different bar groupings.
+    for i in 0u64..curve.len() {
+        let phase = i % 26
+        let beat = i / 26 % 8
+        let amplitude = if beat == 0 { 1.7f32 } else if beat % 2 == 0 { 1.0 } else { 0.6 }
+        if phase <= 6 {
+            curve[i] = amplitude * (1.0 - (phase.to_f32() - 3.0).abs() / 4.0)
+        }
+    }
+    let events: [u64; 22] = [0; 22]
+    for i in 0u64..22 {
+        events[i] = i * 26 + 3
+    }
+    let .Some(four) = riff_candidate(curve[0..563], .FourFour, events[0..22]) else { assert false; return }
+    let .Some(three) = riff_candidate(curve[0..563], .ThreeFour, events[0..22]) else { assert false; return }
+    assert (four.period - 52.0).abs() < 0.5
+    assert (three.period - 26.0).abs() < 0.5
+}
+
+priv fn correction_fixture(bpm: f32) -> RiffTempoLock {
+    RiffTempoLock {
+        bpm,
+        beat_period_samples: 60.0 * DSP_SAMPLE_RATE_F64 / bpm.to_f64(),
+        downbeat_sample: 8123,
+        locked_at_sample: 240128,
+    }
+}
+
+test "riff octave correction disables out-of-range buttons and allows inclusive endpoints" {
+    let fast = correction_fixture(173.0).correction()
+    assert fast.can_apply(.Half)
+    assert !fast.can_apply(.Double)
+    assert !fast.apply(.Double)
+    assert fast.lock().bpm == 173.0
+
+    let slow = correction_fixture(77.0).correction()
+    assert !slow.can_apply(.Half)
+    assert slow.can_apply(.Double)
+    assert !slow.apply(.Half)
+    assert slow.lock().bpm == 77.0
+
+    let at_min = correction_fixture(80.0).correction()
+    assert at_min.apply(.Half)
+    assert at_min.lock().bpm == 40.0
+    let at_max = correction_fixture(120.0).correction()
+    assert at_max.apply(.Double)
+    assert at_max.lock().bpm == 240.0
+}
+
+test "riff octave correction cannot compound and the opposite button restores the exact lock" {
+    let original = correction_fixture(103.7)
+    let correction = original.correction()
+    assert correction.apply(.Double)
+    assert correction.lock().bpm == 2.0 * original.bpm
+    assert correction.lock().beat_period_samples == 0.5 * original.beat_period_samples
+    assert correction.lock().downbeat_sample == original.downbeat_sample
+    assert !correction.can_apply(.Double)
+    assert !correction.apply(.Double)
+    assert correction.can_apply(.Half)
+    assert correction.apply(.Half)
+    assert correction.lock().bpm == original.bpm
+    assert correction.lock().beat_period_samples == original.beat_period_samples
+    assert correction.apply(.Half)
+    assert correction.lock().bpm == 0.5 * original.bpm
+    assert correction.lock().beat_period_samples == 2.0 * original.beat_period_samples
+    assert !correction.can_apply(.Half)
+    assert !correction.apply(.Half)
+    assert correction.can_apply(.Double)
+    assert correction.apply(.Double)
+    let restored = correction.lock()
+    assert restored.bpm == original.bpm
+    assert restored.beat_period_samples == original.beat_period_samples
+    assert restored.downbeat_sample == original.downbeat_sample
+    assert restored.locked_at_sample == original.locked_at_sample
+}
+
+test "riff tempo does not lock a smoothly modulated held chord at an unrelated BPM" {
+    for depth in [0.08f32, 0.28] {
+        let fixture: Vec<f32> = Vec.filled(480000, 0.0f32)
+        for i in 4800u64..fixture.len() {
+            let t = (i - 4800).to_f32() / DSP_SAMPLE_RATE_F32
+            let chord = audio.clamp_f32(1.5 * clipped_review_chord(t), -0.5, 0.5)
+            let tremolo = 1.0 + depth * std.f32.sin(std.f32.TAU * (107.0 / 60.0) * t)
+            fixture[i] = chord * tremolo
+        }
+        for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+            let estimator = RiffTempoEstimator.new(meter)
+            let valid = match feed_riff_chunks(mut estimator, fixture.view_of(), 197) {
+                .Locked(lock) => depth > 0.08 && (lock.bpm - 107.0).abs() <= 2.0
+                .TimedOut => true
+                .Acquiring => false
+            }
+            assert valid
+        }
+    }
+}
+
+test "riff tempo recovers when an entire bar of attacks is muted" {
+    let bpm: f32 = 104.0
+    let fixture = render_distorted_riff(bpm, .FourFour)
+    let bar_samples = (4.0 * 60.0 * DSP_SAMPLE_RATE_F64 / bpm.to_f64()).round().to_u64()
+    for i in (6000 + bar_samples)..(6000 + 2 * bar_samples) {
+        fixture[i] = 0.0
+    }
+    for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+        let estimator = RiffTempoEstimator.new(meter)
+        let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 197) else { assert false; return }
+        assert (lock.bpm - bpm).abs() <= 2.0
+    }
+}
+
+priv fn render_humanized_riff(bpm: f32, meter: bloodykit.music.TimeSignature, kind: u64) -> Vec<f32> {
+    let beats = if meter == .SixEight { 2u64 } else { meter.beats_per_bar().to_u64() }
+    let pulses = if meter == .SixEight { 3u64 } else { 2u64 }
+    let beat_sec = 60.0f32 / bpm
+    let starts: [i64; 120] = [0; 120]
+    let amplitudes: [f32; 120] = [0.0; 120]
+    let seed = 0x517cc1b727220a95u64
+    for pulse in 0u64..120 {
+        let main_pulse = pulse % pulses == 0
+        let beat = pulse / pulses
+        let downbeat = main_pulse && beat % beats == 0
+        let jitter = if kind == 1 { 0.010 } else { 0.020 }
+        let pos = pulse.to_f32() / pulses.to_f32()
+        let swing = if kind == 2 && !main_pulse { 0.167 } else { 0.0 }
+        let anticipation = if kind == 3 && main_pulse && beat % 4 == 2 { -0.25 } else { 0.0 }
+        let nominal = beat_sec * (pos + swing + anticipation)
+        let drift = if kind == 4 { nominal * (0.01 - 0.001 * nominal) } else { 0.0 }
+        starts[pulse] = (6000.0 + 48000.0 * (nominal + drift + jitter * audio.rng_bipolar(mut seed))).round().to_i64()
+        let accent: f32 = if downbeat { 1.45 } else if main_pulse { 0.92 } else { 0.48 }
+        let slot = pulse % (beats * pulses)
+        let syncopated: f32 = match meter {
+            .FourFour => if slot == 0 { 1.45 } else if slot == 3 || slot == 6 { 1.01 } else { 0.0 }
+            .ThreeFour => if slot == 0 { 1.45 } else if slot == 2 || slot == 5 { 1.01 } else { 0.0 }
+            .SixEight => if slot == 0 { 1.45 } else if slot == 2 || slot == 5 { 1.01 } else { 0.0 }
+        }
+        amplitudes[pulse] = if kind == 5 { syncopated } else { accent }
+    }
+    let buf: Vec<f32> = Vec.filled(480000, 0.0f32)
+    let current: u64 = 0
+    for i in starts[0].to_u64()..buf.len() {
+        while current + 1 < starts.len() && i.to_i64() >= starts[current + 1] {
+            current += 1
+        }
+        let t = (i - starts[0].to_u64()).to_f32() / 48000.0
+        let pluck = current
+        while amplitudes[pluck] == 0.0 && pluck > 0 {
+            pluck -= 1
+        }
+        let age = (i.to_i64() - starts[pluck]).to_f32() / 48000.0
+        let main_pulse = pluck % pulses == 0
+        let downbeat = main_pulse && pluck / pulses % beats == 0
+        let attack: f32 = if main_pulse || kind == 5 { 0.038 } else { 0.012 }
+        let decay: f32 = if main_pulse || kind == 5 { 0.16 } else { 0.033 }
+        let sustain_age = (1.0 - std.f32.exp(-age / attack)) * std.f32.exp(-age / decay)
+        let low = std.f32.sin(std.f32.TAU * 82.4 * t) + 0.62 * std.f32.sin(std.f32.TAU * 123.6 * t)
+        let color: f32 = if downbeat { 277.0 } else if main_pulse { 247.0 } else { 165.0 }
+        buf[i] = audio.clamp_f32(0.48 * low + amplitudes[pluck] * sustain_age * (low + 0.85 * std.f32.sin(std.f32.TAU * color * t)), -0.72, 0.72)
+    }
+    buf
+}
+
+priv fn assert_humanized_riff_lock(meter: bloodykit.music.TimeSignature, kind: u64) {
+    let bpm: f32 = if meter == .FourFour { 104.0 } else if meter == .ThreeFour { 112.0 } else { 94.0 }
+    let fixture = render_humanized_riff(bpm, meter, kind)
+    let estimator = RiffTempoEstimator.new(meter)
+    let .Locked(lock) = feed_riff_chunks(mut estimator, fixture.view_of(), 197) else { assert false; return }
+    assert (lock.bpm - bpm).abs() <= 2.0
+    assert lock.locked_at_sample >= 4 * 48000
+    assert lock.locked_at_sample <= 8 * 48000
+}
+
+test "riff tempo locks twelve humanized guitar patterns within target" {
+    for kind in 0u64..5 {
+        for meter in bloodykit.music.ALL_TIME_SIGNATURES {
+            if (kind == 2 && meter == .SixEight) || (kind == 3 && meter != .FourFour) {
+                continue
+            }
+            assert_humanized_riff_lock(meter, kind)
+        }
+    }
+}
+
+test "riff tempo locks the jittered 104 BPM three-three-two accent pattern" {
+    assert_humanized_riff_lock(.FourFour, 5)
+}
+
+test "riff tempo locks jittered syncopated bars in three-four and six-eight" {
+    assert_humanized_riff_lock(.ThreeFour, 5)
+    assert_humanized_riff_lock(.SixEight, 5)
+}
+
+// ============================================================================
+// ADR 0002 Phase 2: Fixed Grid, Click, Two-Bar Capture & Octave Rearm Tests
+// ============================================================================
+
+priv fn drive_render_step(
+    mut click: bloodykit.audio_io.MetronomeClickRenderer,
+    mut render_head: u64,
+    target_render_head: u64,
+    mut mix: [f32],
+    gain: f32,
+) -> (u64, f32) {
+    let fired: u64 = 0
+    let post_bar3_peak: f32 = 0.0
+    while render_head < target_render_head {
+        for i in 0u64..mix.len() { mix[i] = 0.0 }
+        let c = click.mix_block(mut mix, render_head, 128, gain)
+        fired += c
+        if click.active_grid is .None && click.last_completed_grid is .Some(done) {
+            if render_head >= done.bar3_render_sample() {
+                for s in mix {
+                    let a = s.abs()
+                    if a > post_bar3_peak { post_bar3_peak = a }
+                }
+            }
+        }
+        render_head += 128
+    }
+    (fired, post_bar3_peak)
+}
+
+test "RiffCaptureSession captures exact [bar1_start, bar3_start) across all meters with synthetic latency and uneven chunks" {
+    let meters: [bloodykit.music.TimeSignature; 3] = [.FourFour, .ThreeFour, .SixEight]
+    let bpms: [f32; 3] = [104.0, 112.0, 94.0]
+    let expected_clicks: [u64; 3] = [8, 6, 12]
+    let chunk_sizes: [u64; 6] = [73, 191, 37, 256, 113, 64]
+    let playback_queued: u64 = 384
+    let duplex_latency: u64 = 512
+
+    for m_idx in 0u64..3 {
+        let meter = meters[m_idx]
+        let bpm = bpms[m_idx]
+        let riff = render_humanized_riff(bpm, meter, 0)
+        let session = RiffCaptureSession.new(meter)
+        let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+        let mix: Vec<f32> = Vec.filled(256, 0.0f32)
+
+        let init_cmd = session.start_listen(m_idx + 1, meter)
+        let init_timing = bloodykit.audio_io.DuplexTiming {
+            capture_head: 0,
+            playback_queued,
+            duplex_latency,
+            active: true,
+        }
+        let _ = click.apply_command(init_cmd, 0, 0, init_timing)
+
+        // Build a long capture stream (~16 seconds) by repeating the riff buffer.
+        let total_stream_len: u64 = riff.len() * 2
+        let stream: Vec<f32> = Vec.with_capacity(total_stream_len)
+        for i in 0u64..total_stream_len {
+            stream.push(riff[i % riff.len()])
+        }
+
+        let pos: u64 = 0
+        let render_head: u64 = 0
+        let chunk_idx: u64 = 0
+        let total_clicks: u64 = 0
+        let markers_injected = false
+        let scheduled_grid: Option<bloodykit.audio_io.RiffGrid> = .None
+        let got_take: Option<RiffTake> = .None
+
+        while pos < total_stream_len {
+            let sz = std.num.min(chunk_sizes[chunk_idx % chunk_sizes.len()], total_stream_len - pos)
+            chunk_idx += 1
+            let step = session.push_capture_chunk(pos, stream.view_of()[pos..(pos + sz)])
+            pos += sz
+
+            // Advance renderer alongside capture clock.
+            let (c_fired, post_pk) = drive_render_step(mut click, mut render_head, pos, mut mix, 1.0)
+            total_clicks += c_fired
+            assert post_pk == 0.0
+
+            if !(step.command is .None) {
+                let timing = bloodykit.audio_io.DuplexTiming {
+                    capture_head: pos,
+                    playback_queued,
+                    duplex_latency,
+                    active: true,
+                }
+                // Simulate a 128-frame already-reserved block at `render_head`!
+                let frontier = render_head + 128
+                let .Some(sched) = click.apply_command(step.command, render_head, frontier, timing) else {
+                    assert false
+                    return
+                }
+                if sched is .Scheduled(grid) {
+                    assert grid.origin >= frontier
+                    assert grid.capture_start >= pos + playback_queued + duplex_latency
+                    scheduled_grid = .Some(grid)
+                    // Inject exact sample markers around `[bar1_start, bar3_start)`!
+                    let b1 = grid.capture_start
+                    let b2 = b1 + grid.bar1_len()
+                    let b3 = grid.capture_end()
+                    assert b3 + 1 < stream.len()
+                    stream[b1 - 1] = -0.99
+                    stream[b1] = 0.91
+                    stream[b2] = 0.82
+                    stream[b3 - 1] = 0.73
+                    stream[b3] = -0.88
+                    markers_injected = true
+                }
+                let _ = session.on_schedule(sched)
+            }
+
+            if step.take_ready {
+                got_take = session.take_completed()
+                break
+            }
+        }
+
+        assert markers_injected
+        let .Some(grid) = scheduled_grid else { assert false; return }
+        let .Some(take) = got_take else { assert false; return }
+
+        // Advance renderer well past Bar 3 to verify all clicks fire and stop cleanly at Bar 3.
+        let (tail_clicks, post_pk) = drive_render_step(
+            mut click,
+            mut render_head,
+            grid.bar3_render_sample() + 4096,
+            mut mix,
+            1.0,
+        )
+        total_clicks += tail_clicks
+        assert post_pk == 0.0
+        assert total_clicks == expected_clicks[m_idx]
+        assert click.active_grid is .None
+        let .Some(done_grid) = click.last_completed_grid else { assert false; return }
+        assert done_grid.origin == take.fixed_grid_origin
+
+        // Verify exact `[bar1_start, bar3_start)` take metadata and sample-for-sample alignment!
+        assert take.request_id == m_idx + 1
+        assert take.meter == meter
+        assert (take.bpm - bpm).abs() <= 2.0
+        assert take.sample_rate == DSP_SAMPLE_RATE
+        assert take.fixed_grid_origin == grid.origin
+        assert take.bar1_capture_sample == grid.capture_start
+        assert take.bar3_capture_sample == grid.capture_end()
+        assert take.samples.len() == grid.take_len()
+        assert (take.samples[0] - 0.91).abs() < 0.0001
+        assert (take.samples[take.bar1_len] - 0.82).abs() < 0.0001
+        assert (take.samples[take.samples.len() - 1] - 0.73).abs() < 0.0001
+    }
+}
+
+test "RiffCaptureSession fails cleanly on capture dropout inside take and cancels clicks" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let session = RiffCaptureSession.new(.FourFour)
+    let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+    let _ = session.start_listen(1, .FourFour)
+
+    let pos: u64 = 0
+    let scheduled: Option<bloodykit.audio_io.RiffGrid> = .None
+    while pos + 256 <= riff.len() {
+        let step = session.push_capture_chunk(pos, riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(_) {
+            let timing = bloodykit.audio_io.DuplexTiming {
+                capture_head: pos,
+                playback_queued: 384,
+                duplex_latency: 256,
+                active: true,
+            }
+            let .Some(sched) = click.apply_command(step.command, pos, pos, timing) else { assert false; return }
+            if sched is .Scheduled(g) { scheduled = .Some(g) }
+            let _ = session.on_schedule(sched)
+            break
+        }
+    }
+    let .Some(grid) = scheduled else { assert false; return }
+    assert grid.capture_start > pos + 512
+
+    // A gap strictly BEFORE `bar1_start` must NOT falsely fail the take.
+    let pre_gap_chunk: Vec<f32> = Vec.filled(128, 0.1f32)
+    let gap_before = session.push_capture_chunk(pos + 64, pre_gap_chunk.view_of())
+    assert gap_before.failed is .None
+    assert session.stage == .Armed
+
+    // Advance cleanly into Bar 1, then inject a 256-sample dropout inside `[bar1_start, bar3_start)`.
+    let b1 = grid.capture_start
+    let fill_chunk: Vec<f32> = Vec.filled(512, 0.25f32)
+    let r1 = session.push_capture_chunk(b1, fill_chunk.view_of())
+    assert r1.failed is .None
+    assert session.stage == .RecordingBar1
+
+    let r2 = session.push_capture_chunk(b1 + 512 + 256, fill_chunk.view_of())
+    assert r2.failed == .Some(.Dropout)
+    assert session.stage == .Failed(.Dropout)
+    assert session.take_completed() is .None
+    assert r2.command is .Cancel { .. }
+
+    // Applying the cancel command stops all remaining clicks on the renderer.
+    let timing = bloodykit.audio_io.DuplexTiming { capture_head: b1 + 1024, active: true }
+    let _ = click.apply_command(r2.command, grid.origin, grid.origin, timing)
+    assert click.active_grid is .None
+}
+
+test "RiffCaptureSession cancellation via Stop and newer request ID invalidates stale clicks and schedules" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let session = RiffCaptureSession.new(.FourFour)
+    let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+    let _ = session.start_listen(10, .FourFour)
+    // Non-monotonic request ID must be ignored.
+    assert session.start_listen(10, .ThreeFour) is .None
+    assert session.start_listen(9, .ThreeFour) is .None
+    assert session.request_id == 10
+
+    let pos: u64 = 0
+    let arm_cmd: bloodykit.audio_io.RiffRenderCommand = .None
+    while pos + 256 <= riff.len() {
+        let step = session.push_capture_chunk(pos, riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(_) {
+            arm_cmd = step.command
+            break
+        }
+    }
+    assert arm_cmd is .Arm(_)
+    let timing = bloodykit.audio_io.DuplexTiming { capture_head: pos, playback_queued: 384, active: true }
+    let .Some(sched10) = click.apply_command(arm_cmd, pos, pos, timing) else { assert false; return }
+
+    // Start a newer Listen (request_id = 11) BEFORE schedule reply for request 10 arrives!
+    let cancel_cmd = session.start_listen(11, .ThreeFour)
+    assert cancel_cmd is .Cancel { .. }
+    let _ = click.apply_command(cancel_cmd, pos, pos, timing)
+    assert click.active_grid is .None
+
+    // Late schedule reply for stale request 10 must be completely ignored.
+    let _ = session.on_schedule(sched10)
+    assert session.active_grid is .None
+    assert session.stage == .Acquiring
+    assert session.request_id == 11
+
+    // Stop cancels everything cleanly.
+    let stop_cmd = session.stop()
+    assert stop_cmd is .Cancel { .. }
+    assert session.stage == .Idle
+    assert session.take_completed() is .None
+}
+
+test "RiffCaptureSession octave correction rearms before capture starts and mid-recording with round-trip" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let session = RiffCaptureSession.new(.FourFour)
+    let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+    let _ = session.start_listen(1, .FourFour)
+
+    let pos: u64 = 0
+    let orig_bpm: f32 = 0.0
+    let orig_grid: Option<bloodykit.audio_io.RiffGrid> = .None
+    while pos + 256 <= riff.len() {
+        let step = session.push_capture_chunk(pos, riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(arm) {
+            orig_bpm = arm.bpm
+            let timing = bloodykit.audio_io.DuplexTiming {
+                capture_head: pos,
+                playback_queued: 384,
+                duplex_latency: 256,
+                active: true,
+            }
+            let .Some(sched) = click.apply_command(step.command, pos, pos, timing) else { assert false; return }
+            if sched is .Scheduled(g) { orig_grid = .Some(g) }
+            let _ = session.on_schedule(sched)
+            break
+        }
+    }
+    let .Some(g_orig) = orig_grid else { assert false; return }
+    assert session.stage == .Armed
+    assert session.can_apply_octave(.Double)
+    assert session.can_apply_octave(.Half)
+
+    // 1. Apply Double-time BEFORE capture starts (while Armed).
+    let .Some(double_cmd) = session.apply_octave_correction(.Double) else { assert false; return }
+    assert !session.can_apply_octave(.Double) // Active direction disabled
+    assert session.can_apply_octave(.Half)    // Opposite direction restores original
+    // Stale old-revision schedule reply must be ignored.
+    let _ = session.on_schedule(.Scheduled(g_orig))
+    assert session.active_grid is .None
+
+    let timing2 = bloodykit.audio_io.DuplexTiming {
+        capture_head: pos,
+        playback_queued: 384,
+        duplex_latency: 256,
+        active: true,
+    }
+    let .Some(.Scheduled(g_double)) = click.apply_command(double_cmd, pos, pos, timing2) else {
+        assert false
+        return
+    }
+    assert (g_double.bpm - orig_bpm * 2.0).abs() < 0.01
+    let _ = session.on_schedule(.Scheduled(g_double))
+    assert session.stage == .Armed
+
+    // 2. Start recording Bar 1 at doubled tempo, then press Half-time MID-RECORDING
+    //    (restores original BPM), then Half-time again (half-time BPM ~52 BPM).
+    let chunk: Vec<f32> = Vec.filled(512, 0.3f32)
+    let _ = session.push_capture_chunk(g_double.capture_start, chunk.view_of())
+    assert session.stage == .RecordingBar1
+
+    let .Some(restore_cmd) = session.apply_octave_correction(.Half) else { assert false; return }
+    let .Arm(restore_arm) = restore_cmd else { assert false; return }
+    assert (restore_arm.bpm - orig_bpm).abs() < 0.01
+    assert session.stage == .Armed
+
+    let .Some(half_cmd) = session.apply_octave_correction(.Half) else { assert false; return }
+    let .Arm(half_arm) = half_cmd else { assert false; return }
+    assert (half_arm.bpm - orig_bpm * 0.5).abs() < 0.01
+    let rec_pos = g_double.capture_start + 512
+    let timing3 = bloodykit.audio_io.DuplexTiming {
+        capture_head: rec_pos,
+        playback_queued: 384,
+        duplex_latency: 256,
+        active: true,
+    }
+    let .Some(.Scheduled(g_half)) = click.apply_command(half_cmd, rec_pos, rec_pos, timing3) else {
+        assert false
+        return
+    }
+    let _ = session.on_schedule(.Scheduled(g_half))
+    assert session.stage == .Armed
+
+    // Complete 2 full bars at the half-time tempo and verify exact length & BPM!
+    let cur = g_half.capture_start
+    let end = g_half.capture_end()
+    let got_take: Option<RiffTake> = .None
+    while cur < end {
+        let n = std.num.min(1024, end - cur)
+        let block: Vec<f32> = Vec.filled(n, 0.42f32)
+        let res = session.push_capture_chunk(cur, block.view_of())
+        cur += n
+        if res.take_ready {
+            got_take = session.take_completed()
+        }
+    }
+    let .Some(take) = got_take else { assert false; return }
+    assert take.request_id == 1
+    assert (take.bpm - orig_bpm * 0.5).abs() < 0.01
+    assert take.samples.len() == g_half.take_len()
+}
+
+test "run_riff_dsp_worker completes a 2-bar take over lock-free RiffRenderLink and RiffControl" {
+    let riff = render_humanized_riff(104.0, .FourFour, 0)
+    let link = bloodykit.audio_io.RiffRenderLink.new(32768)
+    let ctrl = RiffControl.new(.FourFour)
+    let mailbox = RiffSnapshotMailbox.new()
+    let takes_out: std.sync.Channel<RiffTake> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move takes_out)
+    let stop_flag = Atomic.new(false)
+
+    let req_id = ctrl.request_listen(.FourFour)
+    assert req_id == 1
+
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                run_riff_dsp_worker(link, ctrl, mailbox, takes_out, stop_flag)
+            }
+
+            let click = bloodykit.audio_io.MetronomeClickRenderer.new()
+            let pos: u64 = 0
+            let max_samples = riff.len() * 2
+            let completed: Option<RiffTake> = .None
+
+            while pos < max_samples {
+                // Feed capture in 256-sample chunks, waiting briefly if ring is full.
+                let chunk: Vec<f32> = Vec.with_capacity(256)
+                for i in 0u64..256 {
+                    chunk.push(riff[(pos + i) % riff.len()])
+                }
+                while !link.capture.push(pos, chunk.view_of()) {
+                    let timing = bloodykit.audio_io.DuplexTiming {
+                        capture_head: pos,
+                        playback_queued: 384,
+                        duplex_latency: 256,
+                        active: true,
+                    }
+                    click.sync_link(link, pos, pos, timing)
+                }
+                pos += 256
+
+                // Simulate render worker polling commands & publishing schedules.
+                let timing = bloodykit.audio_io.DuplexTiming {
+                    capture_head: pos,
+                    playback_queued: 384,
+                    duplex_latency: 256,
+                    active: true,
+                }
+                click.sync_link(link, pos, pos, timing)
+
+                if takes_out.try_recv() is .Ok(take) {
+                    completed = .Some(move take)
+                    break
+                }
+            }
+
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+
+            let .Some(take) = completed else { assert false; return }
+            assert take.request_id == 1
+            assert take.meter == .FourFour
+            assert (take.bpm - 104.0).abs() <= 2.0
+            assert take.samples.len() == take.bar3_capture_sample - take.bar1_capture_sample
+            let .Some(snap) = mailbox.try_read() else { assert false; return }
+            assert snap.stage == .Captured
+        }
+    }
+}
+
+test "RiffControl and run_riff_dsp_worker preserve same-tick Listen-then-Stop and Stop-then-Listen ordering" {
+    // 1. Same-tick Listen -> Stop before worker polls: Stop must NOT be lost.
+    let link = bloodykit.audio_io.RiffRenderLink.new(1024)
+    let ctrl = RiffControl.new(.FourFour)
+    let mailbox = RiffSnapshotMailbox.new()
+    let takes_out: std.sync.Channel<RiffTake> = std.sync.Channel.new(2)
+    defer std.sync.Channel.release(move takes_out)
+    let stop_flag = Atomic.new(false)
+
+    let req1 = ctrl.request_listen(.FourFour)
+    assert req1 == 1
+    ctrl.request_stop()
+
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                run_riff_dsp_worker(link, ctrl, mailbox, takes_out, stop_flag)
+            }
+
+            loop {
+                if mailbox.try_read() is .Some(snap) {
+                    if snap.arm_revision >= 1 {
+                        assert snap.stage == .Idle
+                        break
+                    }
+                }
+            }
+            assert link.read_command() is .Some(.Cancel { .. })
+
+            // 2. Same-tick Stop -> Listen: newer Listen must start cleanly.
+            ctrl.request_stop()
+            let req2 = ctrl.request_listen(.ThreeFour)
+            assert req2 == 2
+
+            loop {
+                if mailbox.try_read() is .Some(snap) {
+                    if snap.request_id == 2 && snap.stage == .Acquiring {
+                        assert snap.meter == .ThreeFour
+                        break
+                    }
+                }
+            }
+
+            stop_flag.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "RiffCaptureSession enforces 40 to 240 BPM octave boundaries on pending locks" {
+    // High-tempo lock (~140 BPM): Double-time (280 BPM > 240) must be disabled; Half-time (~70 BPM) allowed.
+    let fast_riff = render_humanized_riff(140.0, .FourFour, 0)
+    let fast_session = RiffCaptureSession.new(.FourFour)
+    let _ = fast_session.start_listen(1, .FourFour)
+    let pos: u64 = 0
+    let locked_fast = false
+    while pos + 256 <= fast_riff.len() {
+        let step = fast_session.push_capture_chunk(pos, fast_riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(arm) {
+            assert (arm.bpm - 140.0).abs() <= 2.5
+            locked_fast = true
+            break
+        }
+    }
+    assert locked_fast
+    assert !fast_session.can_apply_octave(.Double)
+    assert fast_session.apply_octave_correction(.Double) is .None
+    assert fast_session.can_apply_octave(.Half)
+    assert fast_session.apply_octave_correction(.Half) is .Some(.Arm(_))
+
+    // Low-tempo lock (~60 BPM): Half-time (30 BPM < 40) must be disabled; Double-time (~120 BPM) allowed.
+    let slow_riff = render_humanized_riff(60.0, .FourFour, 0)
+    let slow_session = RiffCaptureSession.new(.FourFour)
+    let _ = slow_session.start_listen(1, .FourFour)
+    pos = 0
+    let locked_slow = false
+    while pos + 256 <= slow_riff.len() {
+        let step = slow_session.push_capture_chunk(pos, slow_riff.view_of()[pos..(pos + 256)])
+        pos += 256
+        if step.command is .Arm(arm) {
+            assert (arm.bpm - 60.0).abs() <= 2.0
+            locked_slow = true
+            break
+        }
+    }
+    assert locked_slow
+    assert !slow_session.can_apply_octave(.Half)
+    assert slow_session.apply_octave_correction(.Half) is .None
+    assert slow_session.can_apply_octave(.Double)
+    assert slow_session.apply_octave_correction(.Double) is .Some(.Arm(_))
+}
+
+// ============================================================================
+// ADR 0002 Phase 3: Offline Two-Bar Riff Take Analysis Tests
+// ============================================================================
+
+priv fn add_synth_pluck(
+    mut buf: Vec<f32>,
+    start_sample: u64,
+    amp: f32,
+    f1: f32,
+    f2: f32,
+    decay_sec: f32,
+) {
+    let dur_samples = (decay_sec * 4.5 * DSP_SAMPLE_RATE_F32).round().to_u64()
+    let end = std.num.min(start_sample + dur_samples, buf.len())
+    for i in start_sample..end {
+        let t = (i - start_sample).to_f32() / DSP_SAMPLE_RATE_F32
+        let attack = if t < 0.002 { t / 0.002 } else { 1.0 }
+        let env = attack * std.f32.exp(-t / decay_sec)
+        let s = amp * env * (0.65 * std.f32.sin(std.f32.TAU * f1 * t) + 0.35 * std.f32.sin(std.f32.TAU * f2 * t))
+        buf[i] = audio.clamp_f32(buf[i] + s, -0.95, 0.95)
+    }
+}
+
+priv fn make_test_take(
+    meter: bloodykit.music.TimeSignature,
+    bpm: f32,
+    move samples: Vec<f32>,
+) -> RiffTake {
+    let period = (DSP_SAMPLE_RATE_F64 * 60.0) / bpm.to_f64()
+    let bar1_len = samples.len() / 2
+    RiffTake {
+        request_id: 42,
+        meter,
+        bpm,
+        beat_period_samples: period,
+        fixed_grid_origin: 48000,
+        bar1_capture_sample: 48640,
+        bar3_capture_sample: 48640 + samples.len(),
+        bar1_len,
+        sample_rate: DSP_SAMPLE_RATE,
+        samples,
+    }
+}
+
+test "analyze_riff_take distinguishes straight vs swung takes and preserves separate Bar 1 and Bar 2 accent grids" {
+    // 1. Straight 4/4 at 120 BPM (period = 24000, bar = 96000, 2 bars = 192000)
+    //    Bar 1 accents on beats 0.0 and 2.5 (slot 10); Bar 2 accents on beats 0.0 and 3.5 (slot 14).
+    let straight_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    // Straight 8th-note pulse + strong distinct accents in Bar 1 (2.5) vs Bar 2 (3.5)
+    for b in 0u64..8 {
+        add_synth_pluck(mut straight_buf, b * 24000, 0.28, 165.0, 495.0, 0.05)
+        add_synth_pluck(mut straight_buf, b * 24000 + 12000, 0.22, 165.0, 495.0, 0.04)
+    }
+    add_synth_pluck(mut straight_buf, 0, 0.85, 110.0, 660.0, 0.07)
+    add_synth_pluck(mut straight_buf, 60000, 0.85, 110.0, 660.0, 0.07)         // Bar 1 beat 2.5 -> slot 10
+    add_synth_pluck(mut straight_buf, 96000, 0.85, 110.0, 660.0, 0.07)         // Bar 2 beat 0.0 -> slot 0
+    add_synth_pluck(mut straight_buf, 96000 + 84000, 0.85, 110.0, 660.0, 0.07) // Bar 2 beat 3.5 -> slot 14
+
+    let straight_analysis = analyze_riff_take(make_test_take(.FourFour, 120.0, move straight_buf))
+    assert straight_analysis.feel == .Straight
+    assert straight_analysis.swing_ratio == 0.50
+    assert straight_analysis.slots_per_bar == 16
+    assert straight_analysis.bar1_accents.len() == 16
+    assert straight_analysis.bar2_accents.len() == 16
+    // Bar 1 has strong accent at slot 10 (beat 2.5) while Bar 2 is weaker there;
+    // Bar 2 has strong accent at slot 14 (beat 3.5) while Bar 1 is weaker there.
+    assert straight_analysis.bar1_accents[10] > straight_analysis.bar2_accents[10] + 0.15
+    assert straight_analysis.bar2_accents[14] > straight_analysis.bar1_accents[14] + 0.15
+
+    // 2. Swung 4/4 at 100 BPM (period = 28800, bar = 115200, 2 bars = 230400)
+    //    Hits on beat and triplet skip (0.667 of beat).
+    let swung_buf: Vec<f32> = Vec.filled(230400, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut swung_buf, b * 28800, 0.60, 146.8, 440.0, 0.05)
+        add_synth_pluck(mut swung_buf, b * 28800 + 19200, 0.50, 146.8, 440.0, 0.04)
+    }
+    let swung_analysis = analyze_riff_take(make_test_take(.FourFour, 100.0, move swung_buf))
+    assert swung_analysis.feel == .Shuffle
+    assert swung_analysis.swing_ratio >= 0.60 && swung_analysis.swing_ratio <= 0.68
+    assert swung_analysis.slots_per_bar == 12
+    assert swung_analysis.bar1_accents.len() == 12
+
+    // 3. Compound 6/8 at 90 BPM dotted-quarter (period = 32000, bar = 64000, 2 bars = 128000)
+    let compound_buf: Vec<f32> = Vec.filled(128000, 0.0f32)
+    for p in 0u64..12 {
+        let pos = (p.to_f64() * (32000.0 / 3.0)).round().to_u64()
+        let amp: f32 = if p % 3 == 0 { 0.70 } else { 0.30 }
+        add_synth_pluck(mut compound_buf, pos, amp, 130.8, 392.0, 0.05)
+    }
+    let compound_analysis = analyze_riff_take(make_test_take(.SixEight, 90.0, move compound_buf))
+    assert compound_analysis.feel == .Straight
+    assert compound_analysis.slots_per_bar == 12
+    assert compound_analysis.bar1_accents[0] > 0.5
+    assert compound_analysis.bar1_accents[6] > 0.5
+}
+
+test "analyze_riff_take measures RMS energy, spectral brightness, and palm-mute density" {
+    // Energy: quiet vs loud take
+    let quiet_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    let loud_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut quiet_buf, b * 24000, 0.04, 165.0, 495.0, 0.12)
+        add_synth_pluck(mut loud_buf, b * 24000, 0.75, 165.0, 495.0, 0.12)
+    }
+    let q_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move quiet_buf))
+    let l_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move loud_buf))
+    assert l_an.energy > q_an.energy + 0.25
+
+    // Brightness: dark warm low-freq vs bright high-harmonic take
+    let dark_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    let bright_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut dark_buf, b * 24000, 0.55, 110.0, 220.0, 0.12)
+        add_synth_pluck(mut bright_buf, b * 24000, 0.55, 2400.0, 4800.0, 0.12)
+    }
+    let d_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move dark_buf))
+    let b_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move bright_buf))
+    assert b_an.brightness > d_an.brightness + 0.30
+
+    // Palm-mute density: short rapid-decay low-band chugs vs open sustained ringing chords
+    let chug_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    let open_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for p in 0u64..16 {
+        add_synth_pluck(mut chug_buf, p * 12000, 0.65, 82.4, 164.8, 0.022)
+    }
+    for b in 0u64..4 {
+        add_synth_pluck(mut open_buf, b * 48000, 0.55, 220.0, 880.0, 0.40)
+    }
+    let pm_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move chug_buf))
+    let op_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move open_buf))
+    assert pm_an.palm_mute_density > op_an.palm_mute_density + 0.40
+}
+
+test "analyze_riff_take isolates Bar 1 tail from Bar 2 slot 0 and honors take.bar1_len" {
+    // Loud hit right in the final half-slot of Bar 1 (sample 94500 of 96000) while Bar 2 is silent.
+    let buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    add_synth_pluck(mut buf, 94500, 0.85, 165.0, 495.0, 0.008)
+    // Zero out Bar 2 strictly so any energy in bar2_accents[0] could only come from cross-bar rounding.
+    for i in 96000u64..192000 { buf[i] = 0.0 }
+    let an = analyze_riff_take(make_test_take(.FourFour, 120.0, move buf))
+    assert an.bar1_accents[an.slots_per_bar - 1] > 0.5
+    assert an.bar2_accents[0] == 0.0
+
+    // Non-midpoint `bar1_len`: hit at sample 70000 lies inside Bar 2 when `bar1_len == 64000`,
+    // and inside Bar 1 when `bar1_len == 96000`.
+    let asym_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    add_synth_pluck(mut asym_buf, 70000, 0.85, 165.0, 495.0, 0.02)
+    let asym_take = RiffTake {
+        request_id: 43,
+        meter: .FourFour,
+        bpm: 120.0,
+        beat_period_samples: 24000.0,
+        fixed_grid_origin: 48000,
+        bar1_capture_sample: 48640,
+        bar3_capture_sample: 48640 + 192000,
+        bar1_len: 64000,
+        sample_rate: DSP_SAMPLE_RATE,
+        samples: asym_buf,
+    }
+    let asym_an = analyze_riff_take(asym_take)
+    let b1_sum: f32 = 0.0
+    let b2_sum: f32 = 0.0
+    for s in 0u64..asym_an.slots_per_bar {
+        b1_sum += asym_an.bar1_accents[s]
+        b2_sum += asym_an.bar2_accents[s]
+    }
+    assert b1_sum == 0.0 && b2_sum > 0.5
+
+    // Degenerate `bar1_len` (0 and >= samples.len()) falls back safely to midpoint without panicking.
+    let deg0 = RiffTake {
+        request_id: 44, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        fixed_grid_origin: 0, bar1_capture_sample: 0, bar3_capture_sample: 192000,
+        bar1_len: 0, sample_rate: DSP_SAMPLE_RATE, samples: Vec.filled(192000, 0.0f32),
+    }
+    let deg_hi = RiffTake {
+        request_id: 45, meter: .FourFour, bpm: 120.0, beat_period_samples: 24000.0,
+        fixed_grid_origin: 0, bar1_capture_sample: 0, bar3_capture_sample: 192000,
+        bar1_len: 200000, sample_rate: DSP_SAMPLE_RATE, samples: Vec.filled(192000, 0.0f32),
+    }
+    assert analyze_riff_take(deg0).bar1_accents.len() == 16
+    assert analyze_riff_take(deg_hi).bar2_accents.len() == 16
+}
+
+test "analyze_riff_take handles silence, short takes, non-finite inputs, and 3/4 straight vs swung" {
+    // 1. Silence, short (< HOP_SIZE), non-finite period, and NaN sample inputs
+    let silent = analyze_riff_take(make_test_take(.FourFour, 120.0, Vec.filled(192000, 0.0f32)))
+    assert silent.energy == 0.0 && silent.palm_mute_density == 0.0 && silent.brightness.is_finite()
+
+    let short_an = analyze_riff_take(make_test_take(.FourFour, 120.0, Vec.filled(32, 0.5f32)))
+    assert short_an.energy == 0.0 && short_an.bar1_accents.len() == 16
+
+    let nan_f64 = 0.0f64 / 0.0f64
+    let bad_period = RiffTake {
+        request_id: 46, meter: .FourFour, bpm: 120.0, beat_period_samples: nan_f64,
+        fixed_grid_origin: 0, bar1_capture_sample: 0, bar3_capture_sample: 192000,
+        bar1_len: 96000, sample_rate: DSP_SAMPLE_RATE, samples: Vec.filled(192000, 0.2f32),
+    }
+    let bad_an = analyze_riff_take(bad_period)
+    assert bad_an.energy == 0.0 && bad_an.brightness.is_finite()
+
+    let nan_buf: Vec<f32> = Vec.filled(192000, 0.0f32)
+    for b in 0u64..8 {
+        add_synth_pluck(mut nan_buf, b * 24000, 0.55, 165.0, 495.0, 0.08)
+    }
+    nan_buf[1000] = 0.0f32 / 0.0f32
+    let nan_an = analyze_riff_take(make_test_take(.FourFour, 120.0, move nan_buf))
+    assert nan_an.energy.is_finite() && nan_an.energy > 0.2
+    assert nan_an.brightness.is_finite() && nan_an.palm_mute_density.is_finite()
+
+    // 2. 3/4 straight vs swung (108 BPM -> period = 26666.67, bar = 80000, 2 bars = 160000)
+    let str3: Vec<f32> = Vec.filled(160000, 0.0f32)
+    let shf3: Vec<f32> = Vec.filled(160000, 0.0f32)
+    let p3: f64 = DSP_SAMPLE_RATE_F64 * 60.0 / 108.0
+    for b in 0u64..6 {
+        let base = (b.to_f64() * p3).round().to_u64()
+        let off_str = (b.to_f64() * p3 + p3 * 0.50).round().to_u64()
+        let off_shf = (b.to_f64() * p3 + p3 * 0.667).round().to_u64()
+        add_synth_pluck(mut str3, base, 0.55, 165.0, 495.0, 0.05)
+        add_synth_pluck(mut str3, off_str, 0.45, 165.0, 495.0, 0.04)
+        add_synth_pluck(mut shf3, base, 0.55, 165.0, 495.0, 0.05)
+        add_synth_pluck(mut shf3, off_shf, 0.45, 165.0, 495.0, 0.04)
+    }
+    let an_str3 = analyze_riff_take(make_test_take(.ThreeFour, 108.0, move str3))
+    let an_shf3 = analyze_riff_take(make_test_take(.ThreeFour, 108.0, move shf3))
+    assert an_str3.feel == .Straight && an_str3.slots_per_bar == 12
+    assert an_shf3.feel == .Shuffle && an_shf3.slots_per_bar == 9
+    assert an_shf3.swing_ratio >= 0.60 && an_shf3.swing_ratio <= 0.68
+}

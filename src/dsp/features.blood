@@ -1,0 +1,325 @@
+namespace bloodykit.dsp
+
+/// Perceptual dBFS energy mapping bounds (`-48 dBFS .. -4 dBFS` -> `[0.0, 1.0]`).
+priv const ENERGY_FLOOR_DB: f32 = -48.0
+priv const ENERGY_CEIL_DB: f32 = -4.0
+
+/// Minimum hop RMS required to update spectral brightness (avoids noise/silence skew).
+priv const BRIGHTNESS_ACTIVE_RMS: f32 = 0.008
+
+/// Maps linear RMS amplitude to a perceptual normalized energy level in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn rms_to_energy(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.003 {
+        return 0.0
+    }
+    let db = 20.0 * std.f32.log10(rms)
+    audio.clamp_f32((db - ENERGY_FLOOR_DB) / (ENERGY_CEIL_DB - ENERGY_FLOOR_DB), 0.0, 1.0)
+}
+
+// ============================================================================
+// ADR 0002 Phase 3: Offline Two-Bar Riff Take Analysis
+// ============================================================================
+
+/// Fixed musical analysis of a completed 2-bar `RiffTake` for Phase 3's phrase composer.
+/// Preserves Bar 1 and Bar 2 accent grids separately alongside feel/swing, RMS energy,
+/// spectral brightness, and palm-mute density.
+@derive(Eq, Show)
+pub struct RiffAnalysis {
+    pub request_id: u64
+    pub meter: bloodykit.music.TimeSignature
+    /// Locked BPM (quarter notes in 4/4 & 3/4, dotted quarters in 6/8).
+    pub bpm: f32
+    pub beat_period_samples: f64
+    pub feel: bloodykit.music.FeelKind
+    pub swing_ratio: f32
+    pub energy: f32
+    pub brightness: f32
+    pub palm_mute_density: f32
+    pub slots_per_bar: u64
+    pub bar1_accents: Vec<f32>
+    pub bar2_accents: Vec<f32>
+}
+
+/// Returns the canonical number of subdivision slots per bar for `(meter, feel)`:
+/// - `4/4`: 16 (straight 16ths) or 12 (triplets/shuffle)
+/// - `3/4`: 12 (straight 16ths) or 9 (triplets/shuffle)
+/// - `6/8`: 12 (native compound grouping: 2 dotted-quarter beats x 6 sixteenths)
+@budget(max_heap_allocs: 0)
+pub fn riff_slots_per_bar(
+    meter: bloodykit.music.TimeSignature,
+    feel: bloodykit.music.FeelKind,
+) -> u64 {
+    match meter {
+        .FourFour => if feel == .Shuffle { 12 } else { 16 }
+        .ThreeFour => if feel == .Shuffle { 9 } else { 12 }
+        .SixEight => 12
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tri_kernel(phase: f32, center: f32, radius: f32) -> f32 {
+    let d = (phase - center).abs()
+    if d >= radius { 0.0 } else { 1.0 - (d / radius) }
+}
+
+/// Analyzes a completed 2-bar `RiffTake` into separate Bar 1 and Bar 2 weighted accent grids,
+/// straight-vs-triplet feel & swing estimation (using native compound grouping in `6/8`),
+/// normalized RMS energy, energy-weighted spectral brightness, and palm-mute density.
+pub fn analyze_riff_take(take: RiffTake) -> RiffAnalysis {
+    let total_samples = take.samples.len()
+    let default_slots = riff_slots_per_bar(take.meter, .Straight)
+    if total_samples < HOP_SIZE || !(take.beat_period_samples > 0.0) || !take.beat_period_samples.is_finite() {
+        return RiffAnalysis {
+            request_id: take.request_id,
+            meter: take.meter,
+            bpm: take.bpm,
+            beat_period_samples: take.beat_period_samples,
+            feel: .Straight,
+            swing_ratio: 0.50,
+            energy: 0.0,
+            brightness: 0.50,
+            palm_mute_density: 0.0,
+            slots_per_bar: default_slots,
+            bar1_accents: Vec.filled(default_slots, 0.0f32),
+            bar2_accents: Vec.filled(default_slots, 0.0f32),
+        }
+    }
+
+    let detector = OnsetDetector.new()
+    let est_hops = total_samples / HOP_SIZE + 1
+    let hop_sample: Vec<u64> = Vec.with_capacity(est_hops)
+    let hop_flux: Vec<f32> = Vec.with_capacity(est_hops)
+    let hop_low_flux: Vec<f32> = Vec.with_capacity(est_hops)
+    let hop_rms: Vec<f32> = Vec.with_capacity(est_hops)
+    let hop_bright: Vec<f32> = Vec.with_capacity(est_hops)
+
+    let sum_sq: f64 = 0.0
+    let active_rms_sq: f64 = 0.0
+    let active_hops: u64 = 0
+    let bright_num: f64 = 0.0
+    let bright_den: f64 = 0.0
+    let max_flux: f32 = 0.001
+    let max_low_flux: f32 = 0.001
+
+    for i in 0u64..total_samples {
+        let s = take.samples[i]
+        if s.is_finite() {
+            sum_sq += s.to_f64() * s.to_f64()
+        }
+        if detector.push_sample(s) is .Some(frame) {
+            let pos = if detector.sample_clock >= (HOP_SIZE / 2) {
+                detector.sample_clock - (HOP_SIZE / 2)
+            } else {
+                0u64
+            }
+            let r = frame.hop_rms
+            hop_sample.push(pos)
+            hop_flux.push(frame.flux)
+            hop_low_flux.push(frame.low_flux)
+            hop_rms.push(r)
+            hop_bright.push(frame.brightness)
+
+            if frame.flux > max_flux { max_flux = frame.flux }
+            if frame.low_flux > max_low_flux { max_low_flux = frame.low_flux }
+
+            if r >= BRIGHTNESS_ACTIVE_RMS {
+                active_rms_sq += r.to_f64() * r.to_f64()
+                active_hops += 1
+                if frame.brightness.is_finite() {
+                    let w = r.to_f64()
+                    bright_num += audio.clamp_f32(frame.brightness, 0.0, 1.0).to_f64() * w
+                    bright_den += w
+                }
+            }
+        }
+    }
+
+    // 1. Summary RMS energy & energy-weighted spectral brightness.
+    let overall_rms = std.f64.sqrt(sum_sq / total_samples.to_f64()).to_f32()
+    let active_rms = if active_hops > 0 {
+        std.f64.sqrt(active_rms_sq / active_hops.to_f64()).to_f32()
+    } else {
+        0.0f32
+    }
+    let energy = audio.clamp_f32(
+        0.55 * rms_to_energy(overall_rms) + 0.45 * rms_to_energy(active_rms),
+        0.0,
+        1.0,
+    )
+    let brightness = if bright_den > 0.0 {
+        audio.clamp_f32((bright_num / bright_den).to_f32(), 0.0, 1.0)
+    } else {
+        0.50f32
+    }
+
+    // Build normalized per-hop novelty curve combining broadband and low-band spectral flux.
+    let num_hops = hop_sample.len()
+    let hop_novelty: Vec<f32> = Vec.with_capacity(num_hops)
+    for i in 0u64..num_hops {
+        let nf = hop_flux[i] / max_flux
+        let nl = hop_low_flux[i] / max_low_flux
+        let nov = if hop_rms[i] >= BRIGHTNESS_ACTIVE_RMS {
+            0.55 * nf + 0.45 * nl
+        } else {
+            0.0f32
+        }
+        hop_novelty.push(nov)
+    }
+
+    // 2. Palm-mute density: short low-band bursts with rapid RMS decay (~53-80 ms).
+    let chug_count: u64 = 0
+    let last_chug_hop: u64 = 0
+    let has_last_chug = false
+    for i in 1u64..num_hops {
+        if i + 1 >= num_hops {
+            break
+        }
+        let lf = hop_low_flux[i]
+        let is_peak = lf >= 1.2 && lf >= hop_low_flux[i - 1] && lf >= hop_low_flux[i + 1]
+        let spaced = !has_last_chug || (i - last_chug_hop) >= 18
+        if !is_peak || !spaced {
+            continue
+        }
+        let pk_end = std.num.min(i + 6, num_hops)
+        let peak_rms: f32 = 0.0
+        for k in i..pk_end {
+            if hop_rms[k] > peak_rms {
+                peak_rms = hop_rms[k]
+            }
+        }
+        if peak_rms < 0.015 || hop_bright[i] > 0.65 {
+            continue
+        }
+        let tail_start = std.num.min(i + 18, num_hops)
+        let tail_end = std.num.min(i + 28, num_hops)
+        if tail_end <= tail_start {
+            continue
+        }
+        let tail_sum: f32 = 0.0
+        for k in tail_start..tail_end {
+            tail_sum += hop_rms[k]
+        }
+        let tail_rms = tail_sum / (tail_end - tail_start).to_f32()
+        if tail_rms <= peak_rms * 0.48 {
+            chug_count += 1
+            last_chug_hop = i
+            has_last_chug = true
+        }
+    }
+    let expected_8ths: f32 = match take.meter {
+        .FourFour => 16.0
+        .ThreeFour => 12.0
+        .SixEight => 12.0
+    }
+    let palm_mute_density = audio.clamp_f32(chug_count.to_f32() / expected_8ths, 0.0, 1.0)
+
+    // 3. Feel & swing estimation: compare straight 16th-note vs triplet grids
+    //    (6/8 uses native compound grouping directly).
+    let feel: bloodykit.music.FeelKind = .Straight
+    let swing_ratio: f32 = 0.50
+    if take.meter != .SixEight {
+        let e_str8: f32 = 0.0
+        let e_str16: f32 = 0.0
+        let e_trip_skip: f32 = 0.0
+        let e_trip_2: f32 = 0.0
+        let off_phase_sum: f32 = 0.0
+        let off_phase_w: f32 = 0.0
+        let beat_len = take.beat_period_samples
+
+        for i in 0u64..num_hops {
+            let w = hop_novelty[i]
+            if w < 0.12 {
+                continue
+            }
+            // Prefer local novelty peaks so sustained decay does not blur off-beat phase.
+            let prev_w = if i > 0 { hop_novelty[i - 1] } else { 0.0f32 }
+            let next_w = if i + 1 < num_hops { hop_novelty[i + 1] } else { 0.0f32 }
+            if w < prev_w || w < next_w {
+                continue
+            }
+            let beat_f = hop_sample[i].to_f64() / beat_len
+            let phase = (beat_f - std.f64.floor(beat_f)).to_f32()
+            if phase < 0.14 || phase > 0.86 {
+                continue
+            }
+            e_str8 += w * tri_kernel(phase, 0.50, 0.085)
+            e_str16 += w * (tri_kernel(phase, 0.25, 0.07) + tri_kernel(phase, 0.75, 0.07))
+            e_trip_skip += w * tri_kernel(phase, 0.667, 0.085)
+            e_trip_2 += w * tri_kernel(phase, 0.333, 0.07)
+            if phase >= 0.42 && phase <= 0.72 {
+                off_phase_sum += phase * w
+                off_phase_w += w
+            }
+        }
+
+        let straight_score = e_str8 + 0.85 * e_str16
+        let triplet_score = e_trip_skip + 0.55 * e_trip_2
+        if triplet_score > straight_score * 1.15 && triplet_score > 0.15 {
+            feel = .Shuffle
+            let raw_sw = if off_phase_w > 0.0 { off_phase_sum / off_phase_w } else { 0.667f32 }
+            swing_ratio = audio.clamp_f32(raw_sw, 0.60, 0.68)
+        }
+    }
+
+    // 4. Separate weighted accent grids for Bar 1 and Bar 2.
+    //    Split strictly at `take.bar1_len` (with midpoint fallback for degenerate inputs)
+    //    and clamp each bar independently so Bar 1 tail energy never leaks into Bar 2 slot 0.
+    let slots_per_bar = riff_slots_per_bar(take.meter, feel)
+    let bar1_end = if take.bar1_len > 0 && take.bar1_len < total_samples {
+        take.bar1_len
+    } else {
+        total_samples / 2
+    }
+    let bar2_len = total_samples - bar1_end
+    let raw_bar1: Vec<f32> = Vec.filled(slots_per_bar, 0.0f32)
+    let raw_bar2: Vec<f32> = Vec.filled(slots_per_bar, 0.0f32)
+
+    for i in 0u64..num_hops {
+        let e = rms_to_energy(hop_rms[i])
+        let w = 0.65 * hop_novelty[i] + 0.35 * e
+        if w <= 0.0 {
+            continue
+        }
+        let sample = hop_sample[i]
+        if sample < bar1_end {
+            let u = (sample.to_f64() / bar1_end.to_f64()) * slots_per_bar.to_f64()
+            let idx = std.num.min(u.round().to_u64(), slots_per_bar - 1)
+            raw_bar1[idx] += w
+        } else {
+            let u = ((sample - bar1_end).to_f64() / bar2_len.to_f64()) * slots_per_bar.to_f64()
+            let idx = std.num.min(u.round().to_u64(), slots_per_bar - 1)
+            raw_bar2[idx] += w
+        }
+    }
+
+    let max_accent: f32 = 0.0
+    for s in 0u64..slots_per_bar {
+        if raw_bar1[s] > max_accent { max_accent = raw_bar1[s] }
+        if raw_bar2[s] > max_accent { max_accent = raw_bar2[s] }
+    }
+
+    let bar1_accents: Vec<f32> = Vec.with_capacity(slots_per_bar)
+    let bar2_accents: Vec<f32> = Vec.with_capacity(slots_per_bar)
+    for s in 0u64..slots_per_bar {
+        let v1 = if max_accent > 0.0 { audio.clamp_f32(raw_bar1[s] / max_accent, 0.0, 1.0) } else { 0.0f32 }
+        let v2 = if max_accent > 0.0 { audio.clamp_f32(raw_bar2[s] / max_accent, 0.0, 1.0) } else { 0.0f32 }
+        bar1_accents.push(v1)
+        bar2_accents.push(v2)
+    }
+
+    RiffAnalysis {
+        request_id: take.request_id,
+        meter: take.meter,
+        bpm: take.bpm,
+        beat_period_samples: take.beat_period_samples,
+        feel,
+        swing_ratio,
+        energy,
+        brightness,
+        palm_mute_density,
+        slots_per_bar,
+        bar1_accents,
+        bar2_accents,
+    }
+}

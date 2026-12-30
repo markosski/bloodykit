@@ -1,0 +1,86 @@
+namespace bloodykit.audio_io
+
+/// OS-agnostic hardware audio I/O boundary.
+///
+/// Phase 1 ships `AudioBackend.CoreAudio` (macOS AUHAL) and `AudioBackend.Null` (tests/headless).
+/// Future backends (PipeWire/ALSA on Linux, WASAPI on Windows) implement this same service.
+pub service AudioBackend {
+    fn list_devices() -> Vec<AudioDeviceInfo>
+    fn start(config: StreamConfig) -> () fails { AudioError }
+    fn stop() -> ()
+    fn status() -> StreamStatus
+    fn read_capture(mut dst: [f32]) -> u64
+    fn write_playback(src: [f32]) -> u64
+    fn playback_buffered_frames() -> u64
+    fn capture_overruns() -> u64
+}
+
+/// Stateless null backend for headless tests and non-audio environments.
+pub layer AudioBackend.Null: AudioBackend {
+    fn list_devices() -> Vec<AudioDeviceInfo> {
+        [
+            AudioDeviceInfo {
+                id: 1,
+                name: "Null Guitar Input",
+                input_channels: 2,
+                output_channels: 0,
+                nominal_sample_rate: 48000.0,
+                is_default_input: true,
+                is_default_output: false,
+            },
+            AudioDeviceInfo {
+                id: 2,
+                name: "Null Headphones Output",
+                input_channels: 0,
+                output_channels: 2,
+                nominal_sample_rate: 48000.0,
+                is_default_input: false,
+                is_default_output: true,
+            },
+        ]
+    }
+    fn start(_config: StreamConfig) -> () fails { AudioError } {}
+    fn stop() -> () {}
+    fn status() -> StreamStatus {
+        StreamStatus {
+            running: true,
+            input_active: true,
+            output_active: true,
+            sample_rate: ENGINE_SAMPLE_RATE,
+            hw_input_sample_rate: ENGINE_SAMPLE_RATE,
+            hw_output_sample_rate: ENGINE_SAMPLE_RATE,
+            buffer_frames: MIN_BUFFER_FRAMES,
+            input_device_id: 1,
+            input_channel: 0,
+            input_channel_count: 2,
+            output_device_id: 2,
+            output_channel_count: 2,
+        }
+    }
+    fn read_capture(mut _dst: [f32]) -> u64 { 0 }
+    fn write_playback(src: [f32]) -> u64 { src.len() / 2 }
+    fn playback_buffered_frames() -> u64 { 0 }
+    fn capture_overruns() -> u64 { 0 }
+}
+
+/// Filters a device list to devices that have at least one input channel.
+pub fn input_devices(devices: [AudioDeviceInfo]) -> Vec<AudioDeviceInfo> {
+    let out: Vec<AudioDeviceInfo> = []
+    for d in devices {
+        if d.input_channels > 0 {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Filters a device list to devices that have at least one output channel.
+pub fn output_devices(devices: [AudioDeviceInfo]) -> Vec<AudioDeviceInfo> {
+    let out: Vec<AudioDeviceInfo> = []
+    for d in devices {
+        if d.output_channels > 0 {
+            out.push(d.clone())
+        }
+    }
+    out
+}
